@@ -215,9 +215,10 @@ impl<'a> Relay<'a> {
                 cmd.env("WFC_CONTROLLER_TOKEN", token)
                     .env_remove("WFC_OWNER_TOKEN");
             }
-            cmd.env("WFC_STATE", &state)
-                .stdout(out.try_clone()?)
-                .stderr(out);
+            let stdout = out.try_clone()?;
+            #[cfg(windows)]
+            let mut diagnostic_log = out.try_clone().ok();
+            cmd.env("WFC_STATE", &state).stdout(stdout).stderr(out);
             #[cfg(target_os = "linux")]
             {
                 worker_owner::new_session(&mut cmd);
@@ -225,7 +226,14 @@ impl<'a> Relay<'a> {
                 println!("{}", json!({"pid":child.id(),"log":log}));
             }
             #[cfg(windows)]
-            start_detached(&mut cmd, &state, &log, self.scope, destination)?;
+            {
+                let mut evidence = None;
+                let started =
+                    crate::windows_process::background(cmd.stdin(Stdio::piped()), &mut evidence);
+                with_detached_stage(started, evidence, diagnostic_log.as_mut(), |child| {
+                    start_detached(child, &state, &log, self.scope, destination)
+                })?;
+            }
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -432,7 +440,7 @@ pub(crate) fn run_detached(args: &[OsString]) -> Result<()> {
 
 #[cfg(windows)]
 fn start_detached(
-    command: &mut Command,
+    mut child: std::process::Child,
     state: &Path,
     log: &Path,
     scope: Option<&str>,
@@ -441,7 +449,6 @@ fn start_detached(
     use crate::windows_process as process;
     use std::{io::Write, os::windows::io::AsRawHandle};
 
-    let mut child = process::background(command.stdin(Stdio::piped()))?;
     let result = (|| {
         let identity = process::identity(child.id(), child.as_raw_handle())?;
         let mut grant = child.stdin.take().context("missing relay startup pipe")?;
@@ -470,6 +477,20 @@ fn start_detached(
         }
     }
     result
+}
+
+#[cfg(windows)]
+fn with_detached_stage<T>(
+    started: Result<T>,
+    evidence: Option<crate::windows_process::StageFailure>,
+    log: Option<impl std::io::Write>,
+    activate: impl FnOnce(T) -> Result<()>,
+) -> Result<()> {
+    if let (Err(_), Some(evidence), Some(mut log)) = (&started, evidence, log) {
+        let line = format!("windows-job-startup role=relay {evidence}\n");
+        let _ = log.write_all(line.as_bytes());
+    }
+    activate(started?)
 }
 
 // Serialize queue submissions that can overlap, without holding the inbox lock
@@ -798,6 +819,101 @@ fn settle(inbox: &mut Inbox, batch: &[Value], received: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_staging_diagnostic_preserves_the_cli_error() {
+        use crate::windows_process::tests::rejected_staging;
+        use std::process::{ExitCode, Termination};
+
+        // The exact stderr consumed by the Windows product fixture's exit-69 branch.
+        const STDERR: &[u8] = b"Error: enclosing Windows Job prevents detachment\n\nCaused by:\n    permission denied\n";
+        const CHILD: &str = "WFC_TEST_RELAY_STAGE_TERMINATION";
+        let blocked = |()| panic!("a failed stage must never register a relay or grant delivery");
+        if let Some(case) = env::var_os(CHILD) {
+            let code = if case == "enclosed" {
+                let (error, evidence) = rejected_staging(Ok(true), true);
+                with_detached_stage(Err(error), Some(evidence), Some(Vec::new()), blocked).report()
+            } else {
+                with_detached_stage(Ok(()), None, Some(Vec::new()), Ok).report()
+            };
+            if code == ExitCode::SUCCESS {
+                std::process::exit(0);
+            }
+            assert_eq!(code, ExitCode::FAILURE);
+            std::process::exit(1);
+        }
+        let run = |case| {
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{}::detached_staging_diagnostic_preserves_the_cli_error",
+                        module_path!().split_once("::").unwrap().1
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .output()
+                .unwrap()
+        };
+        let success = run("outside");
+        let failure = run("enclosed");
+        assert_eq!(success.status.code(), Some(0));
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(success.stderr.is_empty());
+        assert_eq!(failure.stderr, STDERR);
+        assert_eq!(failure.stdout, success.stdout); // Only the test harness writes stdout.
+
+        let (error, evidence) = rejected_staging(Ok(true), true);
+        let mut log = Vec::new();
+        let result = with_detached_stage(Err(error), Some(evidence), Some(&mut log), blocked);
+        assert_eq!(
+            format!("Error: {:?}\n", result.unwrap_err()).as_bytes(),
+            STDERR
+        );
+        let line = std::str::from_utf8(&log).unwrap();
+        assert!(line.ends_with('\n') && line.lines().count() == 1 && line.len() < 1024);
+        let evidence: Value = serde_json::from_str(
+            line.strip_prefix("windows-job-startup role=relay ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(evidence["child"]["IsProcessInJob"], "in");
+        assert_eq!(evidence["cleanup"]["result"], "confirmed");
+
+        struct BrokenLog;
+        impl std::io::Write for BrokenLog {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("log path and token must not escape"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        for log in [None, Some(BrokenLog)] {
+            let (error, evidence) = rejected_staging(Ok(true), true);
+            let result = with_detached_stage(Err(error), Some(evidence), log, blocked);
+            assert_eq!(
+                format!("Error: {:?}\n", result.unwrap_err()).as_bytes(),
+                STDERR
+            );
+        }
+
+        let (error, evidence) = rejected_staging(
+            Err(std::io::Error::other("argv/path TOKEN queue data")),
+            true,
+        );
+        let mut log = Vec::new();
+        let result = with_detached_stage(Err(error), Some(evidence), Some(&mut log), blocked);
+        assert!(format!("{:?}", result.unwrap_err()).contains("argv/path TOKEN queue data"));
+        let line = std::str::from_utf8(&log).unwrap();
+        for secret in ["argv/path", "TOKEN", "queue data"] {
+            assert!(!line.contains(secret));
+        }
+    }
 
     #[test]
     fn relay_claim_leaves_retired_attempt_receipts_untouched() -> Result<()> {

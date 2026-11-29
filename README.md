@@ -48,6 +48,8 @@ wfc close $run.dispatch
 
 收到回报后，将其中的 `messageId` 交给 `ack`。关闭按派发号定位此次 Job Object，已确认的回执包含 `jobActiveProcesses: 0`。启动结果不明时，`status` 保留派发证据并显示 `backendResult: uncertain`。
 
+Windows 后台 relay 的启动检查失败时，可在 `WFC_STATE` 下的 `relay.log` 查找 `windows-job-startup` 记录。记录中的直接 Job 标志只属于发起启动的 WFC 进程。上层 Job 规则和发起终端退出后的进程存活情况仍然未知。
+
 ## 运行和接入 WFC
 
 直接运行 `wfc` 或 `wfc --help` 会列出工作流命令。Linux 和 Windows 支持后台派发、状态查询与按编号关闭，预留命令返回退出码 2。`wfc --version` 显示 Rust 标识、包版本、目标平台、构建类型和编译时的 `WFC_BUILD_ID`（未设置、为空或仅含空白时，使用本地构建时间的 Unix 纳秒数）。

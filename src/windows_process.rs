@@ -33,14 +33,15 @@ use winapi::{
         processthreadsapi::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess},
         synchapi::WaitForSingleObject,
         winbase::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, FILE_FLAG_OPEN_REPARSE_POINT,
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, FILE_FLAG_OPEN_REPARSE_POINT, WAIT_FAILED,
             WAIT_OBJECT_0,
         },
         winnt::{
             JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
             JobObjectExtendedLimitInformation, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_MSG_NEW_PROCESS,
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOB_OBJECT_MSG_NEW_PROCESS,
             PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE,
         },
     },
@@ -71,34 +72,197 @@ pub(crate) fn launch_category(error: Option<&io::Error>) -> &'static str {
     }
 }
 
-pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
-    // Both callers gate their child on stdin. Verify detachment before
-    // sending authority to launch a worker or deliver relay messages.
-    let mut child = match command
-        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn()
-    {
+pub(crate) struct StageFailure(Value);
+
+impl std::fmt::Display for StageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StageFailure {
+    fn new(creation: Value, child: Value, cleanup: Value, parent: Value) -> Self {
+        Self(json!({
+            "creation": creation,
+            "child": child,
+            "cleanup": cleanup,
+            "parent": parent,
+            "ancestor_limits": "unknown",
+            "post_launcher_exit_survival": "unobserved",
+        }))
+    }
+}
+
+pub(crate) fn background(
+    command: &mut Command,
+    evidence: &mut Option<StageFailure>,
+) -> anyhow::Result<Child> {
+    *evidence = None;
+    let mut retry_error = None;
+    let spawned = spawn_staged(
+        |flags| command.creation_flags(flags).spawn(),
+        &mut retry_error,
+    );
+    let create_error = spawned.as_ref().err().map(io::Error::raw_os_error);
+    let (error, child, cleanup) = match spawned {
+        Err(error) => (error.into(), json!("no_child"), json!("no_child")),
+        Ok(mut child) => {
+            let handle = child.as_raw_handle();
+            let membership = in_job(handle, null_mut());
+            let observed = membership
+                .as_ref()
+                .copied()
+                .map_err(io::Error::raw_os_error);
+            let mut steps = StageCleanup::default();
+            let error = match verify_staged(membership, || {
+                stop_staged_observed(&mut child, Some(&mut steps))
+            }) {
+                Ok(()) => return Ok(child),
+                Err(error) => error,
+            };
+            let cleanup = cleanup_observation(&error, steps);
+            let pid = unsafe { GetProcessId(handle.cast()) };
+            let pid = if pid == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(pid)
+            };
+            let child = child_observation(observed, pid, creation_time(handle));
+            (error, child, cleanup)
+        }
+    };
+    let parent = unsafe { GetCurrentProcess() }.cast();
+    *evidence = Some(StageFailure::new(
+        creation_observation(retry_error, create_error),
+        child,
+        cleanup,
+        parent_observation(in_job(parent, null_mut()), direct_job_limits),
+    ));
+    Err(error)
+}
+
+fn spawn_staged<T>(
+    mut spawn: impl FnMut(u32) -> io::Result<T>,
+    retry_error: &mut Option<i32>,
+) -> io::Result<T> {
+    match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             // An enclosing Job can grant silent breakaway without granting
             // the explicit creation flag.
-            command.creation_flags(CREATE_NO_WINDOW).spawn()
+            *retry_error = e.raw_os_error();
+            spawn(CREATE_NO_WINDOW)
         }
         result => result,
-    }?;
-    match in_job(child.as_raw_handle(), null_mut()) {
-        Ok(false) => Ok(child),
+    }
+}
+
+fn verify_staged(
+    membership: io::Result<bool>,
+    stop: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Both callers gate their child on stdin. Verify detachment before
+    // sending authority to launch a worker or deliver relay messages.
+    match membership {
+        Ok(false) => Ok(()),
         Ok(true) => {
-            stop_staged(&mut child)?;
+            stop()?;
             Err(
                 anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
                     .context("enclosing Windows Job prevents detachment"),
             )
         }
         Err(error) => {
-            stop_staged(&mut child)?;
+            stop()?;
             Err(anyhow::Error::new(error).context("verify Windows staging process Job membership"))
         }
     }
+}
+
+fn observed_error(code: Option<i32>) -> Value {
+    json!({"result":"error", "os_error":code})
+}
+
+fn observed<T>(result: io::Result<T>, success: impl FnOnce(T) -> Value) -> Value {
+    match result {
+        Ok(value) => success(value),
+        Err(error) => observed_error(error.raw_os_error()),
+    }
+}
+
+fn creation_observation(retry_error: Option<i32>, error: Option<Option<i32>>) -> Value {
+    let result = error.map(observed_error).unwrap_or_else(|| json!("ok"));
+    if retry_error.is_some() {
+        json!({"breakaway":observed_error(retry_error), "no_window_retry":result})
+    } else {
+        json!({"breakaway":result})
+    }
+}
+
+fn membership_observation(result: Result<bool, Option<i32>>) -> Value {
+    match result {
+        Ok(true) => json!("in"),
+        Ok(false) => json!("out"),
+        Err(code) => observed_error(code),
+    }
+}
+
+fn child_observation(
+    membership: Result<bool, Option<i32>>,
+    pid: io::Result<u32>,
+    creation: io::Result<u64>,
+) -> Value {
+    json!({
+        "membership_phase":"before_staging_grant",
+        "IsProcessInJob":membership_observation(membership),
+        "identity_phase":"after_staging_cleanup_attempt",
+        "GetProcessId":observed(pid, |pid| json!(pid)),
+        "GetProcessTimes_creation_filetime":observed(creation, |time| json!(time.to_string())),
+        "direct_limits":"unknown",
+    })
+}
+
+fn parent_observation(
+    membership: io::Result<bool>,
+    direct_limits: impl FnOnce() -> io::Result<u32>,
+) -> Value {
+    let mut observation = json!({"phase":"after_staging_failure",
+        "IsProcessInJob":membership_observation(membership.as_ref().copied().map_err(io::Error::raw_os_error)),
+        "direct_limits":match membership {
+            Ok(false) => json!("not_applicable"),
+            _ => json!("unknown"),
+        },
+    });
+    if matches!(membership, Ok(true)) {
+        match direct_limits() {
+            Ok(flags) => {
+                observation["direct_limits"] = json!({
+                    "flags": format!("0x{flags:08x}"),
+                    "kill_on_job_close": flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+                    "breakaway_ok": flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0,
+                    "silent_breakaway_ok": flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK != 0,
+                })
+            }
+            Err(error) => {
+                observation["QueryInformationJobObject"] = observed_error(error.raw_os_error())
+            }
+        }
+    }
+    observation
+}
+
+fn direct_job_limits() -> io::Result<u32> {
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    // A null handle selects only the calling parent's immediate Job.
+    check(unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    })?;
+    Ok(limits.BasicLimitInformation.LimitFlags)
 }
 
 #[derive(Debug)]
@@ -113,13 +277,85 @@ impl std::fmt::Display for UnverifiedStageExit {
 impl std::error::Error for UnverifiedStageExit {}
 
 pub(crate) fn stop_staged(child: &mut Child) -> anyhow::Result<()> {
+    stop_staged_observed(child, None)
+}
+
+#[derive(Default)]
+struct StageCleanup {
+    kill: Option<Result<(), Option<i32>>>,
+    poll_exit: Option<Result<u32, Option<i32>>>,
+    exit_code: Option<Result<u32, Option<i32>>>,
+    wait: Option<Result<u32, Option<i32>>>,
+}
+
+impl StageCleanup {
+    fn observation(self) -> Value {
+        let mut steps = serde_json::Map::new();
+        if let Some(kill) = self.kill {
+            steps.insert(
+                "kill".into(),
+                kill.map_or_else(observed_error, |()| json!("ok")),
+            );
+        }
+        if let Some(poll) = self.poll_exit {
+            steps.insert("WaitForSingleObject_poll".into(), wait_observation(poll));
+        }
+        if let Some(exit) = self.exit_code {
+            steps.insert(
+                "GetExitCodeProcess".into(),
+                exit.map_or_else(
+                    observed_error,
+                    |code| json!({"result":"ok", "exit_code":code}),
+                ),
+            );
+        }
+        if let Some(wait) = self.wait {
+            steps.insert("WaitForSingleObject".into(), wait_observation(wait));
+        }
+        Value::Object(steps)
+    }
+}
+
+fn wait_observation(result: Result<u32, Option<i32>>) -> Value {
+    result.map_or_else(observed_error, |status| match status {
+        WAIT_OBJECT_0 => json!("signaled"),
+        WAIT_TIMEOUT => json!("timeout"),
+        status => json!({"result":"unexpected", "wait_status":status}),
+    })
+}
+
+fn cleanup_observation(error: &anyhow::Error, steps: StageCleanup) -> Value {
+    json!({
+        "result": if error.is::<UnverifiedStageExit>() { "unconfirmed" } else { "confirmed" },
+        "steps": steps.observation(),
+    })
+}
+
+fn stop_staged_observed(
+    child: &mut Child,
+    mut steps: Option<&mut StageCleanup>,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     drop(child.stdin.take());
-    child
-        .kill()
-        .or_else(|error| exit_code(child.as_raw_handle())?.map(|_| ()).ok_or(error))
+    let killed = child.kill();
+    if let Some(steps) = steps.as_deref_mut() {
+        steps.kill = Some(killed.as_ref().copied().map_err(io::Error::raw_os_error));
+    }
+    killed
+        .or_else(|error| {
+            wait_for_exit_observed(child.as_raw_handle(), 0, steps.as_deref_mut())?
+                .map(|_| ())
+                .ok_or(error)
+        })
         .context(UnverifiedStageExit)?;
     let result = unsafe { WaitForSingleObject(child.as_raw_handle().cast(), 5000) };
+    if let Some(steps) = steps {
+        steps.wait = Some(if result == WAIT_FAILED {
+            Err(io::Error::last_os_error().raw_os_error())
+        } else {
+            Ok(result)
+        });
+    }
     anyhow::ensure!(result == WAIT_OBJECT_0, UnverifiedStageExit);
     Ok(())
 }
@@ -433,14 +669,38 @@ pub(crate) fn exit_code(process: RawHandle) -> io::Result<Option<u32>> {
 }
 
 pub(crate) fn wait_for_exit(process: RawHandle, timeout_ms: u32) -> io::Result<Option<u32>> {
-    match unsafe { WaitForSingleObject(process.cast(), timeout_ms) } {
+    wait_for_exit_observed(process, timeout_ms, None)
+}
+
+fn wait_for_exit_observed(
+    process: RawHandle,
+    timeout_ms: u32,
+    mut steps: Option<&mut StageCleanup>,
+) -> io::Result<Option<u32>> {
+    let status = unsafe { WaitForSingleObject(process.cast(), timeout_ms) };
+    let waited = match status {
+        WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(status),
+        _ => Err(io::Error::last_os_error()),
+    };
+    if let Some(steps) = steps.as_deref_mut() {
+        steps.poll_exit = Some(waited.as_ref().copied().map_err(io::Error::raw_os_error));
+    }
+    match waited? {
         WAIT_OBJECT_0 => {
             let mut code = 0;
-            check(unsafe { GetExitCodeProcess(process.cast(), &mut code) })?;
+            let result = check(unsafe { GetExitCodeProcess(process.cast(), &mut code) });
+            if let Some(steps) = steps {
+                steps.exit_code = Some(
+                    result
+                        .as_ref()
+                        .map(|_| code)
+                        .map_err(io::Error::raw_os_error),
+                );
+            }
+            result?;
             Ok(Some(code))
         }
-        WAIT_TIMEOUT => Ok(None),
-        _ => Err(io::Error::last_os_error()),
+        _ => Ok(None),
     }
 }
 
@@ -463,6 +723,247 @@ pub(crate) mod tests {
     };
 
     const FIXTURE: &str = "WFC_TEST_PRIVATE_JOB_MEMBER";
+
+    pub(crate) fn rejected_staging(
+        membership: io::Result<bool>,
+        confirmed: bool,
+    ) -> (anyhow::Error, StageFailure) {
+        let observed = membership
+            .as_ref()
+            .copied()
+            .map_err(io::Error::raw_os_error);
+        let error = verify_staged(membership, || {
+            anyhow::ensure!(confirmed, UnverifiedStageExit);
+            Ok(())
+        })
+        .unwrap_err();
+        let steps = StageCleanup {
+            kill: Some(Ok(())),
+            wait: Some(Ok(if confirmed {
+                WAIT_OBJECT_0
+            } else {
+                WAIT_TIMEOUT
+            })),
+            ..StageCleanup::default()
+        };
+        let evidence = StageFailure::new(
+            creation_observation(None, None),
+            child_observation(observed, Ok(712), Ok(134455667788990000)),
+            cleanup_observation(&error, steps),
+            parent_observation(Ok(true), || Ok(0x1800)),
+        );
+        (error, evidence)
+    }
+
+    #[test]
+    fn staging_creation_only_retries_access_denied() {
+        for (first, retry, expected, observation) in [
+            (Ok(19), Ok(23), Ok(19), json!({"breakaway":"ok"})),
+            (
+                Err(5),
+                Ok(23),
+                Ok(23),
+                json!({"breakaway":{"result":"error","os_error":5},"no_window_retry":"ok"}),
+            ),
+            (
+                Err(5),
+                Err(2),
+                Err(2),
+                json!({"breakaway":{"result":"error","os_error":5},"no_window_retry":{"result":"error","os_error":2}}),
+            ),
+            (
+                Err(2),
+                Ok(23),
+                Err(2),
+                json!({"breakaway":{"result":"error","os_error":2}}),
+            ),
+        ] {
+            let mut retry_error = None;
+            let mut calls = Vec::new();
+            let result = spawn_staged(
+                |flags| {
+                    calls.push(flags);
+                    if calls.len() == 1 { first } else { retry }
+                        .map_err(io::Error::from_raw_os_error)
+                },
+                &mut retry_error,
+            );
+            assert_eq!(calls[0], CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+            assert_eq!(
+                &calls[1..],
+                if first == Err(5) {
+                    &[CREATE_NO_WINDOW][..]
+                } else {
+                    &[]
+                }
+            );
+            assert_eq!(
+                creation_observation(
+                    retry_error,
+                    result.as_ref().err().map(io::Error::raw_os_error)
+                ),
+                observation
+            );
+            assert_eq!(result.map_err(|e| e.raw_os_error().unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn staging_evidence_distinguishes_direct_flags_from_unknown() {
+        for (mask, flags, [kill, explicit, silent]) in [
+            (0x2800, "0x00002800", [true, true, false]),
+            (0x1800, "0x00001800", [false, true, true]),
+            (0, "0x00000000", [false, false, false]),
+        ] {
+            let parent = parent_observation(Ok(true), || Ok(mask));
+            assert_eq!(parent["IsProcessInJob"], "in");
+            assert_eq!(
+                parent["direct_limits"],
+                json!({"flags":flags, "kill_on_job_close":kill,
+                "breakaway_ok":explicit, "silent_breakaway_ok":silent})
+            );
+        }
+        for (membership, state, flags, query_error) in [
+            (Ok(true), json!("in"), "unknown", Some(5)),
+            (Ok(false), json!("out"), "not_applicable", None),
+            (
+                Err(6),
+                json!({"result":"error","os_error":6}),
+                "unknown",
+                None,
+            ),
+        ] {
+            let mut queried = false;
+            let parent =
+                parent_observation(membership.map_err(io::Error::from_raw_os_error), || {
+                    queried = true;
+                    Err(io::Error::from_raw_os_error(5))
+                });
+            assert_eq!(queried, membership == Ok(true));
+            assert_eq!(parent["IsProcessInJob"], state);
+            assert_eq!(parent["direct_limits"], flags);
+            assert_eq!(
+                parent["QueryInformationJobObject"]["os_error"],
+                json!(query_error)
+            );
+        }
+    }
+
+    #[test]
+    fn staging_cleanup_reports_only_attempted_steps() {
+        let polling_failed = StageCleanup {
+            kill: Some(Err(Some(5))),
+            poll_exit: Some(Err(Some(6))),
+            ..StageCleanup::default()
+        };
+        assert_eq!(
+            polling_failed.observation(),
+            json!({
+                "kill":{"result":"error","os_error":5},
+                "WaitForSingleObject_poll":{"result":"error","os_error":6},
+            })
+        );
+        let exit_code_failed = StageCleanup {
+            kill: Some(Err(Some(5))),
+            poll_exit: Some(Ok(WAIT_OBJECT_0)),
+            exit_code: Some(Err(Some(6))),
+            ..StageCleanup::default()
+        };
+        assert_eq!(
+            exit_code_failed.observation(),
+            json!({
+                "kill":{"result":"error","os_error":5},
+                "WaitForSingleObject_poll":"signaled",
+                "GetExitCodeProcess":{"result":"error","os_error":6},
+            })
+        );
+    }
+
+    #[test]
+    fn staging_evidence_keeps_child_identity_and_native_errors_separate() {
+        for (membership, time, expected) in [
+            (Ok(true), Ok(134455667788990000), json!("in")),
+            (Ok(false), Ok(134455667788990000), json!("out")),
+            (Err(Some(6)), Err(5), json!({"result":"error","os_error":6})),
+            (Err(None), Err(5), json!({"result":"error","os_error":null})),
+        ] {
+            let child = child_observation(
+                membership,
+                Ok(712),
+                time.map_err(io::Error::from_raw_os_error),
+            );
+            assert_eq!(child["IsProcessInJob"], expected);
+            assert_eq!(child["GetProcessId"], 712);
+            assert_eq!(
+                child["GetProcessTimes_creation_filetime"],
+                if time.is_ok() {
+                    json!("134455667788990000")
+                } else {
+                    json!({"result":"error","os_error":5})
+                }
+            );
+            assert_eq!(child["direct_limits"], "unknown");
+        }
+        let failure = StageFailure::new(
+            creation_observation(None, Some(Some(2))),
+            json!("no_child"),
+            json!("no_child"),
+            parent_observation(Ok(false), || unreachable!()),
+        );
+        assert_eq!(failure.0["child"], "no_child");
+        assert_eq!(failure.0["cleanup"], "no_child");
+        assert_eq!(failure.0["ancestor_limits"], "unknown");
+        assert_eq!(failure.0["post_launcher_exit_survival"], "unobserved");
+    }
+
+    #[test]
+    fn staging_membership_preserves_authorization_and_error_precedence() {
+        for (membership, confirmed, expected) in [
+            (Ok(false), false, None),
+            (
+                Ok(true),
+                true,
+                Some("enclosing Windows Job prevents detachment"),
+            ),
+            (
+                Err(6),
+                true,
+                Some("verify Windows staging process Job membership"),
+            ),
+            (
+                Ok(true),
+                false,
+                Some("could not verify exit of the Windows staging process"),
+            ),
+            (
+                Err(6),
+                false,
+                Some("could not verify exit of the Windows staging process"),
+            ),
+        ] {
+            let mut stopped = false;
+            let result = verify_staged(membership.map_err(io::Error::from_raw_os_error), || {
+                stopped = true;
+                anyhow::ensure!(confirmed, UnverifiedStageExit);
+                Ok(())
+            });
+            assert_eq!(stopped, expected.is_some());
+            match expected {
+                None => assert!(result.is_ok()),
+                Some(expected) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.to_string(), expected);
+                    assert_eq!(error.is::<UnverifiedStageExit>(), !confirmed);
+                    if confirmed && membership == Err(6) {
+                        assert_eq!(
+                            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                            Some(6)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     pub(crate) fn fixture(kind: &str) -> io::Result<Child> {
         Command::new(std::env::current_exe()?)

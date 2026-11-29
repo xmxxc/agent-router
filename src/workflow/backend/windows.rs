@@ -179,6 +179,33 @@ impl Execution {
         )
     }
 
+    fn staging_launch_failure(
+        &self,
+        error: &anyhow::Error,
+        evidence: Option<process::StageFailure>,
+    ) -> Value {
+        let mut failure = if error.is::<process::UnverifiedStageExit>() {
+            self.unknown("Windows staging process exit is unconfirmed")
+        } else if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        {
+            self.unknown("Windows execution directory already exists")
+        } else {
+            self.launch_failure(error)
+        };
+        if let (Some(evidence), Some(Value::String(diagnostic))) =
+            (evidence, failure.get_mut("diagnostic"))
+        {
+            use std::fmt::Write as _;
+            let _ = write!(
+                diagnostic,
+                " | windows-job-startup role=guardian {evidence}"
+            );
+        }
+        failure
+    }
+
     fn cancelled(&self) -> Value {
         self.failed("spawn_failed", "closed before Windows worker launch")
     }
@@ -430,6 +457,7 @@ pub(super) fn create(
             return Ok(execution.unknown(diagnostic("read Windows close intent before launch", &e)))
         }
     }
+    let mut evidence = None;
     let started = (|| -> Result<_> {
         execution
             .ensure_parent()
@@ -443,23 +471,14 @@ pub(super) fn create(
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        process::background(&mut command)
+        process::background(&mut command, &mut evidence)
     })();
     let mut child = match started {
         Ok(child) => child,
         Err(error) => {
-            if error.is::<process::UnverifiedStageExit>() {
-                return Ok(execution.unknown("Windows staging process exit is unconfirmed"));
-            }
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
-            {
-                return Ok(execution.unknown("Windows execution directory already exists"));
-            }
             // The public launch record also preserves this failure if the
             // private execution directory itself could not be created.
-            return Ok(execution.launch_failure(&error));
+            return Ok(execution.staging_launch_failure(&error, evidence));
         }
     };
     let exact_program = row["launchConfig"].is_string()
@@ -953,6 +972,58 @@ fn close_dispatch(state: &Path, id: &str, token: Option<&str>) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_diagnostic_preserves_guardian_classifications() -> Result<()> {
+        use process::tests::rejected_staging;
+
+        let execution = Execution::new(
+            Path::new("unused"),
+            &json!({
+                "dispatch":"d-00000081", "attempt":"a-000000000053", "round":2,
+                "windowsExecution":"00000000000000000000000000000001",
+            }),
+        )?;
+        for (membership, confirmed, category) in [
+            (Ok(true), true, "permission_denied"),
+            (Err(2), true, "executable_missing"),
+            (Ok(true), false, "confirmation_incomplete"),
+            (Err(6), false, "confirmation_incomplete"),
+        ] {
+            let (error, evidence) =
+                rejected_staging(membership.map_err(io::Error::from_raw_os_error), confirmed);
+            let mut failure = execution.staging_launch_failure(&error, Some(evidence));
+            let diagnostic = failure["diagnostic"].as_str().unwrap();
+            let (original, record) = diagnostic
+                .split_once(" | windows-job-startup role=guardian ")
+                .unwrap();
+            let evidence: Value = serde_json::from_str(record)?;
+            assert_eq!(
+                evidence["cleanup"]["result"],
+                if confirmed {
+                    "confirmed"
+                } else {
+                    "unconfirmed"
+                }
+            );
+            assert_eq!(
+                evidence["cleanup"]["steps"]["WaitForSingleObject"],
+                if confirmed { "signaled" } else { "timeout" }
+            );
+            failure["diagnostic"] = json!(original);
+            assert_eq!(failure, execution.staging_launch_failure(&error, None));
+            assert_eq!(failure["category"], category);
+            if confirmed {
+                assert_eq!(failure["result"], "definitely-not-sent");
+                assert_eq!(failure["worker"]["state"], "not_started");
+                assert_eq!(failure["resourceCleanup"], "confirmed");
+            } else {
+                assert_eq!(failure["result"], "uncertain");
+                assert_eq!(failure["resourceCleanup"], "uncertain");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn closes_with_unusable_startup_evidence() -> Result<()> {
