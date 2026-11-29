@@ -28,6 +28,8 @@ use uuid::Uuid;
 use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const LIMIT: Duration = Duration::from_secs(8);
+const UNCONFIRMED_STAGING_EXIT: &str = "Windows staging process exit is unconfirmed";
+const STAGING_DIAGNOSTIC_SEPARATOR: &str = " | windows-job-startup role=guardian ";
 pub(crate) const CLOSE_USAGE: &str = "wfc close DISPATCH [--owner-token TOKEN]";
 
 struct Execution {
@@ -185,7 +187,7 @@ impl Execution {
         evidence: Option<process::StageFailure>,
     ) -> Value {
         let mut failure = if error.is::<process::UnverifiedStageExit>() {
-            self.unknown("Windows staging process exit is unconfirmed")
+            self.unknown(UNCONFIRMED_STAGING_EXIT)
         } else if error
             .downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
@@ -198,10 +200,7 @@ impl Execution {
             (evidence, failure.get_mut("diagnostic"))
         {
             use std::fmt::Write as _;
-            let _ = write!(
-                diagnostic,
-                " | windows-job-startup role=guardian {evidence}"
-            );
+            let _ = write!(diagnostic, "{STAGING_DIAGNOSTIC_SEPARATOR}{evidence}");
         }
         failure
     }
@@ -381,6 +380,32 @@ impl Execution {
             return Ok(Some(saved));
         }
         Ok(None)
+    }
+
+    fn published_staging_diagnostic<'a>(&self, row: &'a Value) -> Option<&'a str> {
+        record_scope(row)?;
+        if row["host"] != "codex"
+            || row["createPending"] == true
+            || !row["publicationDiagnostic"].is_null()
+            || row["backendHandle"] != self.ticket
+        {
+            return None;
+        }
+        let saved = &row["create"];
+        let diagnostic = saved["diagnostic"].as_str()?;
+        let (reason, evidence) = diagnostic.split_once(STAGING_DIAGNOSTIC_SEPARATOR)?;
+        if reason != UNCONFIRMED_STAGING_EXIT {
+            return None;
+        }
+        let mut expected = self.unknown(diagnostic);
+        for field in ["dispatch", "attempt", "round"] {
+            expected[field] = row[field].clone();
+        }
+        if *saved != expected {
+            return None;
+        }
+        process::StageFailure::validate_unconfirmed_cleanup_record(evidence)?;
+        Some(diagnostic)
     }
 
     fn outcome(&self, row: &Value) -> Result<Option<Value>> {
@@ -831,9 +856,16 @@ fn observe_execution(execution: &Execution, row: &Value) -> (Value, Value) {
                 .unwrap_or_else(|| json!({"state":"unknown"}));
             return Ok((worker, outcome));
         }
-        let ready = execution
-            .launch_evidence(row)?
-            .context("missing Windows launch evidence")?;
+        let Some(ready) = execution.launch_evidence(row)? else {
+            // A rejected guardian could not publish private launch evidence.
+            // The saved receipt can explain the uncertainty for this ticket.
+            let saved = match &close {
+                Ok(false) => execution.published_staging_diagnostic(row),
+                _ => None,
+            };
+            let reason = saved.context("missing Windows launch evidence")?;
+            return Ok((json!({"state":"unknown"}), execution.unknown(reason)));
+        };
         for field in ["runtime", "kernel"] {
             let process = process::open(&ready["identity"][field])
                 .context("open Windows runtime or kernel identity")?
@@ -997,6 +1029,10 @@ mod tests {
             let (original, record) = diagnostic
                 .split_once(" | windows-job-startup role=guardian ")
                 .unwrap();
+            assert_eq!(
+                process::StageFailure::validate_unconfirmed_cleanup_record(record).is_some(),
+                !confirmed
+            );
             let evidence: Value = serde_json::from_str(record)?;
             assert_eq!(
                 evidence["cleanup"]["result"],
@@ -1022,6 +1058,176 @@ mod tests {
                 assert_eq!(failure["resourceCleanup"], "uncertain");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn status_reads_published_staging_diagnostic() -> Result<()> {
+        let state = env::temp_dir().join(format!("wfc-staging-status-{}", Uuid::new_v4().simple()));
+        let records = state.join("dispatches");
+        fs::create_dir_all(&records)?;
+        let result = (|| -> Result<()> {
+            let id = "d-00000081";
+            let mut row = json!({"dispatch":id,"attempt":"a-000000000053","round":2,
+                "host":"codex","backend":"bundled","scope":"staging-readback",
+                "windowsExecution":Uuid::new_v4().simple().to_string()});
+            let execution = Execution::new(&state, &row)?;
+            let (error, evidence) = process::tests::rejected_staging(Ok(true), false);
+            let mut create = execution.staging_launch_failure(&error, Some(evidence));
+            for field in ["dispatch", "attempt", "round"] {
+                create[field] = row[field].clone();
+            }
+            row["backendHandle"] = execution.ticket.clone();
+            row["create"] = create.clone();
+            let published = records.join(format!("{id}.json"));
+            write_json(&published, &row, None)?;
+
+            let read_status = || -> Result<Value> {
+                let mut record = assignment::public_record(&records, id)?.unwrap();
+                crate::workflow::observe_dispatch(&state, &records, &mut record, false)?;
+                crate::workflow::project_dispatch(&mut record, &[], true)?;
+                Ok(record)
+            };
+            let check_uncertain = |reason: &Value, close_pending: Value| -> Result<()> {
+                let record = read_status()?;
+                let status = &record["backendObservation"];
+                assert_eq!(status["diagnostic"], *reason);
+                assert_eq!(status["result"], "uncertain");
+                assert_eq!(status["category"], "confirmation_incomplete");
+                assert_eq!(status["resourceCleanup"], "uncertain");
+                assert_eq!(status["alive"], Value::Null);
+                assert_eq!(status["ticket"], execution.ticket);
+                assert_eq!(status["closePending"], close_pending);
+                assert_eq!(record["worker"]["state"], "unknown");
+                assert_eq!(record["state"], "unknown");
+                Ok(())
+            };
+            check_uncertain(&create["diagnostic"], json!(false))?;
+
+            let missing = json!("missing Windows launch evidence");
+            let (_, evidence) = create["diagnostic"]
+                .as_str()
+                .unwrap()
+                .split_once(STAGING_DIAGNOSTIC_SEPARATOR)
+                .unwrap();
+            let evidence: Value = serde_json::from_str(evidence)?;
+            let with_evidence = |evidence: &Value| {
+                json!(format!(
+                    "{UNCONFIRMED_STAGING_EXIT}{STAGING_DIAGNOSTIC_SEPARATOR}{evidence}"
+                ))
+            };
+            for (field, value) in [
+                ("/create", Value::Null),
+                ("/backendHandle", Value::Null),
+                ("/create/ticket/unit", json!("d-00000082")),
+                ("/create/ticket/attempt", json!("a-000000000052")),
+                ("/create/ticket/round", json!(1)),
+                (
+                    "/create/ticket/generation",
+                    json!(Uuid::new_v4().simple().to_string()),
+                ),
+                ("/create/dispatch", json!("d-00000082")),
+                ("/create/attempt", json!("a-000000000052")),
+                ("/create/round", json!(1)),
+                ("/create/result", json!("accepted")),
+                ("/create/category", json!("permission_denied")),
+                ("/create/resourceCleanup", json!("confirmed")),
+                ("/create/alive", json!(true)),
+                ("/create/diagnostic", Value::Null),
+                (
+                    "/create/diagnostic",
+                    json!("Windows runtime did not confirm launch"),
+                ),
+                (
+                    "/create/diagnostic",
+                    with_evidence(&json!({"cleanup":{"result":"unconfirmed"}})),
+                ),
+            ] {
+                let mut invalid = row.clone();
+                *invalid.pointer_mut(field).unwrap() = value;
+                write_json(&published, &invalid, None)?;
+                check_uncertain(&missing, json!(false))
+                    .with_context(|| format!("check {field}"))?;
+            }
+            for (field, value) in [
+                ("worker", json!({"state":"running"})),
+                ("jobActiveProcesses", json!(1)),
+                ("identity", json!({})),
+            ] {
+                let mut invalid = row.clone();
+                invalid["create"][field] = value;
+                write_json(&published, &invalid, None)?;
+                check_uncertain(&missing, json!(false))
+                    .with_context(|| format!("check create {field}"))?;
+            }
+            for (field, value) in [
+                ("/child/IsProcessInJob", json!("out")),
+                ("/cleanup/steps/WaitForSingleObject", Value::Null),
+                ("/cleanup/steps/WaitForSingleObject", json!("signaled")),
+                ("/cleanup/steps/kill", json!(true)),
+            ] {
+                let mut invalid = evidence.clone();
+                *invalid.pointer_mut(field).unwrap() = value;
+                let mut row = row.clone();
+                row["create"]["diagnostic"] = with_evidence(&invalid);
+                write_json(&published, &row, None)?;
+                check_uncertain(&missing, json!(false))
+                    .with_context(|| format!("check evidence {field}"))?;
+            }
+            fs::remove_file(&published)?;
+            let pending = assignment::reserve(&records, id, &row)?;
+            check_uncertain(&missing, json!(false))?;
+            write_json(&published, &row, None)?;
+            assignment::finish_publication(&pending)?;
+
+            execution.ensure_parent()?;
+            ensure_directory(&execution.dir)?;
+            execution.write(
+                "uncertain.json",
+                execution.unknown("private runtime evidence"),
+            )?;
+            check_uncertain(&json!("private runtime evidence"), json!(false))?;
+            fs::remove_file(execution.dir.join("uncertain.json"))?;
+
+            execution.write("ready.json", json!({"result":"accepted","identity":{}}))?;
+            check_uncertain(&json!("verify Windows launch identity"), json!(false))?;
+            let identity = process::current_identity()?;
+            execution.write(
+                "ready.json",
+                json!({"result":"accepted","alive":true,"owned":true,
+                "identity":{"runtime":identity,"kernel":identity,"worker":identity}}),
+            )?;
+            let ready = read_status()?;
+            assert_eq!(ready["backendObservation"]["result"], "accepted");
+            assert_eq!(ready["backendObservation"]["diagnostic"], Value::Null);
+            assert_eq!(ready["worker"]["state"], "running");
+            fs::remove_file(execution.dir.join("ready.json"))?;
+
+            execution.write(
+                "finished.json",
+                execution.failed("permission_denied", "private completion evidence"),
+            )?;
+            let finished = read_status()?;
+            assert_eq!(
+                finished["backendObservation"]["diagnostic"],
+                "private completion evidence"
+            );
+            assert_eq!(
+                finished["backendObservation"]["resourceCleanup"],
+                "confirmed"
+            );
+            assert_eq!(finished["worker"]["state"], "not_started");
+            fs::remove_file(execution.dir.join("finished.json"))?;
+
+            execution.request_close()?;
+            check_uncertain(&missing, json!(true))?;
+            execution.write("close.json", json!({"operation":"invalid"}))?;
+            check_uncertain(&json!("read Windows close intent"), Value::Null)?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&state);
+        result?;
+        cleanup?;
         Ok(())
     }
 

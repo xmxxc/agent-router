@@ -91,6 +91,52 @@ impl StageFailure {
             "post_launcher_exit_survival": "unobserved",
         }))
     }
+
+    // The JSON suffix is also stored in published guardian diagnostics.
+    pub(crate) fn validate_unconfirmed_cleanup_record(text: &str) -> Option<()> {
+        let record: Value = serde_json::from_str(text).ok()?;
+        let retry = record["creation"]
+            .get("no_window_retry")
+            .map(|_| ERROR_ACCESS_DENIED as i32);
+        let creation = creation_observation(retry, None);
+        let child = &record["child"];
+        let membership = recorded_membership(&child["IsProcessInJob"])?;
+        if membership == Ok(false) {
+            return None;
+        }
+        let pid = recorded_result(&child["GetProcessId"], |value| {
+            recorded_u32(value).filter(|pid| *pid != 0)
+        })?;
+        let created = recorded_result(&child["GetProcessTimes_creation_filetime"], |value| {
+            value.as_str()?.parse().ok()
+        })?;
+        let child = child_observation(
+            membership,
+            pid.map_err(recorded_io_error),
+            created.map_err(recorded_io_error),
+        );
+        let steps = StageCleanup::from_unconfirmed_record(&record["cleanup"]["steps"])?;
+        let cleanup = json!({"result":"unconfirmed", "steps":steps.observation()});
+        let parent = &record["parent"];
+        let membership = recorded_membership(&parent["IsProcessInJob"])?;
+        let limits = if membership == Ok(true) {
+            if parent["direct_limits"] == "unknown" {
+                recorded_result(&parent["QueryInformationJobObject"], |_| None)?
+            } else {
+                let flags = parent["direct_limits"]["flags"]
+                    .as_str()?
+                    .strip_prefix("0x")?;
+                Ok(u32::from_str_radix(flags, 16).ok()?)
+            }
+        } else {
+            Ok(0)
+        };
+        let parent = parent_observation(membership.map_err(recorded_io_error), || {
+            limits.map_err(recorded_io_error)
+        });
+        let expected = Self::new(creation, child, cleanup, parent);
+        (expected.to_string() == text).then_some(())
+    }
 }
 
 pub(crate) fn background(
@@ -187,6 +233,44 @@ fn observed<T>(result: io::Result<T>, success: impl FnOnce(T) -> Value) -> Value
         Ok(value) => success(value),
         Err(error) => observed_error(error.raw_os_error()),
     }
+}
+
+fn recorded_result<T>(
+    value: &Value,
+    success: impl FnOnce(&Value) -> Option<T>,
+) -> Option<Result<T, Option<i32>>> {
+    if let Some(value) = success(value) {
+        return Some(Ok(value));
+    }
+    if value["result"] != "error" {
+        return None;
+    }
+    let code = value.get("os_error")?;
+    let code = if code.is_null() {
+        None
+    } else {
+        Some(i32::try_from(code.as_i64()?).ok()?)
+    };
+    Some(Err(code))
+}
+
+fn recorded_io_error(code: Option<i32>) -> io::Error {
+    code.map_or_else(
+        || io::Error::other("recorded Windows API error"),
+        io::Error::from_raw_os_error,
+    )
+}
+
+fn recorded_u32(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok()
+}
+
+fn recorded_membership(value: &Value) -> Option<Result<bool, Option<i32>>> {
+    recorded_result(value, |value| match value.as_str()? {
+        "in" => Some(true),
+        "out" => Some(false),
+        _ => None,
+    })
 }
 
 fn creation_observation(retry_error: Option<i32>, error: Option<Option<i32>>) -> Value {
@@ -289,6 +373,47 @@ struct StageCleanup {
 }
 
 impl StageCleanup {
+    fn from_unconfirmed_record(steps: &Value) -> Option<Self> {
+        let kill = recorded_result(&steps["kill"], |value| (value == "ok").then_some(()))?;
+        let mut cleanup = Self {
+            kill: Some(kill),
+            ..Self::default()
+        };
+        if kill.is_err() {
+            let poll = recorded_result(&steps["WaitForSingleObject_poll"], |value| {
+                match value.as_str()? {
+                    "signaled" => Some(WAIT_OBJECT_0),
+                    "timeout" => Some(WAIT_TIMEOUT),
+                    _ => None,
+                }
+            })?;
+            cleanup.poll_exit = Some(poll);
+            if poll == Ok(WAIT_OBJECT_0) {
+                cleanup.exit_code =
+                    Some(recorded_result(
+                        &steps["GetExitCodeProcess"],
+                        |value| match value["result"].as_str() {
+                            Some("ok") => recorded_u32(&value["exit_code"]),
+                            _ => None,
+                        },
+                    )?);
+            }
+        }
+        if kill.is_ok() || cleanup.exit_code.is_some_and(|exit| exit.is_ok()) {
+            cleanup.wait = Some(recorded_result(&steps["WaitForSingleObject"], |value| {
+                if value == "timeout" {
+                    Some(WAIT_TIMEOUT)
+                } else if value["result"] == "unexpected" {
+                    recorded_u32(&value["wait_status"])
+                        .filter(|status| *status != WAIT_FAILED && *status != WAIT_OBJECT_0)
+                } else {
+                    None
+                }
+            })?);
+        }
+        Some(cleanup)
+    }
+
     fn observation(self) -> Value {
         let mut steps = serde_json::Map::new();
         if let Some(kill) = self.kill {
@@ -880,6 +1005,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn staging_cleanup_readback_accepts_each_unconfirmed_path() {
+        let (error, mut failure) = rejected_staging(Ok(true), false);
+        let kill = Some(Err(Some(5)));
+        for steps in [
+            StageCleanup {
+                kill,
+                poll_exit: Some(Err(Some(6))),
+                ..StageCleanup::default()
+            },
+            StageCleanup {
+                kill,
+                poll_exit: Some(Ok(WAIT_TIMEOUT)),
+                ..StageCleanup::default()
+            },
+            StageCleanup {
+                kill,
+                poll_exit: Some(Ok(WAIT_OBJECT_0)),
+                exit_code: Some(Err(None)),
+                ..StageCleanup::default()
+            },
+            StageCleanup {
+                kill,
+                poll_exit: Some(Ok(WAIT_OBJECT_0)),
+                exit_code: Some(Ok(37)),
+                wait: Some(Err(Some(6))),
+            },
+            StageCleanup {
+                kill: Some(Ok(())),
+                wait: Some(Ok(42)),
+                ..StageCleanup::default()
+            },
+        ] {
+            failure.0["cleanup"] = cleanup_observation(&error, steps);
+            assert!(
+                StageFailure::validate_unconfirmed_cleanup_record(&failure.to_string()).is_some(),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
     fn staging_evidence_keeps_child_identity_and_native_errors_separate() {
         for (membership, time, expected) in [
             (Ok(true), Ok(134455667788990000), json!("in")),
@@ -918,29 +1084,33 @@ pub(crate) mod tests {
 
     #[test]
     fn staging_membership_preserves_authorization_and_error_precedence() {
-        for (membership, confirmed, expected) in [
-            (Ok(false), false, None),
+        let in_job = Some("enclosing Windows Job prevents detachment");
+        for (mask, membership, confirmed, expected) in [
+            (0x2800, Ok(false), false, None),
+            (0x2800, Ok(true), true, in_job),
+            (0x1800, Ok(true), true, in_job),
+            (0, Ok(true), true, in_job),
             (
-                Ok(true),
-                true,
-                Some("enclosing Windows Job prevents detachment"),
-            ),
-            (
+                0x2800,
                 Err(6),
                 true,
                 Some("verify Windows staging process Job membership"),
             ),
             (
+                0x2800,
                 Ok(true),
                 false,
                 Some("could not verify exit of the Windows staging process"),
             ),
             (
+                0x2800,
                 Err(6),
                 false,
                 Some("could not verify exit of the Windows staging process"),
             ),
         ] {
+            let parent = parent_observation(Ok(true), || Ok(mask));
+            assert_eq!(parent["direct_limits"]["flags"], format!("0x{mask:08x}"));
             let mut stopped = false;
             let result = verify_staged(membership.map_err(io::Error::from_raw_os_error), || {
                 stopped = true;
