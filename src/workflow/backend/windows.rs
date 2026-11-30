@@ -173,9 +173,14 @@ impl Execution {
     }
 
     fn launch_failure(&self, error: &anyhow::Error) -> Value {
+        let operation = if error.is::<process::EnclosingJob>() {
+            "enclosing Windows Job prevents detachment (IsProcessInJob during Windows staging)"
+        } else {
+            "start Windows runtime"
+        };
         self.failed(
             process::launch_category(error.downcast_ref()),
-            &diagnostic("start Windows runtime", error),
+            &diagnostic(operation, error),
         )
     }
 

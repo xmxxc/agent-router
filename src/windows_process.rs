@@ -71,6 +71,28 @@ pub(crate) fn launch_category(error: Option<&io::Error>) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct EnclosingJob;
+
+impl std::fmt::Display for EnclosingJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("enclosing Windows Job prevents detachment")
+    }
+}
+
+fn verify_staging_job(process: RawHandle) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // A query of the immediate Job's flags cannot establish what its
+    // ancestors will do when the host exits.
+    if in_job(process, null_mut())
+        .context("verify Windows staging process Job membership (IsProcessInJob)")?
+    {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied)).context(EnclosingJob);
+    }
+    Ok(())
+}
+
 pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
     // Both callers gate their child on stdin. Verify detachment before
     // sending authority to launch a worker or deliver relay messages.
@@ -85,20 +107,11 @@ pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
         }
         result => result,
     }?;
-    match in_job(child.as_raw_handle(), null_mut()) {
-        Ok(false) => Ok(child),
-        Ok(true) => {
-            stop_staged(&mut child)?;
-            Err(
-                anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
-                    .context("enclosing Windows Job prevents detachment"),
-            )
-        }
-        Err(error) => {
-            stop_staged(&mut child)?;
-            Err(anyhow::Error::new(error).context("verify Windows staging process Job membership"))
-        }
+    if let Err(error) = verify_staging_job(child.as_raw_handle()) {
+        stop_staged(&mut child)?;
+        return Err(error);
     }
+    Ok(child)
 }
 
 #[derive(Debug)]
@@ -463,6 +476,58 @@ pub(crate) mod tests {
     };
 
     const FIXTURE: &str = "WFC_TEST_PRIVATE_JOB_MEMBER";
+
+    #[test]
+    fn staging_rejects_child_membership_under_both_job_policies() -> anyhow::Result<()> {
+        for flags in [0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE] {
+            let raw = unsafe { CreateJobObjectW(null_mut(), null()) };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            let job = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            limits.BasicLimitInformation.LimitFlags = flags;
+            check(unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle().cast(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            })?;
+            let mut child = fixture("leaf")?;
+            let observed = (|| -> io::Result<_> {
+                check(unsafe { AssignProcessToJobObject(raw, child.as_raw_handle().cast()) })?;
+                Ok((
+                    in_job(unsafe { GetCurrentProcess() }.cast(), raw)?,
+                    in_job(child.as_raw_handle(), raw)?,
+                    verify_staging_job(child.as_raw_handle()),
+                ))
+            })();
+            stop_staged(&mut child)?;
+            let (parent_member, child_member, result) = observed?;
+            assert!(!parent_member && child_member);
+            let error = result.unwrap_err();
+            assert!(error.is::<EnclosingJob>());
+            assert_eq!(
+                error.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::PermissionDenied)
+            );
+            assert!(exit_code(child.as_raw_handle())?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_reports_membership_query_failure_without_job_classification() {
+        let error = verify_staging_job(null_mut()).unwrap_err();
+        assert!(error.to_string().contains("IsProcessInJob"));
+        assert!(!error.is::<EnclosingJob>());
+        assert_eq!(
+            error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error),
+            Some(winapi::shared::winerror::ERROR_INVALID_HANDLE as i32)
+        );
+    }
 
     pub(crate) fn fixture(kind: &str) -> io::Result<Child> {
         Command::new(std::env::current_exe()?)

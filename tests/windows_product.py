@@ -467,6 +467,27 @@ def main(candidate, root, queue_only=False):
                     or list((state / "relays").glob("*.json"))
                     or queue.exists() or (state / "windows-bundled").exists()):
                 raise AssertionError("Unexpected lifecycle activity after refused relay detachment")
+            blocked, report = dispatch("blocked guardian", "blocked-guardian", "hold", check=False)
+            assert blocked.returncode == 1 and blocked.stdout == "", blocked
+            assert "definitely-not-sent" in blocked.stderr, blocked
+            blocked_row, = cli("status")["dispatches"]
+            blocked_id = blocked_row["dispatch"]
+            notes.append(blocked_id)
+            assert blocked_row["scope"] == "blocked-guardian", blocked_row
+            assert blocked_row["create"]["category"] == "permission_denied", blocked_row
+            assert blocked_row["worker"]["state"] == "not_started", blocked_row
+            assert blocked_row["backendAlive"] is False, blocked_row
+            execution = state / "windows-bundled" / blocked_row["windowsExecution"]
+            assert not (execution / "ready.json").exists()
+            assert not report.exists() and not queue.exists()
+            closed = cli("close", blocked_id)
+            assert closed["result"] == "completed" and closed["resourceCleanup"] == "confirmed", closed
+            assert closed["jobActiveProcesses"] == 0, closed
+            assert "IsProcessInJob" in blocked.stderr, blocked
+            assert "enclosing Windows Job prevents detachment" in blocked.stderr, blocked
+            assert closed["diagnostic"] == blocked_row["create"]["diagnostic"], closed
+            notes.remove(blocked_id)
+            print("Windows guardian fixture: pre-authorization Job refusal, confirmed cleanup")
             print(json.dumps({
                 "status": "enclosing-windows-job",
                 "command": ["wfc.exe", *detach_args],
