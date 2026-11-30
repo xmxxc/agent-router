@@ -1,7 +1,7 @@
 //! One detached runtime owns the Job and the ConPTY kernel for an assignment.
 use super::Launch;
 use crate::{
-    windows_process::{self as process, Job, TICK},
+    windows_process::{self as process, Job, JobInfrastructure, TICK},
     workflow::{
         assignment, controller, messages, record_scope, valid_id, valid_identity,
         writable_state_dir, write_json,
@@ -28,6 +28,8 @@ use uuid::Uuid;
 use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const LIMIT: Duration = Duration::from_secs(8);
+const PREPARE_CONPTY: &str = "prepare Windows pseudoconsole";
+const JOB_OBSERVATION_FAILURE: &str = "job-observation-failure.json";
 pub(crate) const CLOSE_USAGE: &str = "wfc close DISPATCH [--owner-token TOKEN]";
 
 struct Execution {
@@ -36,8 +38,14 @@ struct Execution {
 }
 
 enum WorkerEvidence<'a> {
-    Exited { identity: &'a Value, code: u32 },
-    LaunchRejected { os_error: Option<i32> },
+    Exited {
+        identity: &'a Value,
+        code: u32,
+    },
+    LaunchRejected {
+        os_error: Option<i32>,
+        during_preparation: bool,
+    },
 }
 
 fn valid_launch_identity(identity: &Value) -> bool {
@@ -255,8 +263,12 @@ impl Execution {
                 evidence["identity"] = identity.clone();
                 evidence["workerExit"] = json!(code);
             }
-            Some(WorkerEvidence::LaunchRejected { os_error }) => {
-                evidence["launchRejection"] = json!({"osError":os_error});
+            Some(WorkerEvidence::LaunchRejected {
+                os_error,
+                during_preparation,
+            }) => {
+                evidence["launchRejection"] =
+                    json!({"osError":os_error,"duringPreparation":during_preparation});
             }
             None => (),
         }
@@ -300,7 +312,12 @@ impl Execution {
                 .and_then(Value::as_i64)
                 .and_then(|code| i32::try_from(code).ok())
                 .map(io::Error::from_raw_os_error);
-            let cause = process::diagnostic("start ConPTY worker", system.as_ref());
+            let operation = if rejection.get("duringPreparation") == Some(&Value::Bool(true)) {
+                PREPARE_CONPTY
+            } else {
+                "start ConPTY worker"
+            };
+            let cause = process::diagnostic(operation, system.as_ref());
             let category = process::launch_category(system.as_ref());
             status["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
             status["launchFailure"] = json!({"category":category,"diagnostic":cause});
@@ -642,66 +659,94 @@ fn supervise(
     request: &Value,
 ) -> Result<()> {
     let input = kernel.stdin.take().context("missing kernel input")?;
-    let launched = {
-        // The same ledger serializes close publication and the request that
-        // gives the kernel permission to start the worker.
-        let _ledger = messages::lock_for_publish(state).context("lock Windows launch boundary")?;
-        if execution
-            .close_requested()
-            .context("read Windows close intent at launch")?
-        {
-            None
-        } else {
-            let sent = send_bounded(
-                input,
-                json!({"id":1,"generation":hello["generation"],"unit":execution.ticket["unit"],
-                "op":"spawn","cols":120,"rows":40,"cwd":request["cwd"],"argv":request["argv"],
-                "processIdentity":true,"exactProgram":request["exactProgram"]}),
+    let preparation = (|| -> Result<_> {
+        let input = send_bounded(
+            input,
+            json!({"id":1,"generation":hello["generation"],"unit":execution.ticket["unit"],
+                "op":"prepare-spawn","cols":120,"rows":40}),
+        )?;
+        let reply = kernel_reply(&receiver, &hello, 1)?;
+        let infrastructure = match reply["ok"].as_bool() {
+            Some(true) => job.capture_infrastructure()?,
+            Some(false) => JobInfrastructure::new(),
+            None => anyhow::bail!("unconfirmed ConPTY preparation"),
+        };
+        Ok((input, reply, infrastructure))
+    })();
+    let (input, prepared, infrastructure) = match preparation {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            stop_kernel(&job, &kernel)?;
+            let system = error.downcast_ref::<io::Error>();
+            let cause = diagnostic(PREPARE_CONPTY, &error);
+            return execution.write(
+                "finished.json",
+                execution.failed(process::launch_category(system), &cause),
             );
-            match sent {
-                Ok(input) => Some(input),
-                Err(error) => {
-                    // An outstanding pipe write can complete after timeout.
-                    // Close the Job before releasing the launch boundary.
-                    let _ = stop_kernel(&job, &kernel);
-                    drop(job);
-                    return Err(error).context("send ConPTY worker launch request");
-                }
-            }
         }
     };
-    let Some(input) = launched else {
-        stop_kernel(&job, &kernel)?;
-        return execution.write("finished.json", execution.cancelled());
+    let (input, launch_reply, operation) = if prepared["ok"] == true {
+        let launched = {
+            // The same ledger serializes close publication and the request that
+            // gives the kernel permission to start the worker.
+            let _ledger =
+                messages::lock_for_publish(state).context("lock Windows launch boundary")?;
+            if execution
+                .close_requested()
+                .context("read Windows close intent at launch")?
+            {
+                None
+            } else {
+                let sent = send_bounded(
+                    input,
+                    json!({"id":2,"generation":hello["generation"],"unit":execution.ticket["unit"],
+                        "op":"spawn","cols":120,"rows":40,"cwd":request["cwd"],"argv":request["argv"],
+                        "processIdentity":true,"exactProgram":request["exactProgram"]}),
+                );
+                match sent {
+                    Ok(input) => Some(input),
+                    Err(error) => {
+                        // An outstanding pipe write can complete after timeout.
+                        // Close the Job before releasing the launch boundary.
+                        let _ = stop_kernel(&job, &kernel);
+                        drop(job);
+                        return Err(error).context("send ConPTY worker launch request");
+                    }
+                }
+            }
+        };
+        let Some(input) = launched else {
+            stop_kernel(&job, &kernel)?;
+            return execution.write("finished.json", execution.cancelled());
+        };
+        let reply = kernel_reply(&receiver, &hello, 2)?;
+        (input, reply, "start ConPTY worker")
+    } else {
+        (input, prepared, PREPARE_CONPTY)
     };
-    let spawned = receiver
-        .recv_timeout(LIMIT)
-        .context("ConPTY spawn response timed out or disconnected")?
-        .context("read ConPTY spawn response")?;
-    ensure!(
-        spawned["id"] == 1 && spawned["generation"] == hello["generation"],
-        "invalid kernel spawn response"
-    );
-    if spawned["ok"] == false {
-        let os_error = spawned["osError"]
+    if launch_reply["ok"] == false {
+        let os_error = launch_reply["osError"]
             .as_i64()
             .and_then(|code| i32::try_from(code).ok());
         if let Err(error) = stop_kernel(&job, &kernel) {
             if request["exactProgram"] == true {
                 return execution.record_runtime_failure(
                     &error,
-                    Some(WorkerEvidence::LaunchRejected { os_error }),
+                    Some(WorkerEvidence::LaunchRejected {
+                        os_error,
+                        during_preparation: operation == PREPARE_CONPTY,
+                    }),
                 );
             }
             return Err(error);
         }
         let system = os_error.map(io::Error::from_raw_os_error);
-        let diagnostic = process::diagnostic("start ConPTY worker", system.as_ref());
+        let diagnostic = process::diagnostic(operation, system.as_ref());
         let category = process::launch_category(system.as_ref());
         return execution.write("finished.json", execution.failed(category, &diagnostic));
     }
-    ensure!(spawned["ok"] == true, "unconfirmed kernel spawn response");
-    let root = &spawned["result"]["identity"];
+    ensure!(launch_reply["ok"] == true, "unconfirmed kernel spawn response");
+    let root = &launch_reply["result"]["identity"];
     let worker = process::open(root)
         .context("open original Windows worker identity")?
         .context("Windows worker creation identity changed")?;
@@ -720,25 +765,74 @@ fn supervise(
     // Keep the protocol pipes open for the lifetime of the kernel. It drains
     // the ConPTY continuously, including when no controller is connected.
     let _lifetime = (input, receiver);
-    monitor_worker(execution, &job, &mut kernel, &worker, &identity, exit)
+    monitor_worker(
+        execution,
+        &job,
+        &infrastructure,
+        &mut kernel,
+        &worker,
+        &identity,
+        exit,
+    )
+}
+
+fn kernel_reply(receiver: &mpsc::Receiver<Result<Value>>, hello: &Value, id: u64) -> Result<Value> {
+    let reply = receiver
+        .recv_timeout(LIMIT)
+        .context("ConPTY response timed out or disconnected")?
+        .context("read ConPTY response")?;
+    ensure!(
+        reply["id"] == id && reply["generation"] == hello["generation"],
+        "invalid kernel response"
+    );
+    Ok(reply)
 }
 
 fn monitor_worker(
     execution: &Execution,
     job: &Job,
+    infrastructure: &JobInfrastructure,
     kernel: &mut Child,
     worker: &OwnedHandle,
     identity: &Value,
     mut exit: Option<u32>,
 ) -> Result<()> {
     let completed = (|| -> Result<()> {
+        let mut job_observation_failed = false;
         loop {
             let close = matches!(execution.close_requested(), Ok(true));
             if exit.is_none() {
                 exit = process::exit_code(worker.as_raw_handle())?;
             }
             let kernel_exited = kernel.try_wait()?.is_some();
-            if close || kernel_exited || (exit.is_some() && job.active()? <= 1) {
+            let natural = !close && !kernel_exited && exit.is_some() && {
+                match job.only_infrastructure(infrastructure) {
+                    Ok(only_infrastructure) => {
+                        if job_observation_failed {
+                            let removed =
+                                fs::remove_file(execution.dir.join(JOB_OBSERVATION_FAILURE));
+                            job_observation_failed =
+                                removed.is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
+                        }
+                        only_infrastructure
+                    }
+                    Err(error) => {
+                        // Keep the Job alive when there may be descendants. A
+                        // later snapshot or explicit close can still finish it.
+                        if !job_observation_failed {
+                            let cause =
+                                process::diagnostic("inspect Windows Job members", Some(&error));
+                            job_observation_failed = execution
+                                .write(JOB_OBSERVATION_FAILURE, json!({"diagnostic":cause}))
+                                .is_ok();
+                        }
+                        false
+                    }
+                }
+            };
+            if close || kernel_exited || natural {
+                // The eligibility snapshot may have raced a published close.
+                let close = close || matches!(execution.close_requested(), Ok(true));
                 stop_kernel(job, kernel)?;
                 // A worker that exited before the Job snapshot has its own handle.
                 let code = process::wait_for_exit(worker.as_raw_handle(), 5000)?
@@ -815,7 +909,7 @@ fn observe_execution(execution: &Execution, row: &Value) -> (Value, Value) {
                 .unwrap_or_else(|| json!({"state":"unknown"}));
             return Ok((worker, outcome));
         }
-        let ready = execution
+        let mut ready = execution
             .launch_evidence(row)?
             .context("missing Windows launch evidence")?;
         for field in ["runtime", "kernel"] {
@@ -838,6 +932,14 @@ fn observe_execution(execution: &Execution, row: &Value) -> (Value, Value) {
             Some(code) => json!({"state":"exited","exit_code":code,"signal":null}),
             None => json!({"state":"running"}),
         };
+        if let Some(failure) = execution.read(JOB_OBSERVATION_FAILURE)? {
+            let cause = failure["diagnostic"]
+                .as_str()
+                .context("invalid Windows Job observation evidence")?;
+            ready["result"] = json!("uncertain");
+            ready["resourceCleanup"] = json!("uncertain");
+            ready["diagnostic"] = json!(cause);
+        }
         Ok((worker, ready))
     })();
     let (worker, mut status) = observed.unwrap_or_else(|error| {
@@ -1159,7 +1261,15 @@ mod tests {
                     drop(worker.stdin.take());
                     assert_eq!(worker.wait()?.code(), Some(37));
                 }
-                monitor_worker(&execution, &job, &mut kernel, &handle, &identity, None)?;
+                monitor_worker(
+                    &execution,
+                    &job,
+                    &JobInfrastructure::new(),
+                    &mut kernel,
+                    &handle,
+                    &identity,
+                    None,
+                )?;
                 assert!(process::exit_code(handle.as_raw_handle())?.is_some());
                 kernel.wait()?;
                 worker.wait()?;
@@ -1207,7 +1317,10 @@ mod tests {
             ensure_directory(&execution.dir)?;
             execution.record_runtime_failure(
                 &anyhow::anyhow!("fixture Job evidence unavailable"),
-                Some(WorkerEvidence::LaunchRejected { os_error: Some(2) }),
+                Some(WorkerEvidence::LaunchRejected {
+                    os_error: Some(2),
+                    during_preparation: false,
+                }),
             )?;
             let (worker, status) = observe(&state, &row)?;
             assert_eq!(worker["state"], "not_started");

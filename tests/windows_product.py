@@ -25,6 +25,7 @@ class Process:
     api.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
     api.OpenProcess.restype = wt.HANDLE
     api.GetProcessTimes.argtypes = (wt.HANDLE,) + (ct.POINTER(wt.FILETIME),) * 4
+    api.GetExitCodeProcess.argtypes = (wt.HANDLE, ct.POINTER(wt.DWORD))
     api.IsProcessInJob.argtypes = (wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
     api.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
     api.WaitForSingleObject.restype = wt.DWORD
@@ -58,6 +59,13 @@ class Process:
             raise ct.WinError(ct.get_last_error())
         return bool(member.value)
 
+    def exit_code(self, timeout=5000):
+        assert self.exited(timeout)
+        code = wt.DWORD()
+        if not self.api.GetExitCodeProcess(self.handle, ct.byref(code)):
+            raise ct.WinError(ct.get_last_error())
+        return code.value
+
     def close(self):
         self.api.CloseHandle(self.handle)
 
@@ -70,6 +78,13 @@ def until(read, limit=10):
             return result
         time.sleep(0.1)
     raise AssertionError(f"condition did not become true in {limit}s")
+
+
+def assert_cleanup_after_exit_259(observed, identity):
+    assert observed["worker"] == {"state": "exited", "exit_code": 259, "signal": None}, observed
+    assert observed["identity"] == identity and observed["result"] == "completed", observed
+    assert observed["alive"] is False and observed["resourceCleanup"] == "confirmed", observed
+    assert observed["jobActiveProcesses"] == 0, observed
 
 
 @contextmanager
@@ -560,9 +575,37 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         assert row(other["dispatch"])["backendAlive"] is True
         assert cli("close", other["dispatch"])["jobActiveProcesses"] == 0
         fast, _ = dispatch("fast exit", "fast", "fast")
-        fast_exit = until(lambda: row(fast["dispatch"])["worker"]
-                          if row(fast["dispatch"])["backendAlive"] is False else None)
-        assert fast_exit["state"] == "exited" and fast_exit["exit_code"] == 259, fast_exit
+        def natural_result(dispatch_id, identity):
+            def finished():
+                latest = row(dispatch_id)
+                return latest if latest["backendAlive"] is False else None
+
+            terminal = until(finished)
+            observed = terminal["backendObservation"]
+            assert terminal["worker"] == observed["worker"], terminal
+            assert_cleanup_after_exit_259(observed, identity)
+            assert observed["closeEffect"] == "already-exited", observed
+            assert cli("close", dispatch_id) == cli("close", dispatch_id) == observed
+
+        natural_result(fast["dispatch"], fast["create"]["identity"])
+        natural, natural_report = dispatch("natural descendants", "natural", "natural")
+        natural_identity = natural["create"]["identity"]
+        natural_runtime = pin(natural_identity["runtime"])
+        natural_kernel = pin(natural_identity["kernel"])
+        natural_worker = pin(natural_identity["worker"])
+        natural_pid_path = natural_report.with_suffix(".pid")
+        natural_leaf = Process(int(until(lambda: natural_pid_path.read_text()
+                                         if natural_pid_path.exists() else None)))
+        processes.append(natural_leaf)
+        natural_report.with_suffix(".root-release").touch()
+        assert natural_worker.exit_code() == 259 and not natural_leaf.exited(250)
+        natural_live = row(natural["dispatch"])
+        assert natural_live["backendAlive"] is True and natural_live["worker"]["exit_code"] == 259, natural_live
+        assert not natural_kernel.exited() and not natural_runtime.exited()
+        natural_report.with_suffix(".leaf-release").touch()
+        assert natural_leaf.exit_code() == 31
+        natural_result(natural["dispatch"], natural_identity)
+        assert natural_kernel.exited(5000) and natural_runtime.exited(5000)
         lost, lost_report = dispatch("lost runtime", "lost", "hold")
         identity_lost = lost["create"]["identity"]
         lost_runtime = pin(identity_lost["runtime"], own_runtime=True)

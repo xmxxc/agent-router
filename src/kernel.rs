@@ -1,7 +1,7 @@
 //! Extracted PTY kernel. Private stdio protocol; lifecycle containment belongs to WFC runtime.
 use anyhow::{bail, ensure, Context, Result};
 use ghostty_vt::Terminal;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
@@ -129,7 +129,7 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
-fn spawn(v: &Value, tx: mpsc::SyncSender<Event>) -> Result<Unit> {
+fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> Result<Unit> {
     let (cols, rows) = size(v)?;
     let argv = v["argv"].as_array().context("missing argv")?;
     ensure!(!argv.is_empty(), "empty argv");
@@ -147,7 +147,10 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>) -> Result<Unit> {
     if let Some(cwd) = v["cwd"].as_str() {
         cmd.cwd(cwd);
     }
-    let pair = native_pty_system().openpty(pty_size(cols, rows))?;
+    let pair = match prepared {
+        Some(pair) => pair,
+        None => native_pty_system().openpty(pty_size(cols, rows))?,
+    };
     let mut reader = pair.master.try_clone_reader()?;
     let mut pty_writer = pair.master.take_writer()?;
     let (write_tx, write_rx) = mpsc::sync_channel::<WriteRequest>(WRITE_CAPACITY);
@@ -239,14 +242,36 @@ fn handle(
     v: &Value,
     generation: &str,
     units: &mut HashMap<String, Unit>,
+    prepared: &mut Option<(String, PtySize, PtyPair)>,
     tx: &mpsc::SyncSender<Event>,
 ) -> Result<Option<Value>> {
     ensure!(string(v, "generation")? == generation, "stale_generation");
     let name = string(v, "unit")?;
     let op = string(v, "op")?;
+    if cfg!(windows) && op == "prepare-spawn" {
+        ensure!(
+            prepared.is_none() && !units.contains_key(name),
+            "unit_exists"
+        );
+        let (cols, rows) = size(v)?;
+        let dimensions = pty_size(cols, rows);
+        let pair = native_pty_system().openpty(dimensions)?;
+        *prepared = Some((name.to_owned(), dimensions, pair));
+        return Ok(Some(json!({})));
+    }
     if op == "spawn" {
         ensure!(!units.contains_key(name), "unit_exists");
-        let unit = spawn(v, tx.clone())?;
+        let pair = if let Some((unit, dimensions, _)) = prepared.as_ref() {
+            let (cols, rows) = size(v)?;
+            ensure!(
+                unit == name && *dimensions == pty_size(cols, rows),
+                "wrong prepared unit"
+            );
+            prepared.take().map(|(_, _, pair)| pair)
+        } else {
+            None
+        };
+        let unit = spawn(v, tx.clone(), pair)?;
         let result = json!({"nonce": unit.nonce, "pid": unit.child.process_id()});
         #[cfg(windows)]
         let result = if v["processIdentity"] == true {
@@ -342,6 +367,7 @@ pub(super) fn run() -> Result<()> {
         let _ = stdin_tx.send(Event::Disconnect);
     });
     let mut units: HashMap<String, Unit> = HashMap::new();
+    let mut prepared = None;
     while let Ok(event) = rx.recv() {
         match event {
             Event::Disconnect => break,
@@ -370,23 +396,27 @@ pub(super) fn run() -> Result<()> {
                 let request = serde_json::from_str::<Value>(&line);
                 let id = request.as_ref().ok().map(|v| v["id"].clone());
                 #[cfg(windows)]
-                let spawning = request.as_ref().is_ok_and(|v| v["op"] == "spawn");
+                let launch_operation = request.as_ref().ok().and_then(|v| match v["op"].as_str() {
+                    Some("prepare-spawn") => Some("prepare Windows pseudoconsole"),
+                    Some("spawn") => Some("start ConPTY worker"),
+                    _ => None,
+                });
                 let result = request
                     .map_err(anyhow::Error::from)
-                    .and_then(|v| handle(&v, &generation, &mut units, &tx));
+                    .and_then(|v| handle(&v, &generation, &mut units, &mut prepared, &tx));
                 let response = match result {
                     Ok(None) => continue,
                     Ok(Some(result)) => {
                         json!({"id": id, "generation": generation, "ok": true, "result": result})
                     }
                     #[cfg(windows)]
-                    Err(error) if spawning => {
+                    Err(error) if launch_operation.is_some() => {
                         use crate::windows_process as process;
                         let system = error.downcast_ref::<io::Error>();
                         json!({"id":id,"generation":generation,"ok":false,
                             "errorCategory":process::launch_category(system),
                             "osError":system.and_then(io::Error::raw_os_error),
-                            "error":process::diagnostic("start ConPTY worker", system)})
+                            "error":process::diagnostic(launch_operation.unwrap(), system)})
                     }
                     Err(error) => {
                         json!({"id": id, "generation": generation, "ok": false, "error": error.to_string()})

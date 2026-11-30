@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     process::Command,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[link(name = "kernel32")]
@@ -19,6 +19,27 @@ extern "system" {
 
 fn setting(name: &str) -> String {
     env::var(name).unwrap()
+}
+
+fn wait_for_gate(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "fixture gate timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn natural_worker(report: PathBuf) -> ! {
+    let child = Command::new(env::current_exe().unwrap())
+        .arg("natural-leaf")
+        .arg(report.with_extension("leaf-release"))
+        .spawn()
+        .unwrap();
+    let pending = report.with_extension("pid.tmp");
+    fs::write(&pending, child.id().to_string()).unwrap();
+    fs::rename(&pending, report.with_extension("pid")).unwrap();
+    wait_for_gate(&report.with_extension("root-release"));
+    std::process::exit(259);
 }
 
 fn main() {
@@ -69,6 +90,12 @@ fn main() {
             }
         }
         "raw" => (),
+        "fast" => std::process::exit(259),
+        "natural" => natural_worker(PathBuf::from(&args[2])),
+        "natural-leaf" => {
+            wait_for_gate(&PathBuf::from(&args[2]));
+            std::process::exit(31);
+        }
         "worker" => {
             assert!(args.iter().any(|arg| arg == "--no-alt-screen"));
             assert!(!args
@@ -78,6 +105,9 @@ fn main() {
                 std::process::exit(259);
             }
             let report = PathBuf::from(setting("WFC_REPORT"));
+            if args[2] == "natural" {
+                natural_worker(report);
+            }
             if args[2] == "selected" {
                 let exe = env::current_exe().unwrap();
                 let staging = report.with_extension("tmp");

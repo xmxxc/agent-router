@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
-    mem::{size_of, zeroed},
+    mem::{offset_of, size_of, zeroed},
     os::windows::io::{
         AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
     },
@@ -21,7 +21,7 @@ use std::{
 use winapi::{
     shared::{
         minwindef::{FALSE, FILETIME},
-        winerror::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
+        winerror::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, WAIT_TIMEOUT},
     },
     um::{
         handleapi::INVALID_HANDLE_VALUE,
@@ -40,8 +40,9 @@ use winapi::{
         wincon::{GetConsoleProcessList, GetConsoleWindow},
         winnt::{
             JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
-            JobObjectExtendedLimitInformation, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+            JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_PROCESS_TIME, JOB_OBJECT_MSG_NEW_PROCESS,
             PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE,
@@ -337,6 +338,8 @@ pub(crate) struct Job {
     watch: Option<JobWatch>,
 }
 
+pub(crate) type JobInfrastructure = HashMap<u32, OwnedHandle>;
+
 struct JobWatch {
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
@@ -521,6 +524,90 @@ impl Job {
 
     pub(crate) fn active(&self) -> io::Result<u32> {
         Ok(self.accounting()?.ActiveProcesses)
+    }
+
+    fn process_ids(&self, capacity: usize) -> io::Result<Option<Vec<u32>>> {
+        // The variable-length Win32 structure aligns its PID array to ULONG_PTR.
+        let header = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let slots = capacity.max(1);
+        let bytes = slots
+            .checked_mul(size_of::<usize>())
+            .and_then(|bytes| bytes.checked_add(header))
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or_else(unverified_members)?;
+        let mut buffer = vec![0usize; bytes as usize / size_of::<usize>()];
+        let result = check(unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle().cast(),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                null_mut(),
+            )
+        });
+        if let Err(error) = result {
+            return if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        if list.NumberOfAssignedProcesses != list.NumberOfProcessIdsInList {
+            return Ok(None);
+        }
+        let count = list.NumberOfProcessIdsInList as usize;
+        if count > slots {
+            return Err(unverified_members());
+        }
+        buffer[header / size_of::<usize>()..][..count]
+            .iter()
+            .map(|&pid| u32::try_from(pid).map_err(|_| unverified_members()))
+            .collect::<io::Result<_>>()
+            .map(Some)
+    }
+
+    // Call only once ConPTY exists and before any worker launch is authorized.
+    pub(crate) fn capture_infrastructure(&self) -> io::Result<JobInfrastructure> {
+        let mut capacity = self.active()?.max(1) as usize;
+        let pids = loop {
+            if let Some(pids) = self.process_ids(capacity)? {
+                break pids;
+            }
+            capacity = capacity.checked_mul(2).ok_or_else(unverified_members)?;
+        };
+        let mut infrastructure = JobInfrastructure::new();
+        for pid in pids {
+            if let Some(process) = open_pid(pid)? {
+                if self.contains(process.as_raw_handle())? {
+                    self.track(process.as_handle())?;
+                    infrastructure.insert(pid, process);
+                }
+            }
+        }
+        Ok(infrastructure)
+    }
+
+    pub(crate) fn only_infrastructure(
+        &self,
+        infrastructure: &JobInfrastructure,
+    ) -> io::Result<bool> {
+        let Some(pids) = self.process_ids(infrastructure.len())? else {
+            return Ok(false);
+        };
+        for pid in pids {
+            let Some(process) = infrastructure.get(&pid) else {
+                return Ok(false);
+            };
+            // Test the pinned object after the PID snapshot so an old object's
+            // PID cannot stand in for a live member that reused it.
+            if exit_code(process.as_raw_handle())?.is_some()
+                || !self.contains(process.as_raw_handle())?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
