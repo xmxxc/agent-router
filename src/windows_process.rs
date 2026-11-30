@@ -1,18 +1,20 @@
 //! Windows process handles and private job ownership.
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io,
+    io::{self, BufRead, BufReader, Read, Write},
     mem::{size_of, zeroed},
     os::windows::{
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
         process::CommandExt,
     },
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,7 +22,9 @@ use std::{
 use winapi::{
     shared::{
         minwindef::{FALSE, FILETIME},
-        winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
+        winerror::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT,
+        },
     },
     um::{
         handleapi::INVALID_HANDLE_VALUE,
@@ -36,11 +40,13 @@ use winapi::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, FILE_FLAG_OPEN_REPARSE_POINT,
             WAIT_OBJECT_0,
         },
+        wincon::{GetConsoleProcessList, GetConsoleWindow},
         winnt::{
             JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
             JobObjectExtendedLimitInformation, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_MSG_NEW_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_TIME, JOB_OBJECT_MSG_NEW_PROCESS,
             PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE,
         },
     },
@@ -50,6 +56,11 @@ pub(crate) const OPEN_REPARSE_POINT: u32 = FILE_FLAG_OPEN_REPARSE_POINT;
 pub(crate) const NO_WINDOW: u32 = CREATE_NO_WINDOW;
 pub(crate) const TICK: Duration = Duration::from_millis(25);
 const JOB_STOP_LIMIT: Duration = Duration::from_secs(5);
+const STAGING_LIMIT: Duration = Duration::from_secs(5);
+const STAGING_QUERY: u8 = b'?';
+const STAGING_FRAME_LIMIT: usize = 256;
+const TERMINATING_JOB_LIMITS: u32 =
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_TIME | JOB_OBJECT_LIMIT_JOB_TIME;
 
 // Keep only a caller-provided operation and a typed system error. Error
 // chains from process libraries can contain launch arguments or paths.
@@ -72,7 +83,7 @@ pub(crate) fn launch_category(error: Option<&io::Error>) -> &'static str {
 }
 
 #[derive(Debug)]
-pub(crate) struct EnclosingJob;
+pub(crate) struct EnclosingJob(pub(crate) &'static str);
 
 impl std::fmt::Display for EnclosingJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,22 +91,210 @@ impl std::fmt::Display for EnclosingJob {
     }
 }
 
-fn verify_staging_job(process: RawHandle) -> anyhow::Result<()> {
-    use anyhow::Context;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagingEvidence {
+    pid: u32,
+    creation: u64,
+    console: bool,
+    direct_job: Option<u32>,
+}
 
-    // A query of the immediate Job's flags cannot establish what its
-    // ancestors will do when the host exits.
-    if in_job(process, null_mut())
-        .context("verify Windows staging process Job membership (IsProcessInJob)")?
+fn staging_membership(process: RawHandle) -> anyhow::Result<bool> {
+    in_job(process, null_mut())
+        .context("verify Windows staging process Job membership (IsProcessInJob)")
+}
+
+fn current_direct_job() -> anyhow::Result<Option<u32>> {
+    if !staging_membership(unsafe { GetCurrentProcess() }.cast())? {
+        return Ok(None);
+    }
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    check(unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    })
+    .context("query direct Windows staging Job limits (QueryInformationJobObject)")?;
+    Ok(Some(limits.BasicLimitInformation.LimitFlags))
+}
+
+fn has_console() -> io::Result<bool> {
+    if !unsafe { GetConsoleWindow() }.is_null() {
+        return Ok(true);
+    }
+    // CREATE_NO_WINDOW can still give the process its own windowless console.
+    // A shared console can also have no window, so distinguish them by the
+    // real client list rather than by stdio redirection or the creation flag.
+    let mut pid = 0;
+    match unsafe { GetConsoleProcessList(&mut pid, 1) } {
+        1 if pid == std::process::id() => Ok(false),
+        1 => Err(io::Error::from(io::ErrorKind::InvalidData)),
+        0 => {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        _ => Ok(true),
+    }
+}
+
+fn staging_evidence() -> anyhow::Result<StagingEvidence> {
+    let current = unsafe { GetCurrentProcess() }.cast();
+    Ok(StagingEvidence {
+        pid: std::process::id(),
+        creation: creation_time(current)
+            .context("query Windows staging creation time (GetProcessTimes)")?,
+        console: has_console()
+            .context("query Windows staging console (GetConsoleWindow and GetConsoleProcessList)")?,
+        direct_job: current_direct_job()?,
+    })
+}
+
+pub(crate) fn observe_staging(input: &mut impl BufRead) -> anyhow::Result<()> {
+    if input.fill_buf()?.first() == Some(&STAGING_QUERY) {
+        input.consume(1);
+        // Only a newly inherited pipe receives this reply. The challenge
+        // carries no authority. The original request or grant still follows.
+        let mut output = io::stdout().lock();
+        serde_json::to_writer(&mut output, &staging_evidence()?)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+fn read_staging(pipe: impl Read) -> io::Result<StagingEvidence> {
+    let mut reader = BufReader::new(pipe.take(STAGING_FRAME_LIMIT as u64));
+    let mut frame = Vec::new();
+    reader.read_until(b'\n', &mut frame)?;
+    if frame.len() == STAGING_FRAME_LIMIT
+        || frame.pop() != Some(b'\n')
+        || !reader.buffer().is_empty()
     {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied)).context(EnclosingJob);
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    serde_json::from_slice(&frame).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+fn receive_staging(
+    pipe: impl Read + Send + 'static,
+    deadline: Instant,
+) -> anyhow::Result<StagingEvidence> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    // A synchronous pipe read may block. On a staging failure the caller
+    // closes the grant and reaps the child, closing the pipe's only writer.
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(read_staging(pipe));
+        })
+        .context("start Windows staging evidence reader")?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
+        Ok(reply) if Instant::now() < deadline => reply.context("read Windows staging evidence"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe)).context("read Windows staging evidence")
+        }
+        _ => Err(io::Error::from(io::ErrorKind::TimedOut))
+            .context("receive Windows staging evidence before deadline"),
+    }
+}
+
+fn refuse_staging(reason: &'static str) -> anyhow::Error {
+    anyhow::Error::from(io::Error::from(io::ErrorKind::PermissionDenied))
+        .context(EnclosingJob(reason))
+}
+
+fn verify_launcher_job(job: Option<u32>) -> anyhow::Result<()> {
+    let limits = job.ok_or_else(|| refuse_staging("launcher has no matching Job membership"))?;
+    if limits & TERMINATING_JOB_LIMITS != 0 {
+        return Err(refuse_staging(
+            "launcher has a terminating direct Job limit",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_managed_staging(
+    original: RawHandle,
+    launcher: Option<u32>,
+    evidence: StagingEvidence,
+) -> anyhow::Result<()> {
+    verify_launcher_job(launcher)?;
+    let pid = unsafe { GetProcessId(original.cast()) };
+    if pid == 0 {
+        return Err(io::Error::last_os_error()).context("query Windows staging PID (GetProcessId)");
+    }
+    let creation =
+        creation_time(original).context("query Windows staging creation time (GetProcessTimes)")?;
+    let member = staging_membership(original)?;
+    let running = exit_code(original)
+        .context("check Windows staging process liveness")?
+        .is_none();
+    let Some(limits) = evidence
+        .direct_job
+        .filter(|_| pid == evidence.pid && creation == evidence.creation && member && running)
+    else {
+        return Err(io::Error::from(io::ErrorKind::InvalidData))
+            .context("Windows staging evidence does not match the live original process");
+    };
+    if evidence.console {
+        return Err(refuse_staging("staging process has a console"));
+    }
+    if limits & TERMINATING_JOB_LIMITS != 0 {
+        return Err(refuse_staging(
+            "staging process has a terminating direct Job limit",
+        ));
+    }
+    // A member remains subject to the host's Jobs. Their unknown ancestors
+    // and behavior at terminal exit are outside this staging decision.
+    Ok(())
+}
+
+fn verify_staging_job(child: &mut Child) -> anyhow::Result<()> {
+    let original = child.as_raw_handle();
+    if !staging_membership(original)? {
+        return Ok(());
+    }
+    let direct = current_direct_job()?;
+    verify_launcher_job(direct)?;
+    let output = child
+        .stdout
+        .take()
+        .context("missing Windows staging evidence pipe")?;
+    let input = child
+        .stdin
+        .as_mut()
+        .context("missing Windows staging gate")?;
+    let deadline = Instant::now() + STAGING_LIMIT;
+    input
+        .write_all(&[STAGING_QUERY])
+        .context("request Windows staging evidence")?;
+    let evidence = receive_staging(output, deadline)?;
+    let current = current_direct_job()?;
+    verify_managed_staging(original, current, evidence)?;
+    if current != direct {
+        return Err(io::Error::from(io::ErrorKind::InvalidData))
+            .context("launcher Job observation changed during Windows staging");
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut))
+            .context("Windows staging evidence expired before authorization");
     }
     Ok(())
 }
 
 pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
-    // Both callers gate their child on stdin. Verify detachment before
-    // sending authority to launch a worker or deliver relay messages.
+    // A new stdout pipe is reserved for pre-authorization evidence. Both
+    // callers send their original authorization on the child's stdin.
+    command.stdout(Stdio::piped());
     let mut child = match command
         .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
@@ -107,10 +306,11 @@ pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
         }
         result => result,
     }?;
-    if let Err(error) = verify_staging_job(child.as_raw_handle()) {
+    if let Err(error) = verify_staging_job(&mut child) {
         stop_staged(&mut child)?;
         return Err(error);
     }
+    drop(child.stdout.take());
     Ok(child)
 }
 
@@ -468,59 +668,202 @@ fn check(result: i32) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        process::Stdio,
-        sync::mpsc,
-        thread,
-    };
+    use anyhow::ensure;
+    use winapi::um::{winbase::CREATE_NEW_CONSOLE, winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK};
 
     const FIXTURE: &str = "WFC_TEST_PRIVATE_JOB_MEMBER";
 
     #[test]
-    fn staging_rejects_child_membership_under_both_job_policies() -> anyhow::Result<()> {
-        for flags in [0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE] {
-            let raw = unsafe { CreateJobObjectW(null_mut(), null()) };
-            if raw.is_null() {
-                return Err(io::Error::last_os_error().into());
-            }
-            let job = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-            limits.BasicLimitInformation.LimitFlags = flags;
-            check(unsafe {
-                SetInformationJobObject(
-                    job.as_raw_handle().cast(),
-                    JobObjectExtendedLimitInformation,
-                    (&raw mut limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+    fn staging_checks_real_console_and_direct_job_before_authorization() -> anyhow::Result<()> {
+        // Supply the launcher's policy only at the shared decision. The host
+        // may itself have a terminating parent Job. Every child observation
+        // and original-handle check below uses real Windows queries.
+        let launcher = Some(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        with_staging_child(0, CREATE_NO_WINDOW, |original, evidence| {
+            ensure!(!evidence.console && evidence.direct_job == Some(0));
+            verify_managed_staging(original, launcher, evidence)
+        })?;
+        with_staging_child(0, CREATE_NEW_CONSOLE, |original, evidence| {
+            ensure!(evidence.console);
+            check_policy_refusal(
+                verify_managed_staging(original, launcher, evidence),
+                "staging process has a console",
+            )
+        })?;
+        if has_console()? {
+            with_staging_child(0, 0, |original, evidence| {
+                ensure!(evidence.console);
+                check_policy_refusal(
+                    verify_managed_staging(original, launcher, evidence),
+                    "staging process has a console",
                 )
             })?;
-            let mut child = fixture("leaf")?;
-            let observed = (|| -> io::Result<_> {
-                check(unsafe { AssignProcessToJobObject(raw, child.as_raw_handle().cast()) })?;
-                Ok((
-                    in_job(unsafe { GetCurrentProcess() }.cast(), raw)?,
-                    in_job(child.as_raw_handle(), raw)?,
-                    verify_staging_job(child.as_raw_handle()),
-                ))
-            })();
-            stop_staged(&mut child)?;
-            let (parent_member, child_member, result) = observed?;
-            assert!(!parent_member && child_member);
-            let error = result.unwrap_err();
-            assert!(error.is::<EnclosingJob>());
-            assert_eq!(
-                error.downcast_ref::<io::Error>().map(io::Error::kind),
-                Some(io::ErrorKind::PermissionDenied)
-            );
-            assert!(exit_code(child.as_raw_handle())?.is_some());
         }
+        with_staging_child(
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CREATE_NO_WINDOW,
+            |original, evidence| {
+                ensure!(evidence.direct_job == Some(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE));
+                check_policy_refusal(
+                    verify_managed_staging(original, launcher, evidence),
+                    "staging process has a terminating direct Job limit",
+                )
+            },
+        )?;
+        with_staging_child(0, CREATE_NO_WINDOW, |original, evidence| {
+            check_policy_refusal(
+                verify_managed_staging(
+                    original,
+                    Some(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+                    evidence,
+                ),
+                "launcher has a terminating direct Job limit",
+            )
+        })
+    }
+
+    fn check_policy_refusal(result: anyhow::Result<()>, reason: &str) -> anyhow::Result<()> {
+        let Err(error) = result else {
+            anyhow::bail!("staging unexpectedly accepted")
+        };
+        ensure!(
+            error
+                .downcast_ref::<EnclosingJob>()
+                .is_some_and(|job| job.0 == reason),
+            "{error:#}"
+        );
+        ensure!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind)
+                == Some(io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+
+    fn with_staging_child(
+        job_flags: u32,
+        creation_flags: u32,
+        verify: impl FnOnce(RawHandle, StagingEvidence) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let raw = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _job = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        limits.BasicLimitInformation.LimitFlags = job_flags;
+        check(unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        })?;
+        let mut child = fixture_command("stage")?
+            .creation_flags(creation_flags)
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let original = child.as_raw_handle();
+        let observed = (|| -> anyhow::Result<_> {
+            check(unsafe { AssignProcessToJobObject(raw, original.cast()) })?;
+            ensure!(!in_job(unsafe { GetCurrentProcess() }.cast(), raw)? && in_job(original, raw)?);
+            child
+                .stdin
+                .as_mut()
+                .context("missing fixture input")?
+                .write_all(&[STAGING_QUERY])?;
+            let output = child
+                .stderr
+                .take()
+                .context("missing fixture evidence pipe")?;
+            receive_staging(output, Instant::now() + STAGING_LIMIT)
+        })();
+        let verified = observed.and_then(|evidence| verify(original, evidence));
+        stop_staged(&mut child)?;
+        assert!(exit_code(original)?.is_some());
+        verified
+    }
+
+    #[test]
+    fn staging_rejects_mismatched_pid_creation_and_membership() -> anyhow::Result<()> {
+        with_staging_child(0, CREATE_NO_WINDOW, |original, mut evidence| {
+            let launcher = Some(0);
+            let pid = evidence.pid;
+            let creation = evidence.creation;
+            evidence.pid = 0;
+            let invalid = |result: anyhow::Result<()>| -> anyhow::Result<()> {
+                let Err(error) = result else {
+                    anyhow::bail!("staging unexpectedly accepted")
+                };
+                ensure!(
+                    error.downcast_ref::<io::Error>().map(io::Error::kind)
+                        == Some(io::ErrorKind::InvalidData)
+                );
+                Ok(())
+            };
+            invalid(verify_managed_staging(
+                original,
+                launcher,
+                StagingEvidence { ..evidence },
+            ))?;
+            evidence.pid = pid;
+            evidence.creation = creation - 1;
+            invalid(verify_managed_staging(
+                original,
+                launcher,
+                StagingEvidence { ..evidence },
+            ))?;
+            evidence.creation = creation;
+            evidence.direct_job = None;
+            invalid(verify_managed_staging(original, launcher, evidence))
+        })
+    }
+
+    #[test]
+    fn staging_receipt_is_bounded_and_rejects_invalid_frames() -> anyhow::Result<()> {
+        let (read, mut write) = io::pipe()?;
+        write.write_all(b"partial")?;
+        let error = receive_staging(read, Instant::now() + Duration::from_millis(75)).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+        drop(write);
+        let invalid = &b"partial\n{}\n"[..];
+        let error = receive_staging(invalid, Instant::now() + STAGING_LIMIT).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::InvalidData)
+        );
+        let error = receive_staging(invalid, Instant::now()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staging_keeps_job_free_launch() -> anyhow::Result<()> {
+        if current_direct_job()?.is_some() {
+            eprintln!("Job-free launch requires a Job-free test host");
+            return Ok(());
+        }
+        let mut child = background(&mut fixture_command("leaf")?)?;
+        let member = staging_membership(child.as_raw_handle());
+        drop(child.stdin.take());
+        let exited = wait_for_exit(child.as_raw_handle(), 5000);
+        if !matches!(exited, Ok(Some(_))) {
+            stop_staged(&mut child)?;
+        }
+        assert!(!member?);
+        assert_eq!(exited?, Some(0));
         Ok(())
     }
 
     #[test]
     fn staging_reports_membership_query_failure_without_job_classification() {
-        let error = verify_staging_job(null_mut()).unwrap_err();
+        let error = staging_membership(null_mut()).unwrap_err();
         assert!(error.to_string().contains("IsProcessInJob"));
         assert!(!error.is::<EnclosingJob>());
         assert_eq!(
@@ -530,12 +873,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture(kind: &str) -> io::Result<Child> {
-        Command::new(std::env::current_exe()?)
+        fixture_command(kind)?.spawn()
+    }
+
+    fn fixture_command(kind: &str) -> io::Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .args(["--exact", "windows_process::tests::job_member_fixture", "--nocapture"])
             .env(FIXTURE, kind)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
+            .stdout(Stdio::piped());
+        Ok(command)
     }
 
     #[test]
@@ -566,6 +914,18 @@ pub(crate) mod tests {
             }
             Ok("leaf") => {
                 // The inherited pipe stays open and the leaf blocks in a read.
+                let _ = io::stdin().read_exact(&mut [0]);
+            }
+            Ok("stage") => {
+                // The harness writes only after assigning its own Job. Use
+                // stderr for the reply so the test runner's stdout is separate.
+                let mut query = [0];
+                io::stdin().read_exact(&mut query)?;
+                ensure!(query == [STAGING_QUERY]);
+                let mut output = io::stderr().lock();
+                serde_json::to_writer(&mut output, &staging_evidence()?)?;
+                output.write_all(b"\n")?;
+                drop(output);
                 let _ = io::stdin().read_exact(&mut [0]);
             }
             Ok("exit") => {

@@ -1,4 +1,5 @@
 """Windows public CLI lifecycle with a controlled substitute for Codex."""
+import argparse
 from contextlib import contextmanager, ExitStack, nullcontext
 import ctypes as ct
 from ctypes import wintypes as wt
@@ -24,6 +25,7 @@ class Process:
     api.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
     api.OpenProcess.restype = wt.HANDLE
     api.GetProcessTimes.argtypes = (wt.HANDLE,) + (ct.POINTER(wt.FILETIME),) * 4
+    api.IsProcessInJob.argtypes = (wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
     api.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
     api.WaitForSingleObject.restype = wt.DWORD
     api.TerminateProcess.argtypes = (wt.HANDLE, wt.UINT)
@@ -49,6 +51,12 @@ class Process:
         if result not in (0, 258):
             raise ct.WinError(ct.get_last_error())
         return result == 0
+
+    def in_job(self):
+        member = wt.BOOL()
+        if not self.api.IsProcessInJob(self.handle, None, ct.byref(member)):
+            raise ct.WinError(ct.get_last_error())
+        return bool(member.value)
 
     def close(self):
         self.api.CloseHandle(self.handle)
@@ -379,7 +387,7 @@ def detached_startup(cli, binary, cwd, env, root, task, host):
     print("Windows detached relay fixture: failed parent output, corrupt neighbor, short lifetime, exact ACK")
 
 
-def main(candidate, root, queue_only=False):
+def main(candidate, root, queue_only=False, require_staging_job=None):
     root = Path(os.path.abspath(root)) / f"wfc native {uuid.uuid4().hex[:8]}"
     host = root / "host tools"
     host.mkdir(parents=True)
@@ -513,6 +521,13 @@ def main(candidate, root, queue_only=False):
         runtime = pin(identity["runtime"], own_runtime=True)
         kernel = pin(identity["kernel"])
         worker = pin(identity["worker"])
+        if require_staging_job:
+            expected = require_staging_job == "member"
+            for name, receipt, original in (("relay", relay["process"], relay_proc),
+                                            ("guardian", identity["runtime"], runtime)):
+                member = original.in_job()
+                assert member == expected, (name, receipt, member)
+                print(json.dumps({"staging": name, "identity": receipt, "inJob": member}), flush=True)
         leaf_pid = until(lambda: report.with_suffix(".pid").read_text()
                          if report.with_suffix(".pid").exists() else None)
         leaf = Process(int(leaf_pid))
@@ -618,6 +633,11 @@ def main(candidate, root, queue_only=False):
 
 
 if __name__ == "__main__":
-    args = [arg for arg in sys.argv[1:] if arg != "--queue-only"]
-    sys.exit(main(Path(args[0]).resolve(), Path(args[1] if len(args) > 1 else "target"),
-                  queue_only="--queue-only" in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("root", nargs="?", type=Path, default=Path("target"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--queue-only", action="store_true")
+    mode.add_argument("--require-staging-job", choices=("member", "outside"))
+    args = parser.parse_args()
+    sys.exit(main(args.candidate.resolve(), args.root, args.queue_only, args.require_staging_job))

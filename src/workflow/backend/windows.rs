@@ -173,14 +173,14 @@ impl Execution {
     }
 
     fn launch_failure(&self, error: &anyhow::Error) -> Value {
-        let operation = if error.is::<process::EnclosingJob>() {
-            "enclosing Windows Job prevents detachment (IsProcessInJob during Windows staging)"
+        let operation = if let Some(job) = error.downcast_ref::<process::EnclosingJob>() {
+            format!("enclosing Windows Job prevents detachment (IsProcessInJob during Windows staging, {})", job.0)
         } else {
-            "start Windows runtime"
+            "start Windows runtime".to_owned()
         };
         self.failed(
             process::launch_category(error.downcast_ref()),
-            &diagnostic(operation, error),
+            &diagnostic(&operation, error),
         )
     }
 
@@ -446,7 +446,6 @@ pub(super) fn create(
         command
             .arg("--windows-bundled")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
             .stderr(Stdio::null());
         process::background(&mut command)
     })();
@@ -544,7 +543,9 @@ fn frame(reader: impl BufRead) -> Result<Value> {
 }
 
 pub(crate) fn runtime() -> Result<()> {
-    let request = frame(io::stdin().lock())?;
+    let mut input = io::stdin().lock();
+    process::observe_staging(&mut input)?;
+    let request = frame(input)?;
     let state = Path::new(request["state"].as_str().context("missing runtime state")?);
     ensure!(
         state.is_absolute(),

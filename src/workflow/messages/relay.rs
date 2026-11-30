@@ -215,9 +215,9 @@ impl<'a> Relay<'a> {
                 cmd.env("WFC_CONTROLLER_TOKEN", token)
                     .env_remove("WFC_OWNER_TOKEN");
             }
-            cmd.env("WFC_STATE", &state)
-                .stdout(out.try_clone()?)
-                .stderr(out);
+            #[cfg(target_os = "linux")]
+            cmd.stdout(out.try_clone()?);
+            cmd.env("WFC_STATE", &state).stderr(out);
             #[cfg(target_os = "linux")]
             {
                 worker_owner::new_session(&mut cmd);
@@ -335,6 +335,8 @@ impl<'a> Relay<'a> {
                                     &assignments,
                                     budget,
                                     &mut diagnosed,
+                                    #[cfg(windows)]
+                                    detached,
                                 )?
                             }
                         }
@@ -422,7 +424,13 @@ impl<'a> Relay<'a> {
 pub(crate) fn run_detached(args: &[OsString]) -> Result<()> {
     use std::io::Read;
     let mut stage = [0];
-    std::io::stdin().read_exact(&mut stage).context("read detached relay staging grant")?;
+    {
+        let mut input = std::io::stdin().lock();
+        crate::windows_process::observe_staging(&mut input)?;
+        input
+            .read_exact(&mut stage)
+            .context("read detached relay staging grant")?;
+    }
     ensure!(stage == *b"0", "invalid detached relay staging grant");
     controller::require_controller("relay")?;
     let relay = Relay::parse(args)?;
@@ -445,7 +453,7 @@ fn start_detached(
     let result = (|| {
         let identity = process::identity(child.id(), child.as_raw_handle())?;
         let mut grant = child.stdin.take().context("missing relay startup pipe")?;
-        // The child can register only after its detachment has been verified.
+        // The child can register only after the shared staging check passes.
         grant.write_all(b"0").context("stage detached relay registration")?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -554,6 +562,7 @@ fn claim_batch(
     assignments: &ScopeAssignments,
     budget: usize,
     diagnosed: &mut HashSet<u64>,
+    #[cfg(windows)] detached: bool,
 ) -> Result<Option<(Vec<Value>, String)>> {
     let mut messages = Vec::new();
     let mut text = String::from(PREFIX);
@@ -570,7 +579,14 @@ fn claim_batch(
         let size = argument_size(PREFIX) + argument_size(&envelope) + argument_size(SUFFIX) + 1;
         if size > budget {
             if diagnosed.insert(m.id) {
-                println!("router relay: message {} ({}) needs {size} queue argument bytes, limit {budget}; available to wait", m.id, m.message_id);
+                let message = format!("router relay: message {} ({}) needs {size} queue argument bytes, limit {budget}; available to wait", m.id, m.message_id);
+                #[cfg(windows)]
+                if detached {
+                    // Detached stdout belongs to the staging pipe. Stderr is relay.log.
+                    eprintln!("{message}");
+                    continue;
+                }
+                println!("{message}");
             }
             continue;
         }
@@ -839,9 +855,16 @@ mod tests {
             let assignments =
                 scope_assignments(&state, None, None, || false)?.context("missing proof")?;
             let mut inbox = Inbox::open(&state)?;
-            let (batch, _) =
-                claim_batch(&mut inbox, None, &assignments, 16_384, &mut HashSet::new())?
-                    .context("missing current claim")?;
+            let (batch, _) = claim_batch(
+                &mut inbox,
+                None,
+                &assignments,
+                16_384,
+                &mut HashSet::new(),
+                #[cfg(windows)]
+                false,
+            )?
+            .context("missing current claim")?;
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0]["messageId"], "m-current");
             settle(&mut inbox, &batch, true)?;
