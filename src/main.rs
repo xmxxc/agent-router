@@ -1,368 +1,467 @@
-//! Extracted PTY kernel. Private stdio protocol; lifecycle containment belongs to WFC runtime.
-use anyhow::{bail, ensure, Context, Result};
-use ghostty_vt::Terminal;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::{self, BufRead, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread;
-use uuid::Uuid;
+#[cfg(target_os = "linux")]
+mod bundled;
+#[cfg(target_os = "linux")]
+mod host_launch;
+mod kernel;
+#[cfg(windows)]
+mod windows_process;
+mod workflow;
 
-enum Event {
-    Command(String),
-    Output(String, String, Vec<u8>),
-    End(String, String, Option<String>),
-    WriteComplete(Option<Value>, bool),
-    Disconnect,
-}
+use std::env;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::ExitCode;
+use workflow::controller::{self, ControllerError, Owner};
+use workflow::messages::{
+    Ask, Confirm, Done, Wait, ACK_USAGE, ASK_USAGE, DONE_USAGE, RESOLVE_USAGE, WAIT_USAGE,
+};
+#[cfg(target_os = "linux")]
+use workflow::messages::{Reply, REPLY_USAGE};
 
-// 64 output events hold at most 512 KiB of copied PTY bytes. Backpressure
-// reaches the PTY reader instead of growing an unbounded output backlog.
-const EVENT_CAPACITY: usize = 64;
-const WRITE_CAPACITY: usize = 32;
-const INPUT_LIMIT: usize = 2 * 1024 * 1024;
+const RESERVED_COMMANDS: &[&str] = &[
+    #[cfg(not(target_os = "linux"))]
+    "reply",
+    #[cfg(not(target_os = "linux"))]
+    "continue",
+    #[cfg(not(target_os = "linux"))]
+    "nudge",
+    #[cfg(not(target_os = "linux"))]
+    "resume",
+    #[cfg(not(target_os = "linux"))]
+    "handoff",
+    #[cfg(not(target_os = "linux"))]
+    "reclaim",
+    #[cfg(not(any(target_os = "linux", windows)))]
+    "relay",
+];
 
-struct WriteRequest {
-    bytes: Vec<u8>,
-    response: Option<Value>,
-}
+const UNEXPECTED_ARGUMENTS: &str = "wfc: unexpected arguments. See wfc --help";
 
-#[derive(Clone)]
-struct Writer {
-    tx: mpsc::SyncSender<WriteRequest>,
-    overflow: Arc<AtomicBool>,
-}
-
-impl Writer {
-    fn enqueue(&self, bytes: Vec<u8>, response: Option<Value>) -> Result<()> {
-        self.tx
-            .try_send(WriteRequest { bytes, response })
-            .map_err(|_| anyhow::anyhow!("pty_writer_queue_full_or_closed"))
-    }
-}
-
-struct Unit {
-    nonce: String,
-    child: Box<dyn Child + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
-    writer: Writer,
-    terminal: Terminal,
-    cols: u16,
-    rows: u16,
-    exit: Option<portable_pty::ExitStatus>,
-    eof: bool,
-    read_error: Option<String>,
-}
-
-impl Unit {
-    fn poll(&mut self) -> Result<()> {
-        if self.exit.is_none() {
-            self.exit = self.child.try_wait()?;
+fn main() -> anyhow::Result<ExitCode> {
+    match run() {
+        Err(err) if err.is::<ControllerError>() => {
+            eprintln!("{}", err.downcast_ref::<ControllerError>().unwrap());
+            Ok(ExitCode::FAILURE)
         }
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        self.poll()?;
-        if self.exit.is_none() {
-            terminate(&mut *self.child)?;
-            self.exit = Some(self.child.wait()?);
-        }
-        Ok(())
+        result => result,
     }
 }
 
-impl Drop for Unit {
-    fn drop(&mut self) {
-        let _ = self.close();
-    }
-}
-
-// portable-pty starts the Unix command with setsid(). Constrain the signal to
-// our still-live, verified group leader. Escaped groups are explicitly unsupported.
-#[cfg(unix)]
-fn terminate(child: &mut dyn Child) -> Result<()> {
-    let pid = i32::try_from(child.process_id().context("missing child PID")?)?;
-    ensure!(pid > 1, "invalid child PID");
-    let group = unsafe { libc::getpgid(pid) };
-    if group == pid {
-        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    } else {
-        child.kill()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn terminate(child: &mut dyn Child) -> Result<()> {
-    // No extracted Windows Job Object ownership: direct child termination only.
-    child.kill()?;
-    Ok(())
-}
-
-fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
-    v[key]
-        .as_str()
-        .with_context(|| format!("missing string {key}"))
-}
-
-fn size(v: &Value) -> Result<(u16, u16)> {
-    let cols = u16::try_from(v["cols"].as_u64().context("missing cols")?)?;
-    let rows = u16::try_from(v["rows"].as_u64().context("missing rows")?)?;
-    ensure!(
-        (1..=1000).contains(&cols) && (1..=1000).contains(&rows),
-        "invalid size"
-    );
-    Ok((cols, rows))
-}
-
-fn pty_size(cols: u16, rows: u16) -> PtySize {
-    PtySize {
-        cols,
-        rows,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
-fn spawn(v: &Value, tx: mpsc::SyncSender<Event>) -> Result<Unit> {
-    let (cols, rows) = size(v)?;
-    let argv = v["argv"].as_array().context("missing argv")?;
-    ensure!(!argv.is_empty(), "empty argv");
-    let mut args = Vec::new();
-    for arg in argv {
-        args.push(arg.as_str().context("argv must contain strings")?);
-    }
-    let mut cmd = CommandBuilder::new(args[0]);
-    cmd.args(&args[1..]);
-    cmd.env("TERM", ghostty_vt::TERM);
-    if let Some(cwd) = v["cwd"].as_str() {
-        cmd.cwd(cwd);
-    }
-    let pair = native_pty_system().openpty(pty_size(cols, rows))?;
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut pty_writer = pair.master.take_writer()?;
-    let (write_tx, write_rx) = mpsc::sync_channel::<WriteRequest>(WRITE_CAPACITY);
-    let writer = Writer {
-        tx: write_tx,
-        overflow: Arc::new(AtomicBool::new(false)),
-    };
-    let write_events = tx.clone();
-    thread::spawn(move || {
-        while let Ok(request) = write_rx.recv() {
-            // Only this thread writes the PTY. Each input/paste and terminal
-            // query response is one FIFO item; their bytes cannot interleave.
-            let success = pty_writer
-                .write_all(&request.bytes)
-                .and_then(|_| pty_writer.flush())
-                .is_ok();
-            let response = request.response.map(|mut response| {
-                response["ok"] = json!(success);
-                if success {
-                    response["result"] = json!({"written": true});
-                } else {
-                    response["error"] = json!("pty_write_failed");
-                }
-                response
-            });
-            if write_events
-                .send(Event::WriteComplete(response, success))
-                .is_err()
-                || !success
-            {
-                break;
-            }
+fn run() -> anyhow::Result<ExitCode> {
+    let mut args = env::args_os();
+    let program = args.next().unwrap_or_default();
+    let command = args.next().unwrap_or_else(|| {
+        // Python launches both the bundled companion and the original kernel by path alone.
+        let name = Path::new(&program).file_name().unwrap_or_default();
+        let suffix = env::consts::EXE_SUFFIX;
+        if ["wfc-kernel", "herdr-kernel-prototype"]
+            .iter()
+            .any(|stem| name.eq_ignore_ascii_case(OsStr::new(&format!("{stem}{suffix}"))))
+        {
+            "--kernel".into()
+        } else {
+            "--help".into()
         }
     });
-    let mut terminal = Terminal::new(cols, rows, 1000)?;
-    let reply_writer = writer.clone();
-    terminal.set_write_pty_callback(move |bytes| {
-        // Parsing never waits for PTY input capacity. Saturation is an explicit
-        // kernel failure, observed/contained by the owning runtime.
-        if reply_writer.enqueue(bytes.to_vec(), None).is_err() {
-            reply_writer.overflow.store(true, Ordering::Release);
-        }
-    })?;
-    let child = pair.slave.spawn_command(cmd)?;
-    drop(pair.slave);
-    let nonce = Uuid::new_v4().to_string();
-    let unit = string(v, "unit")?.to_string();
-    let output_nonce = nonce.clone();
-    thread::spawn(move || {
-        let mut buffer = [0; 8192];
-        let error = loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break None,
-                Ok(n) => {
-                    if tx
-                        .send(Event::Output(
-                            unit.clone(),
-                            output_nonce.clone(),
-                            buffer[..n].to_vec(),
-                        ))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                // Linux PTY EIO after slave closure is EOF, not lost terminal data.
-                #[cfg(target_os = "linux")]
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break None,
-                Err(e) => break Some(e.to_string()),
+    let args: Vec<_> = args.collect();
+    match command.to_str() {
+        Some("-h" | "--help") if args.is_empty() => {
+            println!("Usage: wfc [--help | --version]");
+            println!("{}", workflow::DISPATCH_USAGE);
+            println!("{}", workflow::STATUS_USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::reclaim::USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::legacy_import::USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::worker_owner::CLOSE_USAGE);
+            #[cfg(windows)]
+            println!("{}", workflow::backend::windows::CLOSE_USAGE);
+            #[cfg(target_os = "linux")]
+            for usage in [
+                workflow::input::CONTINUE_USAGE,
+                workflow::input::NUDGE_USAGE,
+            ] {
+                println!("{usage}");
             }
-        };
-        let _ = tx.send(Event::End(unit, output_nonce, error));
-    });
-    Ok(Unit {
-        nonce,
-        child,
-        master: pair.master,
-        writer,
-        terminal,
-        cols,
-        rows,
-        exit: None,
-        eof: false,
-        read_error: None,
-    })
-}
-
-fn handle(
-    v: &Value,
-    generation: &str,
-    units: &mut HashMap<String, Unit>,
-    tx: &mpsc::SyncSender<Event>,
-) -> Result<Option<Value>> {
-    ensure!(string(v, "generation")? == generation, "stale_generation");
-    let name = string(v, "unit")?;
-    let op = string(v, "op")?;
-    if op == "spawn" {
-        ensure!(!units.contains_key(name), "unit_exists");
-        let unit = spawn(v, tx.clone())?;
-        let result = json!({"nonce": unit.nonce, "pid": unit.child.process_id()});
-        units.insert(name.to_string(), unit);
-        return Ok(Some(result));
-    }
-    let unit = units.get_mut(name).context("unknown_unit")?;
-    ensure!(string(v, "nonce")? == unit.nonce, "wrong_nonce");
-    unit.poll()?;
-    match op {
-        "read" => Ok(Some(json!({
-            "text": unit.terminal.read_text_viewport((0, 0), (unit.cols - 1, u32::from(unit.rows - 1)), false)?,
-            "screen": format!("{:?}", unit.terminal.active_screen()?),
-            "cols": unit.cols, "rows": unit.rows, "eof": unit.eof, "read_error": unit.read_error,
-            "exit": unit.exit.as_ref().map(|s| json!({"code": s.exit_code(), "signal": s.signal()}))
-        }))),
-        "input" => {
-            ensure!(unit.exit.is_none(), "unit_exited");
-            let text = string(v, "text")?;
-            ensure!(text.len() <= INPUT_LIMIT, "input_too_large");
-            unit.writer.enqueue(
-                text.as_bytes().to_vec(),
-                Some(json!({
-                    "id": v["id"], "generation": generation
-                })),
-            )?;
-            // Completion arrives as an event. The parser keeps consuming output
-            // while input is blocked, so bounded output backpressure cannot deadlock it.
-            Ok(None)
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::herdr::USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::resume::USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", workflow::handoff::USAGE);
+            println!("{DONE_USAGE}");
+            println!("{ASK_USAGE}");
+            #[cfg(target_os = "linux")]
+            println!("{REPLY_USAGE}");
+            println!("{WAIT_USAGE}");
+            #[cfg(any(target_os = "linux", windows))]
+            println!("{}", workflow::messages::relay::USAGE);
+            println!("{ACK_USAGE}");
+            println!("{RESOLVE_USAGE}");
+            println!("{}", controller::USAGE);
+            println!(
+                "Workflow commands reserved for later builds: {}",
+                RESERVED_COMMANDS.join(", ")
+            );
         }
-
-        "resize" => {
-            ensure!(unit.exit.is_none(), "unit_exited");
-            let (cols, rows) = size(v)?;
-            unit.master.resize(pty_size(cols, rows))?;
-            unit.terminal.resize(cols, rows, 1, 1)?;
-            unit.cols = cols;
-            unit.rows = rows;
-            Ok(Some(json!({"cols": cols, "rows": rows})))
+        Some("-V" | "--version") if args.is_empty() => {
+            println!(
+                "wfc {} (Rust, {}, {}, build {})",
+                env!("CARGO_PKG_VERSION"),
+                env!("WFC_TARGET"),
+                env!("WFC_PROFILE"),
+                option_env!("WFC_BUILD_ID")
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or(env!("WFC_BUILT_AT"))
+            );
         }
-        "close" => {
-            unit.close()?;
-            units.remove(name);
-            Ok(Some(json!({"closed": true})))
-        }
-        _ => bail!("unknown_op"),
-    }
-}
-
-fn emit(value: Value) -> Result<()> {
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &value)?;
-    writeln!(out)?;
-    out.flush()?;
-    Ok(())
-}
-
-fn main() -> Result<()> {
-    let generation = Uuid::new_v4().to_string();
-    emit(
-        json!({"event": "hello", "generation": generation, "recovery": "lost", "transport": "private-stdio-ndjson", "protocol": 1, "output_queue_chunks": EVENT_CAPACITY, "output_chunk_bytes": 8192, "write_queue_items": WRITE_CAPACITY}),
-    )?;
-    let (tx, rx) = mpsc::sync_channel(EVENT_CAPACITY);
-    let stdin_tx = tx.clone();
-    thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            match line {
-                Ok(line) => {
-                    if stdin_tx.send(Event::Command(line)).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = stdin_tx.send(Event::Disconnect);
-    });
-    let mut units: HashMap<String, Unit> = HashMap::new();
-    while let Ok(event) = rx.recv() {
-        match event {
-            Event::Disconnect => break,
-            Event::WriteComplete(response, success) => {
-                if let Some(response) = response {
-                    emit(response)?;
-                }
-                ensure!(success, "PTY writer failed");
-            }
-            Event::Output(name, nonce, bytes) => {
-                if let Some(unit) = units.get_mut(&name).filter(|u| u.nonce == nonce) {
-                    unit.terminal.write(&bytes);
-                    ensure!(
-                        !unit.writer.overflow.load(Ordering::Acquire),
-                        "PTY query reply queue saturated"
-                    );
-                }
-            }
-            Event::End(name, nonce, error) => {
-                if let Some(unit) = units.get_mut(&name).filter(|u| u.nonce == nonce) {
-                    unit.eof = true;
-                    unit.read_error = error;
-                }
-            }
-            Event::Command(line) => {
-                let request = serde_json::from_str::<Value>(&line);
-                let id = request.as_ref().ok().map(|v| v["id"].clone());
-                let result = request
-                    .map_err(anyhow::Error::from)
-                    .and_then(|v| handle(&v, &generation, &mut units, &tx));
-                let response = match result {
-                    Ok(None) => continue,
-                    Ok(Some(result)) => {
-                        json!({"id": id, "generation": generation, "ok": true, "result": result})
-                    }
-                    Err(error) => {
-                        json!({"id": id, "generation": generation, "ok": false, "error": error.to_string()})
+        #[cfg(target_os = "linux")]
+        Some("herdr-reconcile") => {
+            use workflow::herdr::{Reconcile, USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{USAGE}");
+            } else {
+                let request = match Reconcile::parse(&args) {
+                    Ok(request) => request,
+                    Err(e) => {
+                        eprintln!("wfc: {e}. {USAGE}");
+                        return Ok(ExitCode::from(2));
                     }
                 };
-                emit(response)?;
+                println!("{}", request.run()?);
             }
         }
+        #[cfg(target_os = "linux")]
+        Some("--claude-session-start") if args.is_empty() => {
+            workflow::host::claude_session_start()?
+        }
+        #[cfg(target_os = "linux")]
+        Some("--herdr-backend") if args.is_empty() => {
+            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let reply = workflow::herdr::submit(request)?;
+            println!("{reply}");
+            if reply["result"] != "accepted" {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some("--herdr-host") if args.len() == 2 => {
+            let spec = host_launch::spec_path(Path::new(&args[0]), Path::new(&args[1]))?;
+            return host_launch::supervise(&spec);
+        }
+        #[cfg(target_os = "linux")]
+        Some(stage @ ("--bundled" | "--bundled-guardian" | "--bundled-runtime"))
+            if args.len() <= 1 =>
+        {
+            return Ok(ExitCode::from(bundled::run(
+                stage,
+                args.first().map(Path::new),
+            )?));
+        }
+        #[cfg(target_os = "linux")]
+        Some("--bundled-user-guardian") if args.is_empty() => {
+            return Ok(ExitCode::from(bundled::run(
+                "--bundled-user-guardian",
+                None,
+            )?));
+        }
+        Some("--kernel") if args.is_empty() => kernel::run()?,
+        #[cfg(windows)]
+        Some("--windows-bundled") if args.is_empty() => workflow::backend::windows::runtime()?,
+        #[cfg(windows)]
+        Some("--windows-relay-queue") if args.len() == 1 => {
+            return workflow::messages::relay::run_windows_queue(&args[0]);
+        }
+        #[cfg(windows)]
+        Some("--windows-detached-relay") => workflow::messages::relay::run_detached(&args)?,
+        Some(name @ ("dispatch" | "status" | "done" | "ask" | "wait" | "ack" | "resolve"))
+            if args == ["--help"]
+                || (matches!(name, "done" | "ask" | "wait" | "ack" | "resolve")
+                    && args == ["-h"]) =>
+        {
+            let usage = match name {
+                "dispatch" => workflow::DISPATCH_USAGE,
+                "status" => workflow::STATUS_USAGE,
+                "done" => DONE_USAGE,
+                "ask" => ASK_USAGE,
+                "wait" => WAIT_USAGE,
+                "ack" => ACK_USAGE,
+                _ => RESOLVE_USAGE,
+            };
+            println!("{usage}");
+        }
+        #[cfg(target_os = "linux")]
+        Some("--relay-queue") if args.len() == 4 => {
+            return workflow::messages::relay::queue_owner::run(
+                &args[0], &args[1], &args[2], &args[3],
+            );
+        }
+        #[cfg(target_os = "linux")]
+        Some("--worker-owner") => workflow::worker_owner::run(&args)?,
+        #[cfg(target_os = "linux")]
+        Some(name @ ("continue" | "nudge")) => {
+            let usage = workflow::input::usage(name);
+            if args == ["--help"] || args == ["-h"] {
+                println!("{usage}");
+            } else {
+                let request = match workflow::input::Request::parse(name, &args) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {usage}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                controller::require_controller(name)?;
+                println!("{}", request.run()?);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some("close") => {
+            use workflow::worker_owner::{close, parse_close, CLOSE_USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{CLOSE_USAGE}");
+            } else {
+                let (id, token) = match parse_close(&args) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {CLOSE_USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                controller::require_controller("close")?;
+                println!("{}", close(id, token)?);
+            }
+        }
+        #[cfg(windows)]
+        Some("close") => {
+            if args == ["--help"] || args == ["-h"] {
+                println!("{}", workflow::backend::windows::CLOSE_USAGE);
+            } else {
+                controller::require_controller("close")?;
+                println!("{}", workflow::backend::windows::close_cli(&args)?);
+            }
+        }
+        Some(name) if name == "owner" || controller::ALIASES.contains(&name) => {
+            let (action, options) = if name == "owner" {
+                match args.split_first() {
+                    Some((action, rest)) => (action.to_str().unwrap_or_default(), rest),
+                    None => ("", args.as_slice()),
+                }
+            } else {
+                (name, args.as_slice())
+            };
+            if args == ["--help"]
+                || args == ["-h"]
+                || (controller::ALIASES.contains(&action)
+                    && (options == ["--help"] || options == ["-h"]))
+            {
+                println!("{}", controller::USAGE);
+            } else {
+                if !controller::ALIASES.contains(&action) {
+                    eprintln!("wfc: {}", controller::USAGE);
+                    return Ok(ExitCode::from(2));
+                }
+                let request = match Owner::parse(action, options) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {}", controller::USAGE);
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                controller::require_controller(name)?;
+                println!("{}", request.run()?);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some("resume") => {
+            use workflow::resume::{Resume, USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{USAGE}");
+            } else {
+                let request = match Resume::parse(&args) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                let reply = request.run()?;
+                if reply["result"] != "accepted" {
+                    eprintln!("{reply}");
+                    return Ok(ExitCode::FAILURE);
+                }
+                println!("{reply}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some("handoff") => {
+            use workflow::handoff::{Handoff, USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{USAGE}");
+            } else {
+                let request = match Handoff::parse(&args) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                let reply = request.run()?;
+                if reply["result"] == "refused" {
+                    eprintln!("{reply}");
+                    return Ok(ExitCode::FAILURE);
+                }
+                println!("{reply}");
+            }
+        }
+        Some("dispatch") => {
+            let request = match workflow::Dispatch::parse(&args) {
+                Ok(request) => request,
+                Err(err) => {
+                    eprintln!("wfc: {err}. {}", workflow::DISPATCH_USAGE);
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            controller::require_controller("dispatch")?;
+            println!("{}", request.run()?);
+        }
+        Some("status") => {
+            let (id, active) = match args.as_slice() {
+                [] => (None, false),
+                [flag] if flag == "--active" => (None, true),
+                [flag, id] if flag == "--dispatch" => (Some(id.as_os_str()), false),
+                _ => {
+                    eprintln!("wfc: {}", workflow::STATUS_USAGE);
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            controller::require_controller("status")?;
+            println!("{}", workflow::status(id, active)?);
+        }
+        #[cfg(target_os = "linux")]
+        Some("migrate-legacy") => {
+            if args == ["--help"] || args == ["-h"] {
+                println!("{}", workflow::legacy_import::USAGE);
+            } else {
+                controller::require_controller("migrate-legacy")?;
+                println!("{}", workflow::legacy_import::run(&args)?);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some("reclaim") => {
+            use workflow::reclaim::{Reclaim, USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let request = match Reclaim::parse(&args) {
+                Ok(request) => request,
+                Err(error) => {
+                    eprintln!("wfc: {error}. {USAGE}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            controller::require_controller("reclaim")?;
+            return request.run();
+        }
+        Some("done") => {
+            let request = match Done::parse(&args) {
+                Ok(request) => request,
+                Err(err) => {
+                    eprintln!("wfc: {err}. {DONE_USAGE}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            println!("{}", request.run()?);
+        }
+        Some("ask") => {
+            let request = match Ask::parse(&args) {
+                Ok(Some(request)) => request,
+                Ok(None) => {
+                    println!("{ASK_USAGE}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(err) => {
+                    eprintln!("wfc: {err}. {ASK_USAGE}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            println!("{}", request.run()?);
+        }
+        #[cfg(target_os = "linux")]
+        Some("reply") => {
+            if args == ["--help"] || args == ["-h"] {
+                println!("{REPLY_USAGE}");
+            } else {
+                let request = match Reply::parse(&args) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {REPLY_USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                controller::require_controller("reply")?;
+                println!("{}", request.run()?);
+            }
+        }
+        Some(name @ ("ack" | "resolve")) => {
+            let request = match Confirm::parse(name, &args) {
+                Ok(request) => request,
+                Err(err) => {
+                    let usage = if name == "ack" {
+                        ACK_USAGE
+                    } else {
+                        RESOLVE_USAGE
+                    };
+                    eprintln!("wfc: {err}. {usage}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            controller::require_controller(name)?;
+            println!("{}", request.run()?);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        Some("relay") => {
+            use workflow::messages::relay::{Relay, USAGE};
+            if args == ["--help"] || args == ["-h"] {
+                println!("{USAGE}");
+            } else {
+                let relay = match Relay::parse(&args) {
+                    Ok(relay) => relay,
+                    Err(err) => {
+                        eprintln!("wfc: {err}. {USAGE}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                controller::require_controller("relay")?;
+                relay.run()?;
+            }
+        }
+        Some("wait") => {
+            let request = match Wait::parse(&args) {
+                Ok(request) => request,
+                Err(err) => {
+                    eprintln!("wfc: {err}. {WAIT_USAGE}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            controller::require_controller("wait")?;
+            let messages = request.run()?;
+            if messages.is_empty() {
+                println!("{}", serde_json::json!({"messages": [], "timedOut": true}));
+                return Ok(ExitCode::from(3));
+            }
+            println!("{}", serde_json::json!({"messages": messages}));
+        }
+        Some(name) if RESERVED_COMMANDS.contains(&name) => {
+            eprintln!("wfc: '{name}' is unavailable in this Rust build");
+            return Ok(ExitCode::from(2));
+        }
+        _ => {
+            eprintln!("{UNEXPECTED_ARGUMENTS}");
+            return Ok(ExitCode::from(2));
+        }
     }
-    // Dropping units closes only processes launched by this server instance.
-    drop(units);
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
