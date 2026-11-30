@@ -514,6 +514,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
             ))
         relay = json.loads(detach_result.stdout)
         relay_proc = pin(relay["process"], own_runtime=True)
+        assert detach_result.stderr == "" and not relay_proc.exited(), detach_result
         assert cli("status")["waiters"][0]["process"] == relay["process"]
         primary, report = dispatch("first", "original", "exit")
         other, other_report = dispatch("second", "unrelated", "hold")

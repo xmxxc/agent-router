@@ -6,11 +6,10 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
     mem::{size_of, zeroed},
-    os::windows::{
-        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
-        process::CommandExt,
+    os::windows::io::{
+        AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
     },
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,9 +21,7 @@ use std::{
 use winapi::{
     shared::{
         minwindef::{FALSE, FILETIME},
-        winerror::{
-            ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT,
-        },
+        winerror::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
     },
     um::{
         handleapi::INVALID_HANDLE_VALUE,
@@ -34,12 +31,12 @@ use winapi::{
             AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject,
             SetInformationJobObject, TerminateJobObject,
         },
-        processthreadsapi::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess},
-        synchapi::WaitForSingleObject,
-        winbase::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, FILE_FLAG_OPEN_REPARSE_POINT,
-            WAIT_OBJECT_0,
+        processthreadsapi::{
+            GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess,
+            TerminateProcess,
         },
+        synchapi::WaitForSingleObject,
+        winbase::{CREATE_NO_WINDOW, FILE_FLAG_OPEN_REPARSE_POINT, WAIT_OBJECT_0},
         wincon::{GetConsoleProcessList, GetConsoleWindow},
         winnt::{
             JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
@@ -51,6 +48,12 @@ use winapi::{
         },
     },
 };
+
+mod background_child;
+use background_child::{spawn_background, BackgroundChild};
+
+#[cfg(test)]
+use std::{os::windows::process::CommandExt, process::Stdio};
 
 pub(crate) const OPEN_REPARSE_POINT: u32 = FILE_FLAG_OPEN_REPARSE_POINT;
 pub(crate) const NO_WINDOW: u32 = CREATE_NO_WINDOW;
@@ -258,7 +261,7 @@ fn verify_managed_staging(
     Ok(())
 }
 
-fn verify_staging_job(child: &mut Child) -> anyhow::Result<()> {
+fn verify_staging_job(child: &mut BackgroundChild) -> anyhow::Result<()> {
     let original = child.as_raw_handle();
     if !staging_membership(original)? {
         return Ok(());
@@ -291,23 +294,13 @@ fn verify_staging_job(child: &mut Child) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn background(command: &mut Command) -> anyhow::Result<Child> {
-    // A new stdout pipe is reserved for pre-authorization evidence. Both
-    // callers send their original authorization on the child's stdin.
-    command.stdout(Stdio::piped());
-    let mut child = match command
-        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn()
-    {
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            // An enclosing Job can grant silent breakaway without granting
-            // the explicit creation flag.
-            command.creation_flags(CREATE_NO_WINDOW).spawn()
-        }
-        result => result,
-    }?;
+pub(crate) fn background(
+    command: &Command,
+    stderr_log: Option<&std::fs::File>,
+) -> anyhow::Result<BackgroundChild> {
+    let mut child = spawn_background(command, stderr_log)?;
     if let Err(error) = verify_staging_job(&mut child) {
-        stop_staged(&mut child)?;
+        child.stop()?;
         return Err(error);
     }
     drop(child.stdout.take());
@@ -326,13 +319,15 @@ impl std::fmt::Display for UnverifiedStageExit {
 impl std::error::Error for UnverifiedStageExit {}
 
 pub(crate) fn stop_staged(child: &mut Child) -> anyhow::Result<()> {
-    use anyhow::Context;
     drop(child.stdin.take());
-    child
-        .kill()
-        .or_else(|error| exit_code(child.as_raw_handle())?.map(|_| ()).ok_or(error))
+    stop_process(child.as_raw_handle())
+}
+
+fn stop_process(process: RawHandle) -> anyhow::Result<()> {
+    check(unsafe { TerminateProcess(process.cast(), 1) })
+        .or_else(|error| exit_code(process)?.map(|_| ()).ok_or(error))
         .context(UnverifiedStageExit)?;
-    let result = unsafe { WaitForSingleObject(child.as_raw_handle().cast(), 5000) };
+    let result = unsafe { WaitForSingleObject(process.cast(), 5000) };
     anyhow::ensure!(result == WAIT_OBJECT_0, UnverifiedStageExit);
     Ok(())
 }
@@ -666,6 +661,9 @@ fn check(result: i32) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod background_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use anyhow::ensure;
@@ -849,12 +847,12 @@ pub(crate) mod tests {
             eprintln!("Job-free launch requires a Job-free test host");
             return Ok(());
         }
-        let mut child = background(&mut fixture_command("leaf")?)?;
+        let mut child = background(&fixture_command("leaf")?, None)?;
         let member = staging_membership(child.as_raw_handle());
         drop(child.stdin.take());
         let exited = wait_for_exit(child.as_raw_handle(), 5000);
         if !matches!(exited, Ok(Some(_))) {
-            stop_staged(&mut child)?;
+            child.stop()?;
         }
         assert!(!member?);
         assert_eq!(exited?, Some(0));

@@ -443,11 +443,8 @@ pub(super) fn create(
         let mut command =
             Command::new(env::current_exe().context("resolve Windows runtime program")?);
         controller::strip_credentials(&mut command);
-        command
-            .arg("--windows-bundled")
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null());
-        process::background(&mut command)
+        command.arg("--windows-bundled");
+        process::background(&command, None)
     })();
     let mut child = match started {
         Ok(child) => child,

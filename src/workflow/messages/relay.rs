@@ -28,7 +28,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
@@ -215,17 +215,16 @@ impl<'a> Relay<'a> {
                 cmd.env("WFC_CONTROLLER_TOKEN", token)
                     .env_remove("WFC_OWNER_TOKEN");
             }
-            #[cfg(target_os = "linux")]
-            cmd.stdout(out.try_clone()?);
-            cmd.env("WFC_STATE", &state).stderr(out);
+            cmd.env("WFC_STATE", &state);
             #[cfg(target_os = "linux")]
             {
+                cmd.stdout(out.try_clone()?).stderr(out);
                 worker_owner::new_session(&mut cmd);
-                let child = cmd.stdin(Stdio::null()).spawn()?;
+                let child = cmd.stdin(std::process::Stdio::null()).spawn()?;
                 println!("{}", json!({"pid":child.id(),"log":log}));
             }
             #[cfg(windows)]
-            start_detached(&mut cmd, &state, &log, self.scope, destination)?;
+            start_detached(&cmd, &out, &state, &log, self.scope, destination)?;
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -440,7 +439,8 @@ pub(crate) fn run_detached(args: &[OsString]) -> Result<()> {
 
 #[cfg(windows)]
 fn start_detached(
-    command: &mut Command,
+    command: &Command,
+    stderr_log: &File,
     state: &Path,
     log: &Path,
     scope: Option<&str>,
@@ -449,7 +449,7 @@ fn start_detached(
     use crate::windows_process as process;
     use std::{io::Write, os::windows::io::AsRawHandle};
 
-    let mut child = process::background(command.stdin(Stdio::piped()))?;
+    let mut child = process::background(command, Some(stderr_log))?;
     let result = (|| {
         let identity = process::identity(child.id(), child.as_raw_handle())?;
         let mut grant = child.stdin.take().context("missing relay startup pipe")?;
@@ -474,7 +474,7 @@ fn start_detached(
     if result.is_err() {
         drop(child.stdin.take());
         if !matches!(process::wait_for_exit(child.as_raw_handle(), 250), Ok(Some(_))) {
-            process::stop_staged(&mut child)?;
+            child.stop()?;
         }
     }
     result
