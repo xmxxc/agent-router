@@ -108,6 +108,14 @@ fn main() {
             if args[2] == "natural" {
                 natural_worker(report);
             }
+            if args[2] == "environment" {
+                let path = setting("PATH");
+                let temp = setting("TEMP");
+                let staging = report.with_extension("tmp");
+                fs::write(&staging, format!("{path}\n{temp}")).unwrap();
+                fs::rename(staging, &report).unwrap();
+                return;
+            }
             if args[2] == "selected" {
                 let exe = env::current_exe().unwrap();
                 let staging = report.with_extension("tmp");

@@ -139,8 +139,15 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     }
     let mut cmd = CommandBuilder::new(args[0]);
     #[cfg(windows)]
-    if v["exactProgram"] == true {
-        cmd.require_exact_program();
+    {
+        // The kernel already inherits the launch configuration. Portable PTY
+        // supplements its base environment from the registry on Windows.
+        for (key, value) in std::env::vars_os() {
+            cmd.env(key, value);
+        }
+        if v["exactProgram"] == true {
+            cmd.require_exact_program();
+        }
     }
     cmd.args(&args[1..]);
     cmd.env("TERM", ghostty_vt::TERM);

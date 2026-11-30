@@ -446,11 +446,13 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
             return json.loads(output.stdout)
         return output
 
-    def dispatch(name, scope, mode, program=None, check=True, runtime=False):
+    def dispatch(name, scope, mode, program=None, check=True, runtime=False, host_env=None):
         report = cwd / f"{name} report.md"
         cfg = cwd / f"{name} launch.json"
         argv = [str(program or host / "codex.exe"), "worker", mode]
         host_config = {"runtime": argv, "command": [str(task)]} if runtime else {"command": argv}
+        if host_env is not None:
+            host_config["env"] = host_env
         cfg.write_text(json.dumps({"hosts": {"codex": host_config}}), encoding="utf-8")
         output = cli("dispatch", "--host", "codex", "--scope", scope,
                      "--cwd", cwd, "--task", task, "--report", report,
@@ -651,6 +653,23 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
             selected_exit = until(lambda: worker if (worker := row(selected_id)["worker"])["state"] == "exited" else None)
             assert selected_exit["exit_code"] == 0, selected_exit
             assert cli("close", selected_id)["resourceCleanup"] == "confirmed"
+        inherited, inherited_report = dispatch("inherited environment", "inherited-env", "environment")
+        until(inherited_report.exists)
+        actual_path, _ = inherited_report.read_text(encoding="utf-8").splitlines()
+        assert actual_path == env["PATH"], (actual_path, env["PATH"])
+        assert cli("close", inherited["dispatch"])["jobActiveProcesses"] == 0
+
+        private_temp = str(root / "configured temp")
+        configured_path = os.pathsep.join((str(host), env["PATH"]))
+        configured, configured_report = dispatch(
+            "configured environment", "configured-env", "environment",
+            host_env={"Path": configured_path, "TEMP": private_temp},
+        )
+        until(configured_report.exists)
+        assert configured_report.read_text(encoding="utf-8").splitlines() == [configured_path, private_temp]
+        assert cli("close", configured["dispatch"])["jobActiveProcesses"] == 0
+        print("Windows worker environment fixture: inherited PATH, configured Path and TEMP")
+
         missing_runtime, _ = dispatch("missing runtime", "missing-runtime", "selected",
                                       host / "missing-runtime.fixture", check=False, runtime=True)
         assert missing_runtime.returncode != 0 and "definitely-not-sent" in missing_runtime.stderr, missing_runtime
