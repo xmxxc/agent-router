@@ -785,14 +785,33 @@ pub(super) fn unpublished_workstation(unit: &Path, attempt: &Value) -> Result<Op
     if entries.next().transpose()?.is_some() || !entry.file_type()?.is_dir() {
         return Ok(None);
     }
-    check_private_dir(&entry.path())?;
-    let index = read(&entry.path().join("index.json"))?;
+    failed_workstation_index(unit, attempt, &entry.path()).map(Some)
+}
+
+/// After a failed replacement index install, the verified current index
+/// still refers to the signed predecessor of the unstarted replacement.
+pub(super) fn detached_workstation_replacement(
+    unit: &Path, attempt: &Value, prior: &Store,
+) -> Result<Option<Store>> {
+    if prior.ticket["workstationProtocol"] != 1 || prior.ticket["attempt"] == *attempt {
+        return Ok(None);
+    }
+    let Some(next) = prior.signed_optional("superseded")? else { return Ok(None) };
+    let generation = field(&next, "generation")?;
+    ensure!(uuid::Uuid::parse_str(generation).is_ok(), "invalid successor generation");
+    prior.resume_proof()?;
+    failed_workstation_index(unit, attempt, &unit.join(generation)).map(Some)
+}
+
+fn failed_workstation_index(unit: &Path, attempt: &Value, run: &Path) -> Result<Store> {
+    check_private_dir(run)?;
+    let index = read(&run.join("index.json"))?;
     let ticket = &index["ticket"];
     ensure!(ticket["workstationProtocol"] == 1 && ticket["attempt"] == *attempt
         && unit.file_name() == Some(std::ffi::OsStr::new(field(ticket, "unit")?)),
         "unpublished workstation ticket names another execution");
     let store = Store::open(unit, ticket)?;
-    ensure!(store.run == entry.path() && ordered(unit, &store)?, "conflicting unpublished workstation generation");
+    ensure!(store.run == run && ordered(unit, &store)?, "conflicting unpublished workstation generation");
     let index = verify_index(index, &store)?;
     ensure!(index["applied"] == false && process_record(&index["creator"]) && index["pending_until_ms"].is_u64(),
         "invalid unpublished workstation index");
@@ -800,7 +819,7 @@ pub(super) fn unpublished_workstation(unit: &Path, attempt: &Value) -> Result<Op
     ensure!(unstarted["reason"] == "index publication failed" && unstarted["group_cleanup"] == "not-created"
         && store.authorizes_unstarted()?,
         "unpublished workstation has no verified prelaunch failure");
-    Ok(Some(store))
+    Ok(store)
 }
 
 // Mutating callers hold the unit lock. Unlocked readers must recheck the

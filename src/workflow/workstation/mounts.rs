@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) const BWRAP: &str = "/usr/bin/bwrap";
 pub(crate) const SYSTEM_DIRS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 pub(crate) const SYSTEM_FILES: &[&str] = &[
     "/etc/ld.so.cache",
@@ -57,7 +58,7 @@ fn parse(info: &str) -> Result<Vec<Mount>> {
         .collect()
 }
 
-type Backing<'a> = (&'a str, PathBuf);
+pub(super) type Backing<'a> = (&'a str, PathBuf);
 
 /// One view of the controller's trusted mount namespace for a validation pass.
 pub(super) struct Snapshot(Vec<Mount>);
@@ -82,14 +83,20 @@ impl Snapshot {
 
     /// Grant roots must be opened beneath the checked allocation without
     /// crossing a mount. This excludes aliases mounted inside the allocation.
-    pub(super) fn allocation(&self, path: &Path, state: &Path) -> Result<(fs::File, fs::File)> {
+    pub(super) fn allocation(
+        &self,
+        path: &Path,
+        state: &Path,
+    ) -> Result<(fs::File, fs::File, Backing<'_>)> {
         let state_file = super::paths::root(state)?;
         let allocation = super::paths::root(path)?;
-        check_allocation_backing(
-            descriptor_backing(path, &allocation, &self.0)?,
-            descriptor_backing(state, &state_file, &self.0)?,
-        )?;
-        Ok((allocation, state_file))
+        let backing = self.backing(path, &allocation)?;
+        check_allocation_backing(&backing, &self.backing(state, &state_file)?)?;
+        Ok((allocation, state_file, backing))
+    }
+
+    pub(super) fn backing(&self, path: &Path, file: &fs::File) -> Result<Backing<'_>> {
+        descriptor_backing(path, file, &self.0)
     }
 
     pub(super) fn grant_backings(
@@ -146,7 +153,25 @@ impl Snapshot {
         Ok(sources)
     }
 
-    pub(super) fn check_git_source(
+    pub(super) fn check_tool_sources(
+        &self,
+        tools: &[(fs::File, PathBuf)],
+        private: &[&Path],
+    ) -> Result<()> {
+        let private = self.private_backings(private)?;
+        for (file, path) in tools {
+            let check = || check_source(path, &self.backing(path, file)?, &private, &self.0);
+            check().with_context(|| {
+                format!(
+                    "verify trusted workstation tool source at {}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_source(
         &self,
         path: &Path,
         file: &fs::File,
@@ -159,7 +184,6 @@ impl Snapshot {
             &private,
             &self.0,
         )
-        .context("verify shared Git mount backing")
     }
 }
 
@@ -193,7 +217,7 @@ fn backing_on<'a>(path: &Path, id: u64, mounts: &'a [Mount]) -> Result<(&'a str,
     ))
 }
 
-fn check_allocation_backing(allocation: (&str, PathBuf), state: (&str, PathBuf)) -> Result<()> {
+fn check_allocation_backing(allocation: &Backing<'_>, state: &Backing<'_>) -> Result<()> {
     ensure!(
         allocation.0 != state.0 || !super::overlaps(&allocation.1, &state.1),
         "workstation allocation backing overlaps controller state"
@@ -245,22 +269,22 @@ mod tests {
         let allocation = Path::new("/volume/allocations");
         let state = Path::new("/private/allocations/seat-1/work/controller");
         assert!(check_allocation_backing(
-            backing_on(allocation, 3, &table)?,
-            backing_on(state, 1, &table)?,
+            &backing_on(allocation, 3, &table)?,
+            &backing_on(state, 1, &table)?,
         )
         .is_err());
         assert!(check_allocation_backing(
-            backing_on(state, 1, &table)?,
-            backing_on(allocation, 3, &table)?,
+            &backing_on(state, 1, &table)?,
+            &backing_on(allocation, 3, &table)?,
         )
         .is_err());
         check_allocation_backing(
-            backing_on(allocation, 2, &table)?,
-            backing_on(state, 1, &table)?,
+            &backing_on(allocation, 2, &table)?,
+            &backing_on(state, 1, &table)?,
         )?;
         check_allocation_backing(
-            backing_on(allocation, 3, &table)?,
-            backing_on(Path::new("/private/other"), 1, &table)?,
+            &backing_on(allocation, 3, &table)?,
+            &backing_on(Path::new("/private/other"), 1, &table)?,
         )?;
         Ok(())
     }
