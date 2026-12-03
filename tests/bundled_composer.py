@@ -14,9 +14,26 @@ import unicodedata
 
 
 REMINDER = "请检查 café 和 naïve résumé，再回报。 " * 7 + "结束"
+REMINDER_PREFIX = "[router] Message from the controller: "
+WORD_EDGE = "x" * (62 - len(REMINDER_PREFIX) - len("alpha")) + "alpha"
+ARROW_EDGE = "x" * (62 - len(REMINDER_PREFIX) - 1) + "↑"
 PASTE = b"\x1b[200~"
 END_PASTE = b"\x1b[201~"
-CASES = ("continue", "nudge", "reply", "continue-draft", "draft", "reply-draft", "old-entry")
+REPLIES = ("reply", "reply-draft", "reply-empty", "reply-one-anchor")
+OLD_ENTRIES = ("old-entry", "old-entry-tail")
+REPLACEMENTS = ("missing-space", "extra-space")
+CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
+         "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow")
+
+
+def reminder(case):
+    if case in ("space-wrap", "missing-space"):
+        return WORD_EDGE + " beta"
+    if case in ("word-wrap", "extra-space"):
+        return WORD_EDGE + "beta"
+    if case == "literal-arrow":
+        return ARROW_EDGE + "beta"
+    return REMINDER
 
 
 def wrap(text, width):
@@ -26,6 +43,8 @@ def wrap(text, width):
         if cells + size > width - 2:
             rows.append(row)
             row, cells = "", 0
+            if character == " ":
+                continue
         row += character
         cells += size
     rows.append(row)
@@ -35,11 +54,15 @@ def wrap(text, width):
 def worker(case):
     tty.setraw(0)
     history = [f"• Prior history item {i:02}" for i in range(70)] + [""]
-    anchors = [f"• Retained history item {i:02}" for i in range(8)] + [""]
-    old_entry = wrap("[router] Message from the controller: " + REMINDER, 64) + [""]
-    if case == "old-entry":
+    old_entry = wrap(REMINDER_PREFIX + REMINDER, 64) + [""]
+    anchor_count = 19 - len(old_entry) if case == "old-entry-tail" else 8
+    anchors = [f"• Retained history item {i:02}" for i in range(anchor_count)] + [""]
+    if case in OLD_ENTRIES:
         history.extend(old_entry + anchors)
+    if case == "reply-empty":
+        history.clear()
     draft = ""
+    submitted = ""
     sequence = b""
     pasting = False
     inputs = []
@@ -49,7 +72,10 @@ def worker(case):
         cols, rows = os.get_terminal_size(0)
         body = wrap(draft, cols) if draft else ["›"]
         composer = ["\x1b[1m›\x1b[0m" + body[0][1:], *body[1:], "", "  model · fixture"]
-        frame = (history + composer)[-rows:]
+        if draft and case == "clipped":
+            composer[0] += " \x1b[2m↑\x1b[0m"
+        entry = wrap(submitted, cols) + ["", "• New worker response", ""] if submitted else []
+        frame = (history + entry + composer)[-rows:]
         sys.stdout.write("\x1b[2J\x1b[H" + "\r\n".join(frame))
         sys.stdout.flush()
 
@@ -75,9 +101,19 @@ def worker(case):
         Path(os.environ["WFC_REPORT"]).write_text("round one\n")
         record("callback.json", callback("done", "--report", os.environ["WFC_REPORT"],
                                          "--attempt", os.environ["WFC_ATTEMPT"]))
-    if case in ("reply", "reply-draft"):
+    if case in REPLIES:
         record("callback.json", callback("ask", "Are you ready?", "--attempt", os.environ["WFC_ATTEMPT"]))
     while time.monotonic() < deadline:
+        size = os.get_terminal_size(0)
+        if size != painted:
+            if case == "restore-reflow" and submitted and size.columns == 64:
+                history[:] = [f"• Reflowed history item {i:02}" for i in range(18)] + [""]
+            render()
+            painted = size
+            record("size.json", json.dumps(size).encode())
+        if case == "guard" and draft == "alpha beta" and Path("replace").exists():
+            draft = "alphabeta"
+            render()
         if case == "continue" and inputs and Path("finish-round").exists() and not Path("round-two.json").exists():
             text, = inputs
             attempt, reference = re.search(r"--attempt (a-[0-9a-f]+) --callback-ref ([0-9a-f]+)", text).groups()
@@ -95,6 +131,10 @@ def worker(case):
             draft = sequence[:-len(END_PASTE)].decode()
             if case in ("continue-draft", "draft", "reply-draft"):
                 draft = "[Pasted Content " + str(len(draft)) + " chars]"
+            if case == "missing-space":
+                draft = draft.replace("alpha beta", "alphabeta")
+            if case == "extra-space":
+                draft = draft.replace("alphabeta", "alpha beta")
             pasting, sequence = False, b""
             render()
         elif not pasting and sequence == PASTE:
@@ -102,14 +142,16 @@ def worker(case):
         elif not pasting and sequence == b"\r":
             inputs.append(draft)
             record("entered.json", json.dumps(inputs).encode())
-            if case == "old-entry":
-                history[:] = anchors + old_entry
+            if case in OLD_ENTRIES:
+                history[:] = (anchors[1:] if case == "old-entry-tail" else anchors) + old_entry
                 # Show the same old entry again after a plausible scroll, with
                 # its original instance missing from the top of the viewport.
                 while len(history) < os.get_terminal_size(0).lines - 3:
                     history.append(f"• Later history item {len(history):02}")
             else:
-                history.extend(wrap(draft, os.get_terminal_size(0).columns) + ["", "• New worker response", ""])
+                if case == "reply-one-anchor":
+                    history[:] = history[-2:]
+                submitted = draft
             draft, sequence = "", b""
             render()
 
@@ -168,11 +210,15 @@ def exercise(binary, root, case):
         wait_for(lambda: size_file.is_file() and json.loads(size_file.read_text()) == [64, 22])
         before = wait_for(lambda: ready(read(), case))
         assert before["last_input"] == 0
+        if case in OLD_ENTRIES:
+            first = wrap(REMINDER_PREFIX + REMINDER, 64)[0].rstrip()
         if case == "old-entry":
-            first = wrap("[router] Message from the controller: " + REMINDER, 64)[0].rstrip()
             assert first in before["data"]["text"]
+        if case == "old-entry-tail":
+            top = before["data"]["text"].splitlines()[0]
+            assert first not in before["data"]["text"] and top.startswith("  ")
         (root / "start").touch()
-        if case in ("continue", "continue-draft", "reply", "reply-draft"):
+        if case in ("continue", "continue-draft", *REPLIES):
             callback_file = root / "callback.json"
             wait_for(callback_file.is_file)
             callback = json.loads(callback_file.read_text())
@@ -180,14 +226,16 @@ def exercise(binary, root, case):
             next_task = root / "任务.md"
             next_task.write_text("second task\n")
             args = ("continue", dispatch, "--task", next_task, "--report", root / "round-two.md")
-        elif case in ("reply", "reply-draft"):
-            args = ("reply", callback["message"], REMINDER)
-            expected = f"[router] Answer to question {callback['message']}: {REMINDER}"
+        elif case in REPLIES:
+            body = "café" if case in ("reply-empty", "reply-one-anchor") else REMINDER
+            args = ("reply", callback["message"], body)
+            expected = f"[router] Answer to question {callback['message']}: {body}"
         else:
-            args = ("nudge", dispatch, "--text", REMINDER, "--message-id", "reminder-1")
-            expected = "[router] Message from the controller: " + REMINDER
+            args = ("nudge", dispatch, "--text", reminder(case), "--message-id", "reminder-1")
+            expected = REMINDER_PREFIX + reminder(case)
 
-        if case in ("continue", "nudge", "reply"):
+        if case in ("continue", "nudge", "word-wrap", "space-wrap", "literal-arrow", "restore-reflow",
+                    "reply", "reply-empty", "reply-one-anchor"):
             if case == "continue":
                 with ThreadPoolExecutor(max_workers=2) as clients:
                     answers = list(clients.map(lambda _: cli(*args), range(2)))
@@ -204,9 +252,9 @@ def exercise(binary, root, case):
                 assert status()["state"] == "done"
             else:
                 result = cli(*args)
-            if case in ("continue", "nudge"):
+            if case not in REPLIES:
                 assert cli(*args) == {**result, "duplicate": True}
-                receipts = [message["id"] for message in status()["messages"] if message["type"] == case]
+                receipts = [message["id"] for message in status()["messages"] if message["type"] == args[0]]
                 assert receipts == [result["message"]]
             else:
                 assert result["replied"] == callback["message"]
@@ -219,8 +267,10 @@ def exercise(binary, root, case):
                 assert entered == expected
         else:
             failure = cli(*args, code=1)
-            sent_enter = case == "old-entry"
+            sent_enter = case in OLD_ENTRIES
             assert ("uncertain" if sent_enter else "enter-not-sent") in failure, failure
+            if case in REPLACEMENTS:
+                assert "exact single-line draft" in failure, failure
             if case == "reply-draft":
                 reply, = [message for message in status()["messages"] if message["type"] == "reply"]
                 assert reply["category"] == "enter-not-sent"
@@ -239,6 +289,7 @@ def exercise(binary, root, case):
             assert (root / "entered.json").exists() == sent_enter
             if sent_enter:
                 assert json.loads((root / "entered.json").read_text()) == [expected]
+        assert read()["data"]["cols"] == 64
     finally:
         close = cli("close", dispatch)
         assert close["result"] == "completed" and close["cleanup"] == "confirmed", close
@@ -248,11 +299,67 @@ def exercise(binary, root, case):
 
 def ready(snapshot, case):
     data = snapshot["data"]
-    marker = "• Retained history item 07" if case == "old-entry" else "• Prior history item 69"
+    marker = "• Retained history item" if case in OLD_ENTRIES else "• Prior history item 69"
+    if case == "reply-empty":
+        marker = "›"
     if (data["cols"] == 64 and data["rows"] == 22 and "model · fixture" in data["text"]
             and marker in data["text"]):
         return snapshot
     return None
+
+
+def exercise_viewport_guard(binary, root):
+    kernel = subprocess.Popen([binary, "--kernel"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def response():
+        assert select.select([kernel.stdout], [], [], 5)[0], "kernel response timed out"
+        return json.loads(kernel.stdout.readline())
+
+    nonce = None
+    try:
+        generation = response()["generation"]
+
+        def call(op, **args):
+            frame = dict(id=op, op=op, generation=generation, unit="viewport-fixture", nonce=nonce, **args)
+            kernel.stdin.write(json.dumps(frame) + "\n")
+            kernel.stdin.flush()
+            answer = response()
+            assert answer["ok"] and answer["id"] == op, answer
+            return answer["result"]
+
+        nonce = call("spawn", cols=64, rows=22, cwd=str(root),
+                     argv=[sys.executable, str(Path(__file__).resolve()), "--worker", "guard"])["nonce"]
+        wait_for((root / "size.json").is_file)
+        (root / "start").touch()
+        call("input", text=PASTE.decode() + "alpha beta" + END_PASTE.decode())
+
+        def visible(text):
+            view = call("read", styled=True)
+            return view if "› " + text in view["text"] else None
+
+        original = wait_for(lambda: visible("alpha beta"))["viewportRevision"]
+        (root / "replace").touch()
+        replaced = wait_for(lambda: visible("alphabeta"))["viewportRevision"]
+        assert original != replaced
+        assert call("input", text="\r", ifViewport=original) == {"written": False, "viewport_changed": True}
+        call("resize", cols=65, rows=22)
+        assert call("input", text="\r", ifViewport=replaced) == {"written": False, "viewport_changed": True}
+        assert not (root / "entered.json").exists()
+        wait_for(lambda: json.loads((root / "size.json").read_text()) == [65, 22])
+        latest = wait_for(lambda: visible("alphabeta"))["viewportRevision"]
+        assert call("input", text="\r", ifViewport=latest) == {"written": True, "viewportRevision": latest}
+        wait_for((root / "entered.json").is_file)
+        assert json.loads((root / "entered.json").read_text()) == ["alphabeta"]
+        call("close")
+    finally:
+        kernel.stdin.close()
+        try:
+            assert kernel.wait(timeout=8) == 0
+        except subprocess.TimeoutExpired:
+            kernel.kill()
+            kernel.wait()
+            raise
+    print("BUNDLED_COMPOSER_PASS viewport-guard", flush=True)
 
 
 if __name__ == "__main__":
@@ -260,8 +367,11 @@ if __name__ == "__main__":
         worker(sys.argv[2])
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in sys.argv[2:] or CASES:
-            if case not in CASES:
+        for case in sys.argv[2:] or ("viewport-guard", *CASES):
+            if case not in (*CASES, "viewport-guard"):
                 raise SystemExit(f"unknown bundled composer fixture case {case!r}")
             with tempfile.TemporaryDirectory(prefix="wfc-composer-") as directory:
-                exercise(binary, Path(directory).resolve(), case)
+                if case == "viewport-guard":
+                    exercise_viewport_guard(binary, Path(directory).resolve())
+                else:
+                    exercise(binary, Path(directory).resolve(), case)

@@ -255,7 +255,9 @@ fn observe_codex(
     let prompt = first + start - offset;
     let rows = &styled[prompt..];
     let body = &tail[..end];
-    let draft = visible_draft(body);
+    // Codex paints composer clipping indicators as dim arrows in the right
+    // margin of the first/last input row. A literal arrow in the draft is text.
+    let clipped = rows[0].dim_arrow == Some('↑') || rows[end - 1].dim_arrow == Some('↓');
     let bare = matches!(body, ["›"] | ["»"]);
     // Codex paints its editable rectangle separately from the footer. If
     // a footer-shaped row could be the draft, require that distinction.
@@ -289,12 +291,12 @@ fn observe_codex(
         // Keep the row boundaries for callers that can bind the display to a
         // single-line paste on the same input sequence.
         Ok(match body {
-            [line] if draft.is_some() => ReplyBox::Draft(
+            [line] if !clipped => ReplyBox::Draft(
                 line.strip_prefix(['›', '»'])
                     .and_then(|body| body.strip_prefix(' '))
                     .map(str::to_owned),
             ),
-            _ if draft.is_some() && tail.get(end) == Some(&"") => {
+            _ if !clipped && tail.get(end) == Some(&"") => {
                 ReplyBox::WrappedDraft(body.iter().map(|line| (*line).into()).collect())
             }
             _ => ReplyBox::Draft(None),
@@ -743,13 +745,30 @@ mod tests {
             observe_codex(&view(folded), || Ok(view(styled))).unwrap(),
             ReplyBox::WrappedDraft(rows) if rows == ["› reply: a", "  b"]
         ));
-        for folded in [
-            "› reply: a\n  b↑\n\n  model · dir",
-            "› reply: a\n  b\n  model · dir",
-        ] {
+        for arrow in ["↑", "↓"] {
+            let folded = format!("› reply: a{arrow}\n  b\n\n  model · dir");
             let styled = folded.replacen('›', "\x1b[1m›\x1b[0m", 1);
             assert!(matches!(
-                observe_codex(&view(folded), || Ok(view(&styled))).unwrap(),
+                observe_codex(&view(&folded), || Ok(view(&styled))).unwrap(),
+                ReplyBox::WrappedDraft(rows) if rows[0].ends_with(arrow)
+            ));
+        }
+        for (folded, styled) in [
+            (
+                "› reply: a   ↑\n  b\n\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a   \x1b[2m↑\x1b[0m\n  b\n\n  model · dir",
+            ),
+            (
+                "› reply: a\n  b   ↓\n\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a\n  b   \x1b[2m↓\x1b[0m\n\n  model · dir",
+            ),
+            (
+                "› reply: a\n  b\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a\n  b\n  model · dir",
+            ),
+        ] {
+            assert!(matches!(
+                observe_codex(&view(folded), || Ok(view(styled))).unwrap(),
                 ReplyBox::Draft(None)
             ));
         }

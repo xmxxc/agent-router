@@ -371,13 +371,19 @@ pub fn serve(spec: &Value, store: Store) -> Result<u8> {
                         "input" => {
                             // Reserve before touching the PTY. A lost acknowledgement never replays bytes.
                             last_input += 1;
-                            ("input", json!({"text":req["text"]}))
+                            ("input", json!({"text":req["text"],"ifViewport":req["ifViewport"]}))
                         }
                         "resize" => ("resize", json!({"cols":req["cols"],"rows":req["rows"]})),
                         _ => ("read", json!({"styled":req["styled"] == true})),
                     };
                     let answer = kernel.call(kernel_op, data)?;
-                    if answer["ok"] == true {
+                    if op == "input" && answer["ok"] == true
+                        && answer["result"]["written"] == false
+                        && answer["result"]["viewport_changed"] == true
+                    {
+                        last_input -= 1;
+                        json!({"result":"refused","category":"viewport_changed","last_input":last_input})
+                    } else if answer["ok"] == true {
                         json!({"result":"accepted","data":answer["result"],"last_input":last_input})
                     } else if op == "input" {
                         json!({"result":"uncertain"})

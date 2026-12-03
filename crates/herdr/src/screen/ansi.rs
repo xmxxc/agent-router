@@ -56,6 +56,7 @@ pub(super) struct Row {
     pub prompt_background: bool,
     pub has_nondefault_background: bool,
     pub has_nonplaceholder_body: bool,
+    pub dim_arrow: Option<char>,
 }
 
 pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
@@ -95,6 +96,9 @@ pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
                 };
                 if (!style.dim || style.reverse || style.hidden) && body.chars().any(|c| c != ' ') {
                     row.has_nonplaceholder_body = true;
+                }
+                if let Some(last) = text.trim_end_matches(' ').chars().last() {
+                    row.dim_arrow = (style.dim && matches!(last, '↑' | '↓')).then_some(last);
                 }
                 row.text.push_str(text);
             }

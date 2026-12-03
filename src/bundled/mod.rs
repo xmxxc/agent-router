@@ -610,11 +610,36 @@ impl InputSession {
         Ok(answer)
     }
 
+    pub(crate) fn resize(
+        &self,
+        cols: u64,
+        rows: u64,
+        check_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut authorization = Ok(());
+        let (answer, _) = rpc_before_send(
+            &self.store,
+            &self.ready,
+            &json!({"op":"resize","ticket":self.store.ticket,"cols":cols,"rows":rows}),
+            || {
+                authorization = check_write();
+                authorization.is_ok()
+            },
+        );
+        authorization?;
+        ensure!(
+            answer["result"] == "accepted" && answer["data"]["cols"] == cols && answer["data"]["rows"] == rows,
+            "bundled runtime did not confirm the verification viewport resize"
+        );
+        Ok(())
+    }
+
     /// The second field says whether the operation frame may have left the client.
     pub(crate) fn input(
         &self,
         prior: u64,
         text: &str,
+        viewport: Option<&Value>,
         check_write: impl FnOnce() -> Result<()>,
     ) -> (Result<Value>, bool) {
         let Some(seq) = prior.checked_add(1) else {
@@ -637,7 +662,7 @@ impl InputSession {
         let (reply, sent) = rpc_before_send(
             &self.store,
             &self.ready,
-            &json!({"op":"input","ticket":self.store.ticket,"seq":seq,"text":text}),
+            &json!({"op":"input","ticket":self.store.ticket,"seq":seq,"text":text,"ifViewport":viewport}),
             || {
                 authorization = check_write();
                 authorization.is_ok()
@@ -651,10 +676,16 @@ impl InputSession {
         } else if reply["result"] == "accepted"
             && reply["last_input"] == seq
             && reply["data"]["written"] == true
+            && viewport.is_none_or(|revision| &reply["data"]["viewportRevision"] == revision)
         {
             reply
         } else if reply["result"] == "refused" {
-            json!({"result":"refused","diagnostic":"bundled runtime refused the input sequence"})
+            let diagnostic = if reply["category"] == "viewport_changed" && reply["last_input"] == prior {
+                "bundled viewport changed before the PTY write"
+            } else {
+                "bundled runtime refused the input sequence"
+            };
+            json!({"result":"refused","diagnostic":diagnostic})
         } else {
             json!({"result":"uncertain","diagnostic":"bundled runtime did not confirm the input frame"})
         };

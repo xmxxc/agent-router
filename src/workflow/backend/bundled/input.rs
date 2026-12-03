@@ -1,7 +1,7 @@
 //! Ordinary Codex input on the current PTY and input sequence.
 use super::{close_blocks_callback, registered_ticket};
 use crate::{bundled::InputSession, workflow::controller::ControllerError};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, thread::sleep, time::Duration};
 use wfc_herdr::{classify_reply_capture, matches_single_line_draft, reply_input_paused, ReplyBox};
@@ -15,6 +15,7 @@ struct Composer {
     composer: ReplyBox,
     sequence: u64,
     dimensions: (u64, u64),
+    viewport: Value,
 }
 
 #[derive(Clone, Copy)]
@@ -22,6 +23,45 @@ enum Submission {
     Reply,
     Nudge { earlier_reminders: usize },
     Continue,
+}
+
+struct Entry<'a> {
+    operation: &'static str,
+    text: &'a str,
+    reply: bool,
+}
+
+impl Entry<'_> {
+    fn confirm(&self, session: &InputSession, before: &Composer, entered: &Value) -> Result<()> {
+        let baseline =
+            history(&before.visible).context("Codex has no stable visible transcript")?;
+        let written_at = entered["data"]["viewportRevision"]["output"]
+            .as_u64()
+            .context("bundled Enter is missing its verified viewport revision")?;
+        for _ in 0..2 {
+            sleep(Duration::from_millis(300));
+            let after = observe(session)?;
+            ensure!(
+                Some(after.sequence) == entered["last_input"].as_u64()
+                    && after.viewport["output"]
+                        .as_u64()
+                        .is_some_and(|output| output > written_at)
+                    && after.dimensions == before.dimensions
+                    && !reply_input_paused(&before.visible, &after.visible)
+                    && matches!(after.composer, ReplyBox::Empty),
+                "Codex did not confirm submission in the bundled viewport"
+            );
+            ensure!(
+                history(&after.visible).is_some_and(|after| appended_user_entry(
+                    &baseline, &after, self.text, self.reply
+                )
+                .is_some()),
+                "Codex did not show a new {} entry in the bundled viewport",
+                self.operation
+            );
+        }
+        Ok(())
+    }
 }
 
 fn observe(session: &InputSession) -> Result<Composer> {
@@ -42,11 +82,17 @@ fn observe(session: &InputSession) -> Result<Composer> {
             .as_u64()
             .context("missing viewport height")?,
     );
+    let viewport = &answer["data"]["viewportRevision"];
+    ensure!(
+        viewport["output"].as_u64().is_some() && viewport["resize"].as_u64().is_some(),
+        "bundled kernel does not support viewport-guarded input"
+    );
     Ok(Composer {
         visible,
         composer,
         sequence,
         dimensions,
+        viewport: viewport.clone(),
     })
 }
 
@@ -55,6 +101,10 @@ fn rows(viewport: &str) -> Vec<&str> {
         .lines()
         .map(|line| line.trim_end_matches(' '))
         .collect()
+}
+
+fn user_prompt_body(row: &str) -> Option<&str> {
+    row.strip_prefix(['›', '»'])?.strip_prefix(' ')
 }
 
 fn prompt_row(rows: &[&str]) -> Option<usize> {
@@ -68,39 +118,48 @@ fn history(viewport: &str) -> Option<Vec<&str>> {
     let mut rows = rows(viewport);
     let composer = prompt_row(&rows)?;
     rows.truncate(composer);
-    let first = rows.iter().position(|row| !row.is_empty())?;
+    let first = rows
+        .iter()
+        .position(|row| !row.is_empty())
+        .unwrap_or(rows.len());
     rows.drain(..first);
     Some(rows)
 }
 
-// Codex can wrap within a word or elide one space at the row boundary.
-// The expected input remains a single line, including its exact whitespace.
+fn continue_wrapped_body<'a>(remaining: &'a str, row: &str) -> Option<&'a str> {
+    let body = row.strip_prefix("  ").filter(|body| !body.is_empty())?;
+    remaining
+        .strip_prefix(body)
+        .or_else(|| remaining.strip_prefix(' ')?.strip_prefix(body))
+}
+
+// Soft-wrap matching identifies candidate rows, including possible older
+// entries. It cannot attest to whitespace in an editable draft.
 fn matches_wrapped_entry<T: AsRef<str>>(rows: &[T], text: &str) -> Option<()> {
     let (first, rest) = rows.split_first()?;
-    let first = first
-        .as_ref()
-        .strip_prefix(['›', '»'])?
-        .strip_prefix(' ')
-        .filter(|body| !body.is_empty())?;
+    let first = user_prompt_body(first.as_ref()).filter(|body| !body.is_empty())?;
     let mut remaining = text.strip_prefix(first)?;
     for row in rest {
-        let body = row
-            .as_ref()
-            .strip_prefix("  ")
-            .filter(|body| !body.is_empty())?;
-        remaining = remaining
-            .strip_prefix(body)
-            .or_else(|| remaining.strip_prefix(' ')?.strip_prefix(body))?;
+        remaining = continue_wrapped_body(remaining, row.as_ref())?;
     }
     remaining.is_empty().then_some(())
 }
 
 fn complete_user_entry(rows: &[&str], text: &str) -> Option<()> {
-    rows.first()?.strip_prefix(['›', '»'])?;
+    user_prompt_body(rows.first()?)?;
     matches_wrapped_entry(&rows[..rows.iter().position(|row| row.is_empty())?], text)
 }
 
-fn added_history<'a>(before: &[&str], after: &'a [&'a str]) -> Option<&'a [&'a str]> {
+fn has_distinct_history(rows: &[&str]) -> bool {
+    rows.iter()
+        .find(|row| !row.is_empty())
+        .is_some_and(|first| rows.iter().any(|row| !row.is_empty() && row != first))
+}
+
+fn added_history<'a>(before: &[&str], after: &'a [&'a str], reply: bool) -> Option<&'a [&'a str]> {
+    if before.is_empty() && reply {
+        return Some(after);
+    }
     // A scroll can only discard a prefix. Require a unique alignment whose
     // surviving rows still reach the old end of the transcript.
     let mut overlaps = (1..=before.len().min(after.len()))
@@ -114,8 +173,8 @@ fn added_history<'a>(before: &[&str], after: &'a [&'a str]) -> Option<&'a [&'a s
         // A single nonblank line or a run of identical lines cannot establish
         // a scroll boundary. The retained block must also identify one place
         // in the earlier viewport.
-        let first = retained.iter().find(|row| !row.is_empty())?;
-        if !retained.iter().any(|row| !row.is_empty() && row != first)
+        retained.iter().find(|row| !row.is_empty())?;
+        if (!reply && !has_distinct_history(retained))
             || before
                 .windows(retained.len())
                 .filter(|rows| *rows == retained)
@@ -128,14 +187,47 @@ fn added_history<'a>(before: &[&str], after: &'a [&'a str]) -> Option<&'a [&'a s
     Some(&after[retained.len()..])
 }
 
-fn appended_user_entry(before: &[&str], after: &[&str], text: &str) -> Option<()> {
-    let added = added_history(before, after)?;
-    let discarded = before.len() - (after.len() - added.len());
-    if (0..discarded).any(|start| complete_user_entry(&before[start..], text).is_some()) {
+fn clipped_old_entry(before: &[&str], text: &str) -> bool {
+    let Some((first, rest)) = before.split_first() else {
+        return false;
+    };
+    let Some(first) = first.strip_prefix("  ").filter(|part| !part.is_empty()) else {
+        return false;
+    };
+    let Some(end) = rest.iter().position(|row| row.is_empty()) else {
+        return false;
+    };
+    text.char_indices()
+        .filter_map(|(start, _)| text[start..].strip_prefix(first))
+        .any(|remaining| {
+            rest[..end]
+                .iter()
+                .try_fold(remaining, |body, row| continue_wrapped_body(body, row))
+                == Some("")
+        })
+}
+
+fn appended_user_entry(before: &[&str], after: &[&str], text: &str, reply: bool) -> Option<()> {
+    let added = added_history(before, after, reply)?;
+    let retained = after.len() - added.len();
+    let discarded = before.len() - retained;
+    if (discarded > 0 && clipped_old_entry(before, text))
+        || (0..discarded).any(|start| complete_user_entry(&before[start..], text).is_some())
+    {
         return None;
     }
     let first = added.iter().position(|row| !row.is_empty())?;
-    complete_user_entry(&added[first..], text)?;
+    // A reply includes the ID of the uniquely claimed question. When little
+    // history remains, require its full body and question ID on one row.
+    let weak_reply = reply
+        && (before.is_empty() || discarded > 0 && !has_distinct_history(&before[discarded..]));
+    if weak_reply {
+        if !matches!(&added[first..], [row, "", ..] if user_prompt_body(row) == Some(text)) {
+            return None;
+        }
+    } else {
+        complete_user_entry(&added[first..], text)?;
+    }
     if reply_input_paused("", &added.join("\n")) {
         return None;
     }
@@ -147,16 +239,118 @@ fn appended_user_entry(before: &[&str], after: &[&str], text: &str) -> Option<()
             .unwrap_or(rest.len());
         // A second visible match near the bottom may lack its final separator.
         matches_wrapped_entry(&rest[..end], text).is_some()
-            || rest[0]
-                .strip_prefix(['›', '»'])
-                .and_then(|row| row.strip_prefix(' '))
-                == Some(text)
+            || user_prompt_body(rest[0]) == Some(text)
     };
     (!(first + 1..added.len()).any(later_entry)).then_some(())
 }
 
 fn enter_not_sent(diagnostic: impl Into<String>) -> Value {
     json!({"result": ENTER_NOT_SENT, "diagnostic": diagnostic.into()})
+}
+
+fn send_enter(
+    session: &InputSession,
+    draft: &Composer,
+    check_write: &impl Fn() -> Result<()>,
+) -> Result<Value> {
+    let (entered, may_have_written) =
+        session.input(draft.sequence, "\r", Some(&draft.viewport), check_write);
+    let answer = match entered {
+        Err(error) if !may_have_written => {
+            return Ok(enter_not_sent(format!(
+                "could not authorize Enter: {error:#}"
+            )))
+        }
+        answer => answer?,
+    };
+    if !may_have_written || answer["result"] == "refused" {
+        return Ok(enter_not_sent(
+            answer["diagnostic"]
+                .as_str()
+                .unwrap_or("bundled Enter was not written"),
+        ));
+    }
+    ensure!(
+        answer["result"] == "accepted",
+        "bundled Enter was not confirmed"
+    );
+    Ok(answer)
+}
+
+fn enter_wrapped(
+    session: &InputSession,
+    draft: &Composer,
+    entry: &Entry<'_>,
+    original_history: &[&str],
+    begin: &mut impl FnMut(bool) -> Result<()>,
+    check_write: &impl Fn() -> Result<()>,
+) -> Result<(Value, bool)> {
+    // The same visual rows can encode a word split or a missing space. Verify
+    // the original bytes in one visual row and bind Enter to that exact frame.
+    let (cols, rows) = draft.dimensions;
+    let verification_cols = (entry.text.len().saturating_add(8).min(1000)) as u64;
+    if verification_cols <= cols {
+        return Ok((
+            enter_not_sent("Codex wrapped draft requires a wider verification viewport"),
+            false,
+        ));
+    }
+    let verify = || -> Result<Composer> {
+        session.resize(verification_cols, rows, check_write)?;
+        for _ in 0..10 {
+            sleep(Duration::from_millis(50));
+            let shown = observe(session)?;
+            ensure!(
+                shown.sequence == draft.sequence,
+                "input sequence changed during draft verification"
+            );
+            if shown.dimensions == (verification_cols, rows)
+                && !reply_input_paused(&draft.visible, &shown.visible)
+                && matches!(&shown.composer, ReplyBox::Draft(Some(body)) if matches_single_line_draft(body, entry.text))
+            {
+                return Ok(shown);
+            }
+        }
+        bail!("Codex did not show the exact single-line draft in the verification viewport")
+    };
+    let mut confirmed = false;
+    let entered = match verify().and_then(|shown| {
+        begin(false)?;
+        Ok(shown)
+    }) {
+        Ok(shown) => {
+            let result = send_enter(session, &shown, check_write);
+            // Codex can re-emit scrollback when restoring the original width.
+            // Confirm at one width when there is enough history and resizing
+            // could not have hidden a matching old visible entry.
+            confirmed = result.as_ref().is_ok_and(|answer| {
+                answer["result"] == "accepted"
+                    && !clipped_old_entry(original_history, entry.text)
+                    && !(0..original_history.len()).any(|start| {
+                        complete_user_entry(&original_history[start..], entry.text).is_some()
+                    })
+                    && history(&shown.visible).is_some_and(|rows| has_distinct_history(&rows))
+                    && entry.confirm(session, &shown, answer).is_ok()
+            });
+            result
+        }
+        Err(error) => Ok(enter_not_sent(format!("{error:#}"))),
+    };
+    if let Err(error) = session.resize(cols, rows, check_write) {
+        if let Ok(answer) = &entered {
+            if answer["result"] == ENTER_NOT_SENT {
+                return Ok((
+                    enter_not_sent(format!(
+                        "{}. Could not restore the viewport: {error:#}",
+                        answer["diagnostic"]
+                    )),
+                    false,
+                ));
+            }
+        }
+        return Err(error).context("could not restore the viewport after checking the Codex draft");
+    }
+    entered.map(|answer| (answer, confirmed))
 }
 
 pub(in crate::workflow) fn submit_reply(
@@ -275,6 +469,16 @@ fn submit(
         "Codex does not show a verified empty writable composer"
     );
     let baseline = history(&before.visible).context("Codex has no stable visible transcript")?;
+    let reply = matches!(submission, Submission::Reply);
+    let entry = Entry {
+        operation,
+        text,
+        reply,
+    };
+    ensure!(
+        reply || !baseline.is_empty(),
+        "Codex has no stable visible transcript"
+    );
     if let Submission::Nudge { earlier_reminders } = submission {
         ensure!(
             (0..baseline.len())
@@ -302,7 +506,7 @@ fn submit(
         }
     };
     let paste = format!("\x1b[200~{text}\x1b[201~");
-    let (pasted, may_have_written) = session.input(ready.sequence, &paste, &check_write);
+    let (pasted, may_have_written) = session.input(ready.sequence, &paste, None, &check_write);
     if may_have_written {
         mark_possible_write();
     }
@@ -333,12 +537,12 @@ fn submit(
             )))
         }
     };
-    let exact_draft = match &draft.composer {
+    let candidate_draft = match &draft.composer {
         ReplyBox::Draft(Some(shown)) => matches_single_line_draft(shown, text),
         ReplyBox::WrappedDraft(rows) => matches_wrapped_entry(rows, text).is_some(),
         _ => false,
     };
-    if !exact_draft {
+    if !candidate_draft {
         return Ok(enter_not_sent(format!(
             "Codex did not show the complete {operation} draft before Enter"
         )));
@@ -347,56 +551,75 @@ fn submit(
         || draft.dimensions != ready.dimensions
         || reply_input_paused(&ready.visible, &draft.visible)
         || !history(&draft.visible).is_some_and(|rows| {
-            rows == baseline || added_history(&baseline, &rows).is_some_and(<[_]>::is_empty)
+            rows == baseline || added_history(&baseline, &rows, reply).is_some_and(<[_]>::is_empty)
         })
     {
         return Ok(enter_not_sent(format!(
             "Codex input sequence or viewport history could not be verified before {operation} Enter"
         )));
     }
-    let (entered, enter_may_have_written) = session.input(draft.sequence, "\r", &check_write);
-    if !enter_may_have_written {
-        let diagnostic = match entered {
-            Ok(answer) => answer["diagnostic"]
-                .as_str()
-                .unwrap_or("bundled Enter frame was not sent")
-                .to_owned(),
-            Err(error) => format!("{operation} Enter could not be authorized: {error:#}"),
-        };
-        return Ok(enter_not_sent(diagnostic));
+    let (entered, confirmed) = if matches!(draft.composer, ReplyBox::WrappedDraft(_)) {
+        enter_wrapped(&session, &draft, &entry, &baseline, begin, &check_write)?
+    } else {
+        (send_enter(&session, &draft, &check_write)?, false)
+    };
+    if entered["result"] != "accepted" {
+        return Ok(entered);
     }
-    let entered = entered?;
-    if entered["result"] == "refused" {
-        return Ok(enter_not_sent(
-            "bundled runtime refused Enter before writing to the PTY",
-        ));
-    }
-    ensure!(
-        entered["result"] == "accepted",
-        "bundled Enter was not confirmed"
-    );
-    for _ in 0..2 {
-        sleep(Duration::from_millis(300));
-        let after = observe(&session)?;
-        ensure!(
-            Some(after.sequence) == entered["last_input"].as_u64()
-                && after.dimensions == ready.dimensions
-                && !reply_input_paused(&before.visible, &after.visible)
-                && matches!(after.composer, ReplyBox::Empty),
-            "Codex did not confirm submission in the bundled viewport"
-        );
-        ensure!(
-            history(&after.visible)
-                .is_some_and(|after| appended_user_entry(&baseline, &after, text).is_some()),
-            "Codex did not show a new {operation} entry in the bundled viewport"
-        );
+    if !confirmed {
+        entry.confirm(&session, &before, &entered)?;
     }
     Ok(json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY}))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{appended_user_entry, complete_user_entry};
+    use super::complete_user_entry;
+
+    fn appended_user_entry(before: &[&str], after: &[&str], text: &str) -> Option<()> {
+        super::appended_user_entry(before, after, text, false)
+    }
+
+    #[test]
+    fn clipped_history_cannot_be_used_as_a_new_input_receipt() {
+        let before = [
+            "  half",
+            "  café",
+            "",
+            "• first anchor",
+            "• last anchor",
+            "",
+        ];
+        let after = [
+            "• first anchor",
+            "• last anchor",
+            "",
+            "› Old first",
+            "  half",
+            "  café",
+            "",
+        ];
+        assert!(appended_user_entry(&before, &after, "Old first half café").is_none());
+        assert!(appended_user_entry(&before, &after, "Old first halftime café").is_none());
+    }
+
+    #[test]
+    fn a_question_bound_reply_can_use_a_compact_viewport() {
+        let text = "[router] Answer to question 48: café";
+        let entry = "› [router] Answer to question 48: café";
+        let after = [entry, ""];
+        assert!(super::appended_user_entry(&[], &after, text, true).is_some());
+        let before = ["• Old", "• anchor", ""];
+        let after = ["• anchor", "", entry, ""];
+        assert!(super::appended_user_entry(&before, &after, text, true).is_some());
+        assert!(super::appended_user_entry(
+            &before,
+            &after,
+            "[router] Answer to question 49: café",
+            true
+        )
+        .is_none());
+    }
 
     #[test]
     fn accepts_a_new_wrapped_entry_after_the_viewport_scrolls() {

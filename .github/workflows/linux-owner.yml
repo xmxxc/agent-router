@@ -79,6 +79,12 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: product
         run: cargo test --workspace --release --locked 2>&1 | tee "$EVIDENCE/workspace-tests.log"
+      - name: Verify bundled Codex composer input and receipts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: product
+        run: |
+          sudo systemctl start "user@$(id -u).service"
+          python -Bu tests/bundled_composer.py target/release/wfc 2>&1 | tee "$EVIDENCE/bundled-composer.log"
       - name: Verify the read-only archive and current controller receipts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: product

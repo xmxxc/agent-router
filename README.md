@@ -152,6 +152,8 @@ wfc wait --scope team-a --timeout 30
 
 已完成的 bundled Codex worker 仍在线时，可用 `wfc continue DISPATCH --task FILE --report FILE` 给原终端下一项任务。原运行票据与历史回报保留，新一轮使用新的 attempt 和回调引用。新报告须用原报告目录中的新路径。原输入框须为空，且画面能完整核对本次指令。相同任务和报告路径重取本轮回执，待核输入不会重发。
 
+bundled Codex 的草稿跨越视觉行时，WFC 会短暂加宽视口，逐字核对单行草稿，再恢复原尺寸。内核只在验证画面仍有效时写入 Enter。旧运行时缺少该能力时，输入在粘贴前终止。
+
 bundled Codex 提醒或续派若明确未写出首帧、账本暂时无法结算，且原待核记录仍完整，错误会附带 `noSendProof`。恢复合法写权限后，当前 owner 可用原参数加 `--no-send-proof PROOF`，把原审计结算为 `definitely-not-sent`。这一步只结算记录。缺少证明、执行身份变化、账本已有对应正文或新轮回调时，原输入继续待核。
 
 bundled Codex 的 `continue`、`nudge` 和 `reply` 若可能已粘贴、且能确认本次 Enter 未写入终端，会报告 `enter-not-sent`。`status --dispatch ID` 在续派或提醒的 `audit[].inputResult`、或回复的 `messages[].category` 中显示该结果。账本保留待核占用，防止覆盖可能仍在输入框里的草稿。若 Enter 可能已写入、但提交无法确认，命令报告 `uncertain`。
