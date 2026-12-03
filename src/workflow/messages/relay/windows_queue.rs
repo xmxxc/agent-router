@@ -267,7 +267,7 @@ fn transcript_diagnostic(stdout: &mut File, stderr: &mut File, before_launch: bo
     operation.to_owned()
 }
 
-pub(super) fn codex_program() -> io::Result<PathBuf> {
+fn codex_program() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
             let candidate = std::path::absolute(dir.join("codex.exe"))?;

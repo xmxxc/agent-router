@@ -6,11 +6,11 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 pub const ACK_USAGE: &str = "wfc ack MESSAGE [--body BODY] [--owner-token TOKEN]";
 pub const RESOLVE_USAGE: &str =
-    "wfc resolve MESSAGE --actor ACTOR [--source SOURCE] --reason REASON --evidence EVIDENCE --body-hash SHA256 [--owner-token TOKEN]";
+    "wfc resolve MESSAGE --actor ACTOR [--source SOURCE] --reason REASON --evidence EVIDENCE --body-hash SHA256 [--outcome received|unsent] [--owner-token TOKEN]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,6 +19,42 @@ pub(super) enum State {
     Unknown,
     Received,
     Processed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RelayMode {
+    Direct,
+    Queue,
+    OpenCode,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RelayDestination {
+    pub mode: RelayMode,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_url: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RelayClaim {
+    pub destination: RelayDestination,
+    pub scope: String,
+    pub client_id: String,
+    pub payload_hash: String,
+    pub version: u64,
+    // Queue capacity refusals keep their preexisting manual disposition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,11 +137,19 @@ pub(super) struct Resolution {
     #[serde(flatten)]
     claim: Claim,
     at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<State>,
 }
 
 enum Confirmation<'a> {
-    Ack { body: Option<&'a str> },
-    Resolve { claim: Claim, body_hash: &'a str },
+    Ack {
+        body: Option<&'a str>,
+    },
+    Resolve {
+        claim: Claim,
+        body_hash: &'a str,
+        outcome: State,
+    },
 }
 
 pub struct Confirm<'a> {
@@ -125,7 +169,7 @@ impl<'a> Confirm<'a> {
             )?;
             (Confirmation::Ack { body }, owner_token)
         } else {
-            let [actor, source, reason, evidence, hash, owner_token] = options(
+            let [actor, source, reason, evidence, hash, outcome, owner_token] = options(
                 args,
                 [
                     "--actor",
@@ -133,6 +177,7 @@ impl<'a> Confirm<'a> {
                     "--reason",
                     "--evidence",
                     "--body-hash",
+                    "--outcome",
                     "--owner-token",
                 ],
                 Some((&mut id, "message id")),
@@ -152,6 +197,11 @@ impl<'a> Confirm<'a> {
                         evidence: required(evidence, "missing evidence")?,
                     },
                     body_hash: hash.context("missing --body-hash")?,
+                    outcome: match outcome.unwrap_or("received") {
+                        "received" => State::Received,
+                        "unsent" => State::Unsent,
+                        _ => bail!("resolve outcome must be received or unsent"),
+                    },
                 },
                 owner_token,
             )
@@ -169,8 +219,24 @@ impl<'a> Confirm<'a> {
         let matches = |m: &Message| {
             m.is_controller_message() && (Some(m.id) == numeric || m.message_id == self.id)
         };
+        let release = matches!(
+            &self.action,
+            Confirmation::Resolve {
+                outcome: State::Unsent,
+                ..
+            }
+        );
+        #[cfg(any(target_os = "linux", windows))]
+        let mut transport = None;
         if let Some(message) = Inbox::snapshot(&state)?.into_iter().find(&matches) {
             message.worker.require_message_access(&state)?;
+            if release {
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    transport = Some(super::relay::transport_lock(&state, Some(message.worker.scope()))?
+                        .context("relay is active for this scope; retry the unsent resolution after it stops")?);
+                }
+            }
         }
         let mut inbox = Inbox::open(&state)?;
         let index = inbox
@@ -191,6 +257,15 @@ impl<'a> Confirm<'a> {
             token.as_deref(),
             operation,
         )?;
+        if release {
+            #[cfg(any(target_os = "linux", windows))]
+            ensure!(
+                transport.is_some(),
+                "retry unsent resolution after acquiring the relay lock"
+            );
+            #[cfg(not(any(target_os = "linux", windows)))]
+            bail!("unsent resolution requires a supported relay platform");
+        }
         let duplicate = self.action.apply(message, earlier)?;
         let receipt = message.receipt(duplicate);
         if duplicate {
@@ -210,6 +285,10 @@ impl Confirmation<'_> {
     fn apply(self, message: &mut Message, earlier: &[Message]) -> Result<bool> {
         match self {
             Self::Ack { body } => {
+                ensure!(
+                    message.delivery.state != State::Unknown,
+                    "ACK requires received; retry after relay readback or resolve with evidence"
+                );
                 ensure!(message.delivery.delivered(), "ACK requires received");
                 if let Some(body) = body {
                     ensure!(
@@ -222,17 +301,24 @@ impl Confirmation<'_> {
                 }
                 message.advance_delivery(State::Processed)?;
             }
-            Self::Resolve { claim, body_hash } => {
+            Self::Resolve {
+                claim,
+                body_hash,
+                outcome,
+            } => {
                 let matches_body = message.matches_hash(body_hash);
+                let outcome_field = (outcome == State::Unsent).then_some(outcome);
+                if matches_body
+                    && (message.delivery.state == outcome
+                        || outcome == State::Received && message.delivery.state == State::Processed)
+                    && message
+                        .resolution
+                        .as_ref()
+                        .is_some_and(|r| r.claim == claim && r.outcome == outcome_field)
+                {
+                    return Ok(true);
+                }
                 if message.delivery.delivered() {
-                    if matches_body
-                        && message
-                            .resolution
-                            .as_ref()
-                            .is_some_and(|r| r.claim == claim)
-                    {
-                        return Ok(true);
-                    }
                     bail!("message conflicts with its existing resolution");
                 }
                 ensure!(
@@ -240,11 +326,12 @@ impl Confirmation<'_> {
                     "resolve requires unknown"
                 );
                 ensure!(matches_body, "body hash does not match the stored receipt");
-                message.advance_delivery(State::Received)?;
+                message.advance_delivery(outcome)?;
                 message.body_hash = Some(body_hash.to_owned());
                 message.resolution = Some(Resolution {
                     claim,
                     at: timestamp(),
+                    outcome: outcome_field,
                 });
             }
         }

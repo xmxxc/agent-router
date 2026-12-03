@@ -264,9 +264,11 @@ wfc status
 
 `status.waiters` 显示正在运行的 relay、scope 和目标线程。也可以用 `--codex-thread UUID` 指定线程。wfc 在 Codex 的 sessions 目录读取该 UUID 的会话记录，验证它属于顶层聊天；有 `CODEX_THREAD_ID` 时还会与当前会话核对。省略 `--for` 或设为 0 时持续运行。无人认领的 scope 可直接使用。省略 scope 时，当前状态目录内的 scope 须全部无人认领，relay 才会领取各 scope 的回执。
 
-Linux 和 Windows 默认通过 `codex app-server proxy` 连接已持有原线程的 Codex app-server。默认使用当前 `CODEX_HOME` 的控制套接字。若聊天通过 `codex --remote unix://PATH` 连接专用 app-server，请传入同一绝对路径 `--codex-socket PATH`。例如，接入共享服务的聊天可以使用 `codex --remote unix://`。relay 核对 app-server 的 Codex home、线程 UUID 和会话记录路径，要求原线程已加载。只有独立内置服务、线程已卸载或控制接口无法访问时，relay 会报出原因，原消息可继续用 `wait` 领取。
+Linux 和 Windows 默认通过本地控制套接字上的 WebSocket 连接已持有原线程的共享 Codex app-server。默认连接 `CODEX_HOME/app-server-control/app-server-control.sock`。若聊天通过 `codex --remote unix://PATH` 连接专用 app-server，请传入同一绝对路径 `--codex-socket PATH`。接入默认共享服务的聊天可以使用 `codex --remote unix://`。relay 核对 Codex home、线程 UUID、会话记录路径及加载状态。Codex 0.172.0 的私有进程内宿主没有外部控制入口。原线程必须由可访问的共享服务持有，直投才可使用。初次连接失败或目标未加载时，原号保持可由 `wait` 领取。
 
-正在运行的线程使用 `turn/steer` 向当前轮交付，空闲时用 `turn/start` 在原线程开启一轮。Codex 在该轮允许接收输入时将消息写入历史。relay 日志分别记录接口接受和原线程读回。读回之后，回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后才变为 `processed`。直投明确被拒绝时，原号恢复为 `unsent`，relay 退出并报告原因。投递后无法确认结果时，原号和审计保留为 `unknown`。重启 relay 可以查询原消息。先核对原线程，再依据证据使用 `resolve` 和 `ack`。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者限制等待时间。
+正在运行的线程使用 `turn/steer` 向当前轮交付，空闲时用 `turn/start` 在原线程开启一轮。Codex 在该轮允许接收输入时将消息写入历史。relay 记录接口接受和原线程读回，读回之后回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后才变为 `processed`。收到「等待读回」的 ACK 诊断时，可在账本显示 `received` 后重试同一个原号。可确认的未提交使原号恢复为 `unsent`。忙转闲或换轮导致原生接口拒绝时，relay 会重新核对目标和 owner，最多再提交一次。
+
+无法确认的投递保留为 `unknown`。账本保留原 scope、目标、通道、批次和认领版本。同一 scope 向同一 Codex 线程发送前须先核对原目标，重启、换 owner 和换用 `--queue` 都遵循这一顺序。不同 scope 或目标的直投可独立推进。仅观察到原线程历史中的完整原文，或观察到显式队列中的同一提交，才可自动确认。需要人工处置时，依据原目标证据使用 `resolve`。确认未提交时，在原 relay 停止后用 `wfc resolve MESSAGE --outcome unsent`，并提供原正文哈希和证据。下一次领取使用同一个 `messageId`。早期账本的未知回执可能缺少目标记录，该 scope 需人工核对。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者设置期限。
 
 指定 `--queue` 后，relay 使用 `codex queue --thread … --message … --resume`。忙碌的 Codex 聊天会等到后续轮次再处理队列。队列确认即记为 `received`，聊天仍需按原号确认 `processed`。队列程序启动失败会恢复为 `unsent`，下次轮询可重试。队列明确报告找不到目标时恢复为 `unsent` 并退出。超时或其他不明结果保留 `unknown`。
 

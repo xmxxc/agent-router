@@ -15,6 +15,8 @@ from threading import Event
 import unittest
 import uuid
 
+from fixtures import codex_direct
+
 WFC = str(Path(sys.argv.pop(1)).resolve())
 PREFIX = "[router] Messages for the controller: "
 QUEUE_FULL = ("Error: failed to queue session message: thread/queue/add failed: "
@@ -106,64 +108,157 @@ sys.exit(1 if mode else 0)
             time.sleep(.025)
         self.fail("timed out waiting for " + repr(check))
 
-    def direct_fixture(self):
-        fixture = Path(__file__).with_name("fixtures") / "codex_direct.py"
-        self.queue.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(fixture)!r})\n")
+    def socket_fixture(self, mode, path=None):
+        home = self.root / ".codex"
+        path = path or home / "app-server-control/app-server-control.sock"
+        return codex_direct.session(path, home, self.thread, mode)
 
+    def status_message(self, receipt):
+        row, = self.data("status", "--dispatch", receipt["dispatch"])["dispatches"][0]["messages"]
+        return row
 
     def test_direct_delivery_tracks_same_thread_and_original_message(self):
-        self.direct_fixture()
         args = ("relay", "--codex", "--for", ".8")
         outsider = self.publish("theirs")
         for mode, method, turn_id in (
-            ("busy", "turn/steer", "active-turn"),
-            ("idle", "turn/start", "new-turn"),
-            ("lost-response", "turn/start", "new-turn"),
+            ("busy", "turn/steer", codex_direct.ACTIVE),
+            ("idle", "turn/start", codex_direct.NEW),
+            ("lost-response", "turn/start", codex_direct.NEW),
+            ("disconnect", "turn/start", codex_direct.NEW),
+            ("malformed-error", "turn/start", codex_direct.NEW),
+            ("race", "turn/start", codex_direct.NEW),
         ):
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode), self.socket_fixture(mode) as peer:
                 receipt = self.publish(mode)
                 message = receipt["messageId"]
-                result = self.cli(*args, "--scope", mode, DIRECT_MODE=mode, stderr=True)
+                result = self.cli(*args, "--scope", mode, stderr=True)
                 self.assertIn("read back", result)
-                if mode != "lost-response":
+                if mode in ("busy", "idle", "race"):
                     self.assertIn("accepted", result)
-                self.assertEqual(
-                    json.loads((self.root / "submitted").read_text().splitlines()[-1]),
-                    [method, self.thread, turn_id, [message]],
-                )
-                self.assertEqual(json.loads((self.root / "readback").read_text()), [message])
-                row, = self.data("status", "--dispatch", receipt["dispatch"])["dispatches"][0]["messages"]
+                if mode == "race":
+                    self.assertEqual(peer.attempts, ["turn/steer", "turn/start"])
+                self.assertEqual(peer.submitted, [[method, self.thread, turn_id, [message]]])
+                self.assertEqual(peer.readback, [message])
+                row = self.status_message(receipt)
                 self.assertEqual((row["messageId"], row["state"]), (message, "received"))
                 ack = self.data("ack", message)
                 self.assertEqual((ack["messageId"], ack["state"]), (message, "processed"))
-        self.assertIn(outsider["messageId"], [m["messageId"] for m in self.data("status")["undelivered"]])
+        self.assertEqual(self.status_message(outsider)["state"], "unsent")
 
     def test_direct_rejection_and_unknown_survive_restart_without_resubmission(self):
-        self.direct_fixture()
         for mode, state in (("reject", "unsent"), ("unloaded", "unsent"), ("wrong-rollout", "unsent"),
-                            ("wrong-content", "unknown"), ("unknown", "unknown")):
-            receipt = self.publish(mode)
-            message = receipt["messageId"]
-            args = ("relay", "--codex", "--scope", mode, "--for", "1")
-            error = self.cli(*args, DIRECT_MODE=mode, WFC_QUEUE_TIMEOUT=".35", code=1, stderr=True)
-            self.assertIn(message, error)
-            row, = self.data("status", "--dispatch", receipt["dispatch"])["dispatches"][0]["messages"]
-            self.assertEqual((row["messageId"], row["state"]), (message, state))
-            if state == "unknown":
-                self.cli("ack", message, code=1)
-        calls = (self.root / "submitted").read_text()
-        self.cli(*args, DIRECT_MODE="idle")
-        self.assertEqual((self.root / "submitted").read_text(), calls)
+                            ("race-twice", "unsent"), ("wrong-content", "unknown"),
+                            ("foreign-error", "unknown"), ("unknown", "unknown")):
+            with self.subTest(mode=mode), self.socket_fixture(mode) as peer:
+                receipt = self.publish(mode)
+                message = receipt["messageId"]
+                args = ("relay", "--codex", "--scope", mode, "--for", ".65")
+                error = self.cli(*args, WFC_QUEUE_TIMEOUT=".35", code=1, stderr=True)
+                self.assertIn(message, error)
+                row = self.status_message(receipt)
+                self.assertEqual((row["messageId"], row["state"]), (message, state))
+                if mode == "race-twice":
+                    self.assertEqual(peer.attempts, ["turn/steer", "turn/steer"])
+                if state == "unknown":
+                    self.assertIn("retry after relay readback", self.cli("ack", message, code=1, stderr=True))
+                    calls = list(peer.attempts)
+                    self.cli(*args)
+                    self.assertEqual(peer.attempts, calls)
+
+    def test_unresolved_scope_fences_both_modes_and_reads_original_socket_after_restart(self):
+        original = self.publish("held")
+        socket = self.root / "original.sock"
+        with self.socket_fixture("late", socket) as peer:
+            direct = ("relay", "--codex", "--codex-socket", str(socket), "--scope", "held", "--for", ".6")
+            queued = ("relay", "--codex", "--queue", "--scope", "held", "--for", ".6")
+            self.cli(*direct, WFC_QUEUE_TIMEOUT=".35", code=1)
+            report = self.status_message(original)
+            self.assertEqual(report["relayClaim"]["scope"], "held")
+            self.assertEqual(report["relayClaim"]["destination"]["socket"], str(socket))
+            self.assertEqual(report["relayClaim"]["destination"]["mode"], "direct")
+            next_receipt = self.publish("held")
+            other = self.publish("neighbor")
+            self.cli(*direct)
+            self.cli(*queued)
+            self.assertEqual(peer.attempts, ["turn/start"])
+            self.assertEqual(self.calls(), [])
+            self.assertEqual(self.status_message(next_receipt)["state"], "unsent")
+            self.cli("relay", "--codex", "--queue", "--scope", "neighbor", "--for", ".5")
+            self.assertEqual(self.status_message(other)["state"], "received")
+            peer.turns[:] = [peer.late]
+            self.cli(*queued)
+            self.assertEqual(peer.attempts, ["turn/start"])
+            self.assertEqual(self.status_message(original)["state"], "received")
+            self.assertEqual(self.status_message(next_receipt)["state"], "received")
+            self.assertEqual(self.data("ack", original["messageId"])["state"], "processed")
+
+    def test_resolve_confirmed_unsent_keeps_original_message_id(self):
+        receipt = self.publish("held")
+        mid = receipt["messageId"]
+        with self.socket_fixture("unknown") as peer:
+            args = ("relay", "--codex", "--scope", "held", "--for", ".6")
+            self.cli(*args, WFC_QUEUE_TIMEOUT=".3", code=1)
+            row = self.status_message(receipt)
+            body = {k: row[k] for k in ("attempt", "head", "dirty", "report", "role", "round", "scope")}
+            digest = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            resolve = ("resolve", mid, "--actor", "reviewer", "--reason", "verified non-delivery",
+                       "--evidence", "controlled original owner transcript", "--body-hash", digest,
+                       "--outcome", "unsent")
+            self.assertEqual(self.data(*resolve)["state"], "unsent")
+            self.assertTrue(self.data(*resolve)["duplicate"])
+            self.assertEqual(self.status_message(receipt)["messageId"], mid)
+            peer.mode = "idle"
+            self.cli(*args)
+            self.assertEqual(self.data("ack", mid)["state"], "processed")
+
+    def test_new_owner_cannot_skip_unresolved_queue_claim(self):
+        original = self.publish("held")
+        queued = ("relay", "--codex", "--queue", "--scope", "held", "--for", ".6")
+        self.cli(*queued, OUTCOME="error", WFC_QUEUE_TIMEOUT=".3")
+        first, = self.calls()
+        self.assertEqual(self.status_message(original)["relayClaim"]["destination"]["mode"], "queue")
+        self.data("owner", "acquire", "--scope", "held")
+        successor = self.data("owner", "takeover", "--scope", "held", "--owner", "successor")
+        env = {"WFC_CONTROLLER_TOKEN": successor["token"]}
+        with self.socket_fixture("idle") as peer:
+            args = ("relay", "--codex", "--scope", "held", "--for", ".6")
+            self.cli(*args, **env)
+            self.assertEqual(peer.attempts, [])
+            self.assertEqual(self.status_message(original)["state"], "unknown")
+            peer.queued = [{"input": [{"type": "text", "text": first[4], "text_elements": []}]}]
+            self.cli(*args, **env)
+            self.assertEqual(peer.attempts, [])
+            self.assertEqual(self.status_message(original)["state"], "received")
+            self.assertEqual(self.data("ack", original["messageId"], **env)["state"], "processed")
+
+    def test_unresolved_codex_claim_does_not_block_a_different_thread(self):
+        original = self.publish("held")
+        first_socket = self.root / "first.sock"
+        second_socket = self.root / "second.sock"
+        with self.socket_fixture("unknown", first_socket):
+            self.cli("relay", "--codex", "--scope", "held", "--codex-socket", str(first_socket),
+                     "--for", ".6", code=1, WFC_QUEUE_TIMEOUT=".3")
+        second = self.publish("held")
+        home = self.root / ".codex"
+        thread = str(uuid.uuid4())
+        (self.rollout.parent / f"rollout-time-{thread}.jsonl").write_text(json.dumps({
+            "type": "session_meta", "payload": {"id": thread, "source": "cli"}
+        }) + "\n")
+        with codex_direct.session(second_socket, home, thread, "idle") as peer:
+            self.cli("relay", "--codex", "--scope", "held", "--codex-socket", str(second_socket),
+                     "--for", ".6", CODEX_THREAD_ID=thread)
+            self.assertEqual(peer.readback, [second["messageId"]])
+        self.assertEqual(self.status_message(original)["state"], "unknown")
+        self.assertEqual(self.status_message(second)["state"], "received")
 
     def test_direct_detach_preserves_socket(self):
-        self.direct_fixture()
         self.publish("detached")
-        socket = str(self.root / "chosen.sock")
-        self.data("relay", "--codex", "--codex-socket", socket, "--scope", "detached",
-                  "--for", "1", "--detach", DIRECT_MODE="idle")
-        self.until(lambda: (self.root / "readback").exists())
-        self.assertEqual(json.loads((self.root / "proxy-args").read_text()), ["--sock", socket])
-        self.until(lambda: not self.data("status")["waiters"])
+        socket = self.root / "chosen.sock"
+        with self.socket_fixture("idle", socket) as peer:
+            self.data("relay", "--codex", "--codex-socket", str(socket), "--scope", "detached",
+                      "--for", "1", "--detach")
+            self.until(lambda: peer.readback)
+            self.until(lambda: not self.data("status")["waiters"])
 
     def test_question_envelope_matches_python_json_separators(self):
         worker = """import os, subprocess, sys
@@ -376,24 +471,21 @@ if Path(sys.argv[3] + '.full').exists():
         self.assertEqual([[row["messageId"] for row in batch] for batch in calls],
                          [[r["messageId"]] for r in (first, second, third, fourth)])
 
-    def test_ambiguous_capacity_diagnostics_never_pause_new_messages(self):
-        args = ("relay", "--codex", "--queue", "--scope", "ours", "--for", ".6")
-        unknown = []
-        for mode in ("full-before-success", "full-after-success", "full-timeout",
-                     "full-truncated", "full-wrong-code", "full-generic",
-                     "full-extra-stderr", "full-whitespace-stdout", "full-exit-two",
-                     "full-only-stdout"):
+    def test_ambiguous_capacity_diagnostics_fence_only_the_original_scope(self):
+        for index, mode in enumerate(("full-before-success", "full-after-success", "full-timeout",
+                                      "full-truncated", "full-wrong-code", "full-generic",
+                                      "full-extra-stderr", "full-whitespace-stdout", "full-exit-two",
+                                      "full-only-stdout")):
             with self.subTest(mode=mode):
-                receipt = self.publish("ours")
+                scope = f"scope-{index}"
+                args = ("relay", "--codex", "--queue", "--scope", scope, "--for", ".6")
+                receipt = self.publish(scope)
                 self.cli(*args, OUTCOME=mode, WFC_QUEUE_TIMEOUT=".3")
-                unknown.append((receipt["messageId"], "unknown", 2))
-                later = self.publish("ours")
+                later = self.publish(scope)
                 self.cli(*args)
-                self.assertEqual(self.data("ack", later["messageId"])["statusVersion"], 4)
-                rows = self.data("status")["undelivered"]
-                self.assertEqual([(row["messageId"], row["state"], row["statusVersion"]) for row in rows],
-                                 unknown)
-                self.assertEqual(len(self.calls()), 2 * len(unknown))
+                self.assertEqual(self.status_message(receipt)["state"], "unknown")
+                self.assertEqual(self.status_message(later)["state"], "unsent")
+                self.assertEqual(len(self.calls()), index + 1)
 
     def test_pending_queue_result_rechecks_legacy_fence_before_changing_cooldown(self):
         state = Path(self.env["WFC_STATE"])
@@ -404,11 +496,11 @@ if Path(sys.argv[3] + '.full').exists():
         for mode, entry in (("full", "router.db"), ("", "router.db-journal")):
             with self.subTest(mode=mode):
                 cooldown.write_text(old)
-                receipt = self.publish("ours")
+                receipt = self.publish(entry)
                 expected.append((receipt["messageId"], "unknown", 2))
                 gate = self.root / "gate"
                 gate.touch()
-                proc = self.foreground(4, OUTCOME=mode)
+                proc = self.foreground(4, scope=entry, OUTCOME=mode)
                 self.until(lambda: len(self.calls()) == len(expected))
                 fence = state / entry
                 fence.touch()
@@ -518,10 +610,10 @@ if Path(sys.argv[3] + '.full').exists():
                          ["relay:" + second["messageId"] + ":4", "relay:" + later["messageId"] + ":2"])
 
     def test_queue_outcomes_and_restart(self):
-        args = ["relay", "--codex-thread", self.thread.upper(), "--queue", "--scope", "ours", "--for", ".8"]
         for mode in ("missing", "missing-stdout", "error", "timeout", "absent"):
             with self.subTest(mode=mode):
-                m = self.publish("ours")
+                args = ["relay", "--codex-thread", self.thread.upper(), "--queue", "--scope", mode, "--for", ".8"]
+                m = self.publish(mode)
                 prior = len(self.calls())
                 env = {}
                 if mode == "absent":
@@ -572,9 +664,10 @@ print(*lines, sep='\\n', file=sys.stderr)
 sys.exit(1)
 """)
         for reverse in ("", "1"):
-            receipt = self.publish("ours")
-            self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".4", REVERSE=reverse)
-            self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".1")
+            scope = f"contradictory-{reverse or '0'}"
+            receipt = self.publish(scope)
+            self.cli("relay", "--codex", "--queue", "--scope", scope, "--for", ".4", REVERSE=reverse)
+            self.cli("relay", "--codex", "--queue", "--scope", scope, "--for", ".1")
             received = (self.root / "accepted").read_text().splitlines()
             accepted = [json.loads(line[len(PREFIX):])["messages"][0]["messageId"] for line in received]
             self.assertEqual(accepted.count(receipt["messageId"]), 1)
@@ -684,8 +777,8 @@ while not Path('release').exists():
 
         for outcome in ("success", "timeout", "relay-killed", "supervisor-killed"):
             with self.subTest(outcome=outcome):
-                receipt = self.publish("ours")
-                proc = self.foreground(1.5 if outcome == "timeout" else 4)
+                receipt = self.publish(outcome)
+                proc = self.foreground(1.5 if outcome == "timeout" else 4, scope=outcome)
                 pids_path = self.root / "pids"
                 self.until(pids_path.exists)
                 queue, helper, host, supervisor = json.loads(pids_path.read_text())
@@ -715,7 +808,7 @@ while not Path('release').exists():
                 pids_path.unlink()
                 if outcome == "supervisor-killed":
                     (self.root / "release").touch()
-                    self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".3")
+                    self.cli("relay", "--codex", "--queue", "--scope", outcome, "--for", ".3")
                     self.assertFalse(pids_path.exists())
                 (self.root / "release").unlink(missing_ok=True)
 

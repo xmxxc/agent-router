@@ -1,147 +1,132 @@
-//! Talk to the owner of a live Codex thread through the native control socket.
-use super::{codex, Outcome};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use super::{codex, codex_socket::Connection, Outcome};
+use crate::workflow::messages::{
+    body_hash,
+    receipt::{RelayClaim, RelayDestination, RelayMode},
+};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
-    thread,
     time::{Duration, Instant},
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const FRAME_LIMIT: u64 = 8 * 1024 * 1024;
 
-pub(super) fn deliver(
+pub(super) fn destination(
     target: &codex::Controller,
     socket: Option<&Path>,
+    queue: bool,
+) -> Result<RelayDestination> {
+    let home = std::path::absolute(codex::codex_home()?)?;
+    let socket = socket.map(Path::to_owned).unwrap_or_else(|| {
+        home.join("app-server-control")
+            .join("app-server-control.sock")
+    });
+    Ok(RelayDestination {
+        mode: if queue {
+            RelayMode::Queue
+        } else {
+            RelayMode::Direct
+        },
+        target: target.thread.clone(),
+        codex_home: Some(fs::canonicalize(home)?),
+        rollout: Some(fs::canonicalize(&target.rollout)?),
+        socket: Some(socket),
+        #[cfg(target_os = "linux")]
+        opencode_url: None,
+    })
+}
+
+pub(super) fn deliver(
+    claim: &RelayClaim,
     messages: &[Value],
     text: &str,
     limit: Duration,
-    authorize: impl FnOnce() -> Result<()>,
+    authorize: impl Fn() -> Result<()>,
 ) -> (Outcome, Option<anyhow::Error>) {
     let ids: Vec<_> = messages
         .iter()
         .map(|m| m["messageId"].as_str().unwrap())
         .collect();
+    let thread = &claim.destination.target;
+    let deadline = end_at(limit);
     let mut crossed_boundary = false;
     let outcome = (|| -> Result<()> {
-        let start = Instant::now();
-        let remaining = || limit.saturating_sub(start.elapsed());
-        let thread = &target.thread;
-        let home = codex::codex_home()?;
-        ensure!(!remaining().is_zero(), "delivery window expired");
-        let mut client = Client::connect(&home, socket)?;
-        let initialized = client.request(
-            "initialize",
-            json!({"clientInfo":{"name":"wfc","version":env!("CARGO_PKG_VERSION")}}),
-            remaining().min(RPC_TIMEOUT),
-        )?;
-        ensure!(
-            same_path(&initialized["codexHome"], &home),
-            "app-server Codex home mismatch"
-        );
-        client.send(json!({"method":"initialized"}))?;
-
-        let snapshot = client.thread(thread, false, remaining())?;
-        ensure!(
-            snapshot["id"] == thread.as_str() && same_path(&snapshot["path"], &target.rollout),
-            "app-server thread or rollout identity mismatch"
-        );
-        let expected_turn = match snapshot["status"]["type"].as_str() {
-            Some("active") => client
-                .turns(thread, remaining())?
-                .iter()
-                .find(|turn| turn["status"] == "inProgress")
-                .and_then(|turn| turn["id"].as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .context("active thread has no identifiable turn")
-                .map(Some)?,
-            Some("idle") => None,
-            Some("notLoaded") => bail!("thread is not loaded by this app-server"),
-            _ => bail!("app-server did not report a deliverable thread status"),
-        };
-
-        let client_id = format!("wfc:{}:{}", ids[0], messages[0]["statusVersion"]);
-        let mut params = json!({
-            "threadId":thread,
-            "clientUserMessageId":client_id,
-            "input":[{"type":"text","text":text,"text_elements":[]}]
-        });
-        let method = if let Some(turn) = &expected_turn {
-            params["expectedTurnId"] = json!(turn);
-            "turn/steer"
-        } else {
-            "turn/start"
-        };
-        // The scope and target locks are held. Recheck the lease after the
-        // read-only RPCs, immediately before posting the saved claim.
-        authorize()?;
-        ensure!(
-            !remaining().is_zero(),
-            "delivery window expired before {method}"
-        );
-        crossed_boundary = true;
-        let response = client.request(method, params, (remaining() / 2).min(RPC_TIMEOUT));
-        let mut turn_id = expected_turn;
-        match response {
-            Ok(value) => {
-                let accepted = if method == "turn/steer" {
-                    value["turnId"].as_str()
-                } else {
-                    value["turn"]["id"].as_str()
-                };
-                if let Some(accepted) = accepted.filter(|id| {
-                    !id.is_empty() && turn_id.as_deref().is_none_or(|expected| *id == expected)
-                }) {
-                    eprintln!("router relay: Codex {method} accepted {ids:?} for thread {thread} turn {accepted}");
-                    turn_id = Some(accepted.to_owned());
+        let mut client = Client::connect(&claim.destination, deadline)?;
+        let mut turn_id = None;
+        let mut reconnected = false;
+        for attempt in 0..2 {
+            let action = client.action(&claim.destination, deadline)?;
+            authorize()?;
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            ensure!(!left.is_zero(), "delivery window expired before submission");
+            crossed_boundary = true;
+            client.watch(thread, action.expected());
+            match client.submit(&action, claim, text, now + (left / 2).min(RPC_TIMEOUT)) {
+                Submission::Accepted(id) => {
+                    eprintln!(
+                        "router relay: Codex {} accepted {ids:?} for thread {thread} turn {id}",
+                        action.method()
+                    );
+                    turn_id = Some(id);
+                    break;
+                }
+                Submission::TurnChanged if attempt == 0 => {
+                    crossed_boundary = false;
+                    eprintln!("router relay: Codex active turn changed for thread {thread}; checking once more");
+                }
+                Submission::TurnChanged => {
+                    crossed_boundary = false;
+                    bail!("Codex active turn changed again before submission");
+                }
+                Submission::Refused(reason) => {
+                    crossed_boundary = false;
+                    bail!(
+                        "Codex {} refused before submission: {reason}",
+                        action.method()
+                    );
+                }
+                Submission::Unconfirmed(error) => {
+                    turn_id = action.expected().map(str::to_owned);
+                    eprintln!("router relay: Codex {} acceptance unconfirmed for thread {thread} {ids:?}: {error:#}", action.method());
+                    // A partially written WebSocket frame can remain buffered.
+                    // Drop it before issuing any read-only requests.
+                    drop(client);
+                    client = Client::connect(&claim.destination, deadline)?;
+                    client.verify(&claim.destination, deadline)?;
+                    reconnected = true;
+                    break;
                 }
             }
-            Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::definite) => {
-                crossed_boundary = false;
-                return Err(error);
-            }
-            Err(error) => eprintln!("router relay: Codex {method} acceptance unconfirmed for thread {thread} {ids:?}: {error:#}"),
         }
 
+        client.watch(thread, turn_id.as_deref());
         loop {
-            // A turn response only confirms admission. Poll history for the
-            // exact user input using the per-claim client ID and original body.
-            let turns = client
-                .turns(thread, remaining())
-                .context("read back submitted input")?;
-            if let Some(found) = turns.iter().find_map(|turn| {
-                let id = turn["id"].as_str()?;
-                if turn_id.as_deref().is_some_and(|expected| expected != id) {
-                    return None;
+            match client.readback(claim, turn_id.as_deref(), deadline) {
+                Ok(Some(found)) => {
+                    eprintln!(
+                        "router relay: Codex read back {ids:?} in thread {thread} turn {found}"
+                    );
+                    return Ok(());
                 }
-                turn["items"]
-                    .as_array()?
-                    .iter()
-                    .any(|item| {
-                        item["type"] == "userMessage"
-                            && item["clientId"] == client_id.as_str()
-                            && item["content"]
-                                .as_array()
-                                .is_some_and(|content| content.len() == 1)
-                            && item["content"][0]["type"] == "text"
-                            && item["content"][0]["text"] == text
-                    })
-                    .then_some(id)
-            }) {
-                eprintln!("router relay: Codex read back {ids:?} in thread {thread} turn {found}");
-                return Ok(());
+                Ok(None) => (),
+                Err(error) if !reconnected && Instant::now() < deadline => {
+                    eprintln!("router relay: Codex readback interrupted for {ids:?}: {error:#}; reconnecting for history");
+                    reconnected = true;
+                    client = Client::connect(&claim.destination, deadline)?;
+                    client.verify(&claim.destination, deadline)?;
+                    client.watch(thread, turn_id.as_deref());
+                }
+                Err(error) => return Err(error).context("read back submitted input"),
             }
+            let left = deadline.saturating_duration_since(Instant::now());
             ensure!(
-                !remaining().is_zero(),
+                !left.is_zero(),
                 "user message was not visible before the deadline"
             );
-            thread::sleep(remaining().min(Duration::from_millis(100)));
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
     })();
 
@@ -161,257 +146,412 @@ pub(super) fn deliver(
             };
             (
                 outcome,
-                Some(error.context(format!("Codex thread {} {ids:?}: {status}", target.thread))),
+                Some(error.context(format!("Codex thread {thread} {ids:?}: {status}"))),
             )
         }
     }
 }
 
-fn same_path(remote: &Value, local: &Path) -> bool {
-    remote
-        .as_str()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .zip(fs::canonicalize(local).ok())
-        .is_some_and(|(remote, local)| remote == local)
+pub(super) fn reconcile(claim: &RelayClaim, budget: Duration) -> Result<bool> {
+    let deadline = end_at(budget.min(RPC_TIMEOUT));
+    let mut client = Client::connect(&claim.destination, deadline)?;
+    client.verify(&claim.destination, deadline)?;
+    Ok(client.readback(claim, None, deadline)?.is_some())
+}
+
+fn end_at(duration: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(duration).unwrap_or(now + RPC_TIMEOUT)
+}
+
+fn same_path(remote: &Value, local: Option<&Path>) -> bool {
+    local
+        .zip(remote.as_str().and_then(|path| fs::canonicalize(path).ok()))
+        .is_some_and(|(local, remote)| local == remote)
+}
+
+enum Action {
+    Start,
+    Steer(String),
+}
+
+impl Action {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Start => "turn/start",
+            Self::Steer(_) => "turn/steer",
+        }
+    }
+
+    fn expected(&self) -> Option<&str> {
+        match self {
+            Self::Start => None,
+            Self::Steer(id) => Some(id),
+        }
+    }
+
+    fn accepted_turn<'a>(&self, result: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Start => result["turn"]["id"].as_str().filter(|id| !id.is_empty()),
+            Self::Steer(expected) => result["turnId"].as_str().filter(|id| *id == expected),
+        }
+    }
+}
+
+enum Submission {
+    Accepted(String),
+    TurnChanged,
+    Refused(&'static str),
+    Unconfirmed(anyhow::Error),
 }
 
 #[derive(Debug)]
-struct Refusal {
+struct RpcError {
     code: i64,
-    reason: &'static str,
+    message: String,
+    data: Value,
 }
 
-impl Refusal {
-    fn definite(&self) -> bool {
-        matches!(self.code, -32600 | -32601 | -32602)
-    }
-}
-
-impl std::fmt::Display for Refusal {
+impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (code {})", self.reason, self.code)
+        write!(f, "app-server rejected the RPC with code {}", self.code)
     }
 }
 
-impl std::error::Error for Refusal {}
+impl std::error::Error for RpcError {}
 
 struct Client {
-    _process: Proxy,
-    write: SyncSender<Vec<u8>>,
-    read: Receiver<Value>,
+    socket: Connection,
     id: u64,
+    pinned_refusals: bool,
     legacy_history: bool,
+    watch: Option<(String, String)>,
 }
 
 impl Client {
-    fn connect(home: &Path, socket: Option<&Path>) -> Result<Self> {
-        let mut process = Proxy::start(home, socket).context("start codex app-server proxy")?;
-        let mut stdin = process.child.stdin.take().context("missing proxy stdin")?;
-        let mut stdout = BufReader::new(
-            process
-                .child
-                .stdout
-                .take()
-                .context("missing proxy stdout")?,
-        );
-        let (write, outgoing) = mpsc::sync_channel::<Vec<u8>>(2);
-        let (incoming, read) = mpsc::sync_channel(8);
-        thread::Builder::new().spawn(move || {
-            while let Ok(frame) = outgoing.recv() {
-                if stdin.write_all(&frame).is_err() {
-                    break;
-                }
-            }
-        })?;
-        thread::Builder::new().spawn(move || {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                if stdout
-                    .by_ref()
-                    .take(FRAME_LIMIT)
-                    .read_until(b'\n', &mut line)
-                    .is_err()
-                    || line.last() != Some(&b'\n')
-                {
-                    break;
-                }
-                let Ok(packet) = serde_json::from_slice::<Value>(&line) else {
-                    break;
-                };
-                // Notifications and server requests belong to the original
-                // chat. This client only consumes replies to its own RPCs.
-                if packet.get("method").is_none() && incoming.send(packet).is_err() {
-                    break;
-                }
-            }
-        })?;
-        Ok(Self {
-            _process: process,
-            write,
-            read,
+    fn connect(destination: &RelayDestination, deadline: Instant) -> Result<Self> {
+        let socket = destination
+            .socket
+            .as_deref()
+            .context("missing original Codex control socket")?;
+        let mut client = Self {
+            socket: Connection::connect(socket, deadline.min(end_at(RPC_TIMEOUT)))?,
             id: 0,
+            pinned_refusals: false,
             legacy_history: false,
-        })
+            watch: None,
+        };
+        let initialized = client.request(
+            "initialize",
+            json!({
+                "clientInfo":{"name":"wfc","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":true}
+            }),
+            deadline,
+        )?;
+        ensure!(
+            same_path(&initialized["codexHome"], destination.codex_home.as_deref()),
+            "app-server Codex home mismatch"
+        );
+        // The pre-submission diagnostics below come from the pinned server's
+        // ingress handler and turn processor. Other versions require evidence.
+        client.pinned_refusals = initialized["userAgent"]
+            .as_str()
+            .and_then(|agent| agent.split_whitespace().next())
+            == Some("wfc/0.172.0");
+        client.socket.write(&json!({"method":"initialized"}))?;
+        Ok(client)
     }
 
-    fn send(&self, packet: Value) -> Result<()> {
-        let mut frame = serde_json::to_vec(&packet)?;
-        frame.push(b'\n');
-        self.write
-            .try_send(frame)
-            .map_err(|_| anyhow!("proxy write unavailable"))
+    fn verify(&mut self, dest: &RelayDestination, deadline: Instant) -> Result<Value> {
+        let snapshot = self.thread(&dest.target, false, deadline)?;
+        ensure!(
+            same_path(&snapshot["path"], dest.rollout.as_deref()),
+            "app-server rollout identity mismatch"
+        );
+        Ok(snapshot)
     }
 
-    fn request(&mut self, method: &str, params: Value, budget: Duration) -> Result<Value> {
-        let start = Instant::now();
+    fn action(&mut self, dest: &RelayDestination, deadline: Instant) -> Result<Action> {
+        let snapshot = self.verify(dest, deadline)?;
+        match snapshot["status"]["type"].as_str() {
+            Some("active") => self
+                .turns(&dest.target, None, deadline)?
+                .0
+                .iter()
+                .find(|turn| turn["status"] == "inProgress")
+                .and_then(|turn| turn["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| Action::Steer(id.to_owned()))
+                .context("active thread has no identifiable turn"),
+            Some("idle") => Ok(Action::Start),
+            Some("notLoaded") => bail!("original thread is not loaded by this app-server"),
+            _ => bail!("app-server did not report a deliverable thread status"),
+        }
+    }
+
+    fn submit(
+        &mut self,
+        action: &Action,
+        claim: &RelayClaim,
+        text: &str,
+        deadline: Instant,
+    ) -> Submission {
+        let thread = &claim.destination.target;
+        let mut params = json!({
+            "threadId":thread,
+            "clientUserMessageId":claim.client_id,
+            "input":[{"type":"text","text":text,"text_elements":[]}]
+        });
+        if let Some(expected) = action.expected() {
+            params["expectedTurnId"] = json!(expected);
+        }
+        match self.request(action.method(), params, deadline) {
+            Ok(result) => action
+                .accepted_turn(&result)
+                .map(|id| Submission::Accepted(id.to_owned()))
+                .unwrap_or_else(|| {
+                    Submission::Unconfirmed(anyhow::anyhow!("invalid acceptance response"))
+                }),
+            Err(error) => {
+                if self.pinned_refusals {
+                    if let Some(rpc) = error.downcast_ref::<RpcError>() {
+                        if rpc.data.is_null()
+                            && rpc.code == -32001
+                            && rpc.message == "Server overloaded; retry later."
+                        {
+                            return Submission::Refused("server ingress overloaded");
+                        }
+                        if rpc.data.is_null()
+                            && rpc.code == -32600
+                            && rpc.message == format!("thread not found: {thread}")
+                        {
+                            return Submission::Refused("thread is no longer loaded");
+                        }
+                        if rpc.code == -32600
+                            && rpc.message == "Server is draining; retry after reconnecting"
+                            && rpc.data == json!({"reason": "serverShuttingDown"})
+                        {
+                            return Submission::Refused("server draining");
+                        }
+                        if let Some(expected) = action.expected() {
+                            if rpc.data.is_null()
+                                && rpc.code == -32600
+                                && (rpc.message == "no active turn to steer"
+                                    || rpc
+                                        .message
+                                        .strip_prefix(&format!(
+                                            "expected active turn id `{expected}` but found `"
+                                        ))
+                                        .and_then(|rest| rest.strip_suffix('`'))
+                                        .is_some_and(|actual| {
+                                            uuid::Uuid::parse_str(actual).is_ok()
+                                                && actual != expected
+                                        }))
+                            {
+                                return Submission::TurnChanged;
+                            }
+                        }
+                    }
+                }
+                Submission::Unconfirmed(error)
+            }
+        }
+    }
+
+    fn watch(&mut self, thread: &str, turn: Option<&str>) {
+        self.watch = turn.map(|turn| (thread.to_owned(), turn.to_owned()));
+    }
+
+    fn observe(&mut self, packet: &Value) {
+        let Some((thread, turn)) = &self.watch else {
+            return;
+        };
+        let params = &packet["params"];
+        if params["threadId"] != thread.as_str() {
+            return;
+        }
+        let terminal = match packet["method"].as_str() {
+            Some("turn/completed") => params["turn"]["id"] == turn.as_str(),
+            Some("error") => params["turnId"] == turn.as_str() && params["willRetry"] == false,
+            _ => false,
+        };
+        if terminal {
+            eprintln!("router relay: Codex reported a terminal event for thread {thread} turn {turn}; checking history");
+            self.watch = None;
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         let result = (|| {
-            ensure!(!budget.is_zero(), "request deadline expired");
+            self.socket.deadline(deadline.min(end_at(RPC_TIMEOUT)));
             self.id += 1;
-            self.send(json!({"id":self.id,"method":method,"params":params}))?;
+            self.socket
+                .write(&json!({"id":self.id,"method":method,"params":params}))?;
             loop {
-                let budget = budget.saturating_sub(start.elapsed());
-                ensure!(!budget.is_zero(), "proxy reply timed out");
-                let packet = self.read.recv_timeout(budget).context("read proxy reply")?;
+                let mut packet = self.socket.read()?;
+                if packet.get("method").is_some() {
+                    if packet.get("id").is_none() {
+                        self.observe(&packet);
+                    }
+                    continue;
+                }
                 if packet["id"].as_u64() != Some(self.id) {
                     continue;
                 }
-                if let (Some(code), None) = (packet["error"]["code"].as_i64(), packet.get("result"))
-                {
-                    // Avoid logging arbitrary server text or receipt content.
-                    let reason = match (code, packet["error"]["message"].as_str().unwrap_or("")) {
-                        (-32601, _) => "method unsupported",
-                        (-32602, _) => "invalid parameters",
-                        (-32600, "no active turn to steer") => "no active turn to steer",
-                        (-32600, msg) if msg.starts_with("expected active turn id ") => {
-                            "active turn changed"
+                ensure!(
+                    packet.get("jsonrpc").is_none_or(|value| value == "2.0"),
+                    "invalid app-server response version"
+                );
+                match (packet.get("result"), packet.get("error")) {
+                    (Some(_), None) => return Ok(packet["result"].take()),
+                    (None, Some(error)) => {
+                        let code = error["code"]
+                            .as_i64()
+                            .context("missing app-server error code")?;
+                        let message = error["message"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .context("missing app-server error message")?
+                            .to_owned();
+                        return Err(RpcError {
+                            code,
+                            message,
+                            data: error["data"].clone(),
                         }
-                        (-32600, msg) if msg.starts_with("thread not found: ") => {
-                            "thread not loaded"
-                        }
-                        (-32600, _) => "invalid request",
-                        _ => "app-server error",
-                    };
-                    return Err(Refusal { code, reason }.into());
+                        .into());
+                    }
+                    _ => bail!("invalid app-server reply"),
                 }
-                ensure!(packet.get("error").is_none(), "invalid app-server reply");
-                return packet
-                    .get("result")
-                    .cloned()
-                    .context("missing app-server result");
             }
         })();
         result.with_context(|| method.to_owned())
     }
 
-    fn thread(&mut self, thread: &str, include_turns: bool, budget: Duration) -> Result<Value> {
-        let result = self.request(
+    fn thread(&mut self, thread: &str, include_turns: bool, deadline: Instant) -> Result<Value> {
+        let mut result = self.request(
             "thread/read",
-            json!({"threadId":thread,"includeTurns":include_turns}),
-            budget.min(RPC_TIMEOUT),
+            json!({
+                "threadId":thread, "includeTurns":include_turns
+            }),
+            deadline,
         )?;
         ensure!(
             result["thread"]["id"] == thread,
             "thread/read returned a different thread"
         );
-        Ok(result["thread"].clone())
+        Ok(result["thread"].take())
     }
 
-    fn turns(&mut self, thread: &str, budget: Duration) -> Result<Vec<Value>> {
-        let start = Instant::now();
+    fn turns(
+        &mut self,
+        thread: &str,
+        cursor: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         if !self.legacy_history {
             match self.request(
                 "thread/turns/list",
-                json!({"threadId":thread,"limit":3,"itemsView":"full"}),
-                budget.min(RPC_TIMEOUT),
+                json!({
+                    "threadId":thread,"limit":3,"itemsView":"full","cursor":cursor
+                }),
+                deadline,
             ) {
-                Ok(result) => {
-                    return result["data"]
-                        .as_array()
-                        .cloned()
-                        .context("invalid turn history")
-                }
+                Ok(result) => return page(result),
                 Err(error)
-                    if error
-                        .downcast_ref::<Refusal>()
-                        .is_some_and(|error| error.code == -32601) =>
+                    if cursor.is_none()
+                        && error
+                            .downcast_ref::<RpcError>()
+                            .is_some_and(|error| error.code == -32601) =>
                 {
-                    self.legacy_history = true;
+                    self.legacy_history = true
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.thread(thread, true, budget.saturating_sub(start.elapsed()))?["turns"]
-            .as_array()
-            .cloned()
-            .context("invalid turn history")
+        let mut record = self.thread(thread, true, deadline)?;
+        let turns = record["turns"]
+            .as_array_mut()
+            .context("invalid turn history")?;
+        Ok((std::mem::take(turns), None))
     }
-}
 
-struct Proxy {
-    child: Child,
-    #[cfg(target_os = "linux")]
-    _guard: std::io::PipeWriter,
-    #[cfg(windows)]
-    job: crate::windows_process::Job,
-}
-
-impl Proxy {
-    fn start(home: &Path, socket: Option<&Path>) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        let mut command = Command::new("codex");
-        #[cfg(windows)]
-        let mut command = Command::new(super::windows_queue::codex_program()?);
-
-        command
-            .args(["app-server", "proxy"])
-            .env("CODEX_HOME", home);
-        if let Some(socket) = socket {
-            command.arg("--sock").arg(socket);
-        }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        crate::workflow::controller::strip_credentials(&mut command);
-
-        #[cfg(target_os = "linux")]
-        {
-            crate::workflow::worker_owner::new_session(&mut command);
-            let guard = super::queue_owner::guard_group(&mut command)?;
-            Ok(Self {
-                child: command.spawn()?,
-                _guard: guard,
-            })
-        }
-        #[cfg(windows)]
-        {
-            use crate::windows_process::{Job, NO_WINDOW};
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(NO_WINDOW);
-            let job = Job::new()?;
-            let mut child = command.spawn()?;
-            if let Err(error) = job.assign(&child) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error).context("assign Codex proxy to Windows Job");
+    fn readback(
+        &mut self,
+        claim: &RelayClaim,
+        expected: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        let thread = &claim.destination.target;
+        let queue = claim.destination.mode == RelayMode::Queue;
+        if queue {
+            let mut cursor = None;
+            // The native queue can hold 100 submissions. Page through it to
+            // keep the response bounded even with large receipt batches.
+            for _ in 0..10 {
+                let Ok(result) = self.request(
+                    "thread/queue/list",
+                    json!({"threadId":thread,"limit":10,"cursor":cursor}),
+                    deadline,
+                ) else {
+                    break;
+                };
+                let (rows, next) = page(result)?;
+                if rows
+                    .iter()
+                    .any(|item| matches_text(&item["input"], &claim.payload_hash))
+                {
+                    return Ok(Some("native queue".into()));
+                }
+                cursor = next;
+                if cursor.is_none() {
+                    break;
+                }
             }
-            Ok(Self { child, job })
         }
+        let mut cursor = None;
+        for _ in 0..4 {
+            let (turns, next) = self.turns(thread, cursor.as_deref(), deadline)?;
+            if let Some(found) = turns.iter().find_map(|turn| {
+                let id = turn["id"].as_str()?;
+                if expected.is_some_and(|expected| expected != id) {
+                    return None;
+                }
+                turn["items"]
+                    .as_array()?
+                    .iter()
+                    .any(|item| {
+                        item["type"] == "userMessage"
+                            && (queue || item["clientId"] == claim.client_id.as_str())
+                            && matches_text(&item["content"], &claim.payload_hash)
+                    })
+                    .then(|| id.to_owned())
+            }) {
+                return Ok(Some(found));
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(None)
     }
 }
 
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            // The unreaped leader pins the group, including when the npm
-            // wrapper exits before its executable.
-            let _ = super::queue_owner::stop_group(&mut self.child);
-        }
-        #[cfg(windows)]
-        {
-            if self.job.stop().is_err() {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
-        }
-    }
+fn page(mut result: Value) -> Result<(Vec<Value>, Option<String>)> {
+    let cursor = result["nextCursor"].as_str().map(str::to_owned);
+    let data = result["data"]
+        .as_array_mut()
+        .context("invalid Codex page")?;
+    Ok((std::mem::take(data), cursor))
+}
+
+fn matches_text(items: &Value, expected_hash: &str) -> bool {
+    let Some([item]) = items.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    item["type"] == "text"
+        && item["text"]
+            .as_str()
+            .is_some_and(|text| body_hash(text) == expected_hash)
 }

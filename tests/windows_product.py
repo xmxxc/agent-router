@@ -9,6 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+
+from fixtures import codex_direct
 import time
 import uuid
 
@@ -132,40 +135,33 @@ def foreground_relay(binary, cwd, env, scope):
                 child.communicate(timeout=5)
 
 
-def direct_delivery(cli, root, host, task, detached=False):
-    trace = root / ("direct detached" if detached else "direct foreground")
-    trace.mkdir()
-    opts = dict(
-        WFC_STATE=str(trace / "state"),
-        WFC_FIXTURE_PROXY_TRACE=str(trace),
-        WFC_FIXTURE_PROXY_PYTHON=sys.executable,
-        WFC_FIXTURE_PROXY_SCRIPT=str(Path(__file__).resolve().with_name("fixtures") / "codex_direct.py"),
-        PYTHONUTF8="1",
-        DIRECT_MODE="idle" if detached else "busy",
-    )
+def direct_delivery(cli, root, host, task, home, thread, detached=False):
     scope = "direct"
+    state = root / ("detached direct state" if detached else "direct state")
+    opts = {"WFC_STATE": str(state)}
     dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
-    socket = str(trace / "private sock")
-    args = ("relay", "--codex", "--codex-socket", socket, "--scope", scope, "--for", "1.8")
-    with ExitStack() as cleanup:
-        if detached:
-            record = cli(*args, "--detach", changes=opts)
-            proc = Process(record["pid"], record["process"]["creation"], own_runtime=True)
-            cleanup.callback(proc.close)
-            assert proc.exit_code() == 0
-            log = Path(record["log"]).read_text(encoding="utf-8")
-        else:
-            result = cli(*args, check=False, changes=opts)
-            assert result.returncode == 0, result
-            log = result.stderr
-        assert "accepted" in log and "read back" in log, log
-        assert json.loads((trace / "proxy-args").read_text(encoding="utf-8")) == ["--sock", socket]
-        assert json.loads((trace / "readback").read_text(encoding="utf-8")) == [message]
-        row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
-        receipt, = row["messages"]
-        assert (receipt["messageId"], receipt["state"]) == (message, "received"), receipt
-        ack = cli("ack", message, changes=opts)
-        assert (ack["messageId"], ack["state"]) == (message, "processed"), ack
+    mode = "idle" if detached else "busy"
+    with tempfile.TemporaryDirectory(prefix="w76-") as temp:
+        socket = Path(temp) / "control.sock"
+        args = ("relay", "--codex", "--codex-socket", str(socket), "--scope", scope, "--for", "3")
+        with codex_direct.session(socket, home, thread, mode) as peer, ExitStack() as cleanup:
+            if detached:
+                record = cli(*args, "--detach", changes=opts)
+                proc = Process(record["pid"], record["process"]["creation"], own_runtime=True)
+                cleanup.callback(proc.close)
+                assert proc.exit_code() == 0
+                log = Path(record["log"]).read_text(encoding="utf-8")
+            else:
+                result = cli(*args, check=False, changes=opts)
+                assert result.returncode == 0, result
+                log = result.stderr
+            assert "accepted" in log and "read back" in log, log
+            assert peer.readback == [message], peer.submitted
+            row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
+            receipt, = row["messages"]
+            assert (receipt["messageId"], receipt["state"]) == (message, "received"), receipt
+            ack = cli("ack", message, changes=opts)
+            assert (ack["messageId"], ack["state"]) == (message, "processed"), ack
 
 
 def queue_outcomes(cli, root, host, task, decoy):
@@ -507,13 +503,13 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         return proc
 
     queue_outcomes(cli, root, host, task, decoy)
-    direct_delivery(cli, root, host, task)
     for suffix in (".pending", ".json"):
         for kind in ("directory", "exclusive"):
             generation_neighbor(cli, root, task, host, suffix, kind)
     generation_access_changes(cli, binary, cwd, env, root, task, host)
     if queue_only:
         return
+    direct_delivery(cli, root, host, task, home, thread)
     status_neighbor(cli, binary, cwd, env, root, task, host)
     relay_startup_gate(binary, cwd, env, root / "staging state")
 
@@ -717,7 +713,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         assert len(deliveries) == 1 and msg in deliveries[0], deliveries
         print(f"Windows dispatch {primary['dispatch']}, exact identities {identity}, message {msg}, Job zero")
         detached_startup(cli, binary, cwd, env, root, task, host)
-        direct_delivery(cli, root, host, task, detach=True)
+        direct_delivery(cli, root, host, task, home, thread, detached=True)
     finally:
         for note in notes:
             cli("close", note, check=False)

@@ -3,6 +3,7 @@
 mod codex;
 mod codex_backoff;
 mod codex_direct;
+mod codex_socket;
 #[cfg(target_os = "linux")]
 mod opencode;
 #[cfg(target_os = "linux")]
@@ -16,7 +17,9 @@ pub use registration::waiters;
 
 use super::{
     generations::{GenerationStamps, Generations, Stamp},
-    message_boundary, spaced_json, Identity, Inbox, State,
+    body_hash, message_boundary,
+    receipt::{RelayClaim, RelayDestination, RelayMode},
+    spaced_json, Identity, Inbox, State,
 };
 use crate::workflow::{
     assignment::MessageBoundary, controller, ensure_state_writable, writable_state_dir,
@@ -261,6 +264,18 @@ impl<'a> Relay<'a> {
             }
             entry
         };
+        let channel = match &target {
+            Target::Codex(target) => codex_direct::destination(target, self.codex_socket, self.queue)?,
+            #[cfg(target_os = "linux")]
+            Target::OpenCode(target) => RelayDestination {
+                mode: RelayMode::OpenCode,
+                target: target.session.to_owned(),
+                opencode_url: Some(target.url.to_owned()),
+                codex_home: None,
+                rollout: None,
+                socket: None,
+            },
+        };
         let start = Instant::now();
         let remaining = || {
             self.lifetime
@@ -299,6 +314,7 @@ impl<'a> Relay<'a> {
         #[cfg(target_os = "linux")]
         let (mut observations, mut recovery) = (Vec::new(), Vec::new());
         let mut first = true;
+        let mut checked = HashMap::new();
         while !remaining().is_zero() {
             preflight()?;
             let was_first = std::mem::replace(&mut first, false);
@@ -328,7 +344,7 @@ impl<'a> Relay<'a> {
                 (Some(backoff), Some(_)) => backoff.try_ready(self.queue)?,
                 _ => None,
             };
-            let batch = match &order {
+            let work = match &order {
                 Some(_)
                     if assignments.current_before_claim(&state, || remaining().is_zero())? =>
                 {
@@ -350,15 +366,33 @@ impl<'a> Relay<'a> {
                             if backoff.is_some() && target_lock.is_none() {
                                 None
                             } else {
-                                claim_batch(
+                                let pending = Pending::read(&inbox, self.scope, &channel, &assignments);
+                                checked.retain(|key, _| pending.batches.contains_key(key));
+                                let batch = claim_batch(
                                     &mut inbox,
                                     self.scope,
                                     &assignments,
+                                    &channel,
+                                    &pending.scopes,
                                     budget,
                                     &mut diagnosed,
                                     #[cfg(windows)]
                                     detached,
-                                )?
+                                )?;
+                                if let Some(batch) = batch {
+                                    Some(RelayWork::Send(batch))
+                                } else {
+                                    pending.batches.into_iter().find_map(|(key, batch)| {
+                                        if checked.get(&key).is_none_or(|last: &Instant| last.elapsed() >= Duration::from_secs(2)) {
+                                            checked.insert(key.clone(), Instant::now());
+                                            if let Some(batch) = batch {
+                                                return Some(RelayWork::Reconcile(batch.0, batch.1));
+                                            }
+                                            eprintln!("router relay: unresolved message {key} lacks original target evidence; resolve it before sending more for its scope");
+                                        }
+                                        None
+                                    })
+                                }
                             }
                         }
                         _ => None,
@@ -366,7 +400,28 @@ impl<'a> Relay<'a> {
                 }
                 _ => None,
             };
-            if let Some((batch, text)) = batch {
+            if let Some(RelayWork::Reconcile(claim, batch)) = &work {
+                let ids: Vec<_> = batch.iter().filter_map(|m| m["messageId"].as_str()).collect();
+                match codex_direct::reconcile(claim, remaining().min(timeout).min(Duration::from_secs(1))) {
+                    Ok(true) => {
+                        if let Some(mut inbox) = Inbox::try_open(&state)? {
+                            preflight()?;
+                            settle(&mut inbox, batch, Outcome::Delivered)?;
+                            eprintln!("router relay: Codex read back pending {ids:?} in original thread {}", claim.destination.target);
+                            continue;
+                        }
+                        checked.remove(&claim.client_id);
+                    }
+                    Ok(false) => eprintln!(
+                        "router relay: delivery unresolved for {ids:?} in Codex thread {}; overlapping scope remains blocked",
+                        claim.destination.target
+                    ),
+                    Err(error) => eprintln!(
+                        "router relay: cannot check pending {ids:?} in Codex thread {}: {error:#}",
+                        claim.destination.target
+                    ),
+                }
+            } else if let Some(RelayWork::Send((batch, text, claim))) = work {
                 ensure_state_writable(&state)?;
                 let limit = remaining().min(timeout);
                 let mut direct_error = None;
@@ -384,10 +439,9 @@ impl<'a> Relay<'a> {
                             target_lock.as_ref().expect("Codex claim holds target lock"),
                         )?
                     }
-                    Target::Codex(target) => {
+                    Target::Codex(_) => {
                         let (outcome, diagnostic) = codex_direct::deliver(
-                            target,
-                            self.codex_socket,
+                            &claim,
                             &batch,
                             &text,
                             limit,
@@ -399,12 +453,10 @@ impl<'a> Relay<'a> {
                     #[cfg(target_os = "linux")]
                     Target::OpenCode(target) => target.deliver(&text, limit),
                 };
-                // A full target pauses new claims. This batch already has
-                // unknown receipts and remains available for explicit resolution.
-                if !matches!(outcome, Outcome::Uncertain | Outcome::TargetFull) {
+                if outcome != Outcome::Uncertain {
                     loop {
                         if let Some(mut inbox) = Inbox::try_open(&state)? {
-                            settle(&mut inbox, &batch, outcome == Outcome::Delivered)?;
+                            settle(&mut inbox, &batch, outcome)?;
                             break;
                         }
                         ensure!(
@@ -520,7 +572,7 @@ fn start_detached(
 
 // Serialize queue submissions that can overlap, without holding the inbox lock
 // across an external call. Scoped senders still progress on independent scopes.
-fn transport_lock(state: &Path, scope: Option<&str>) -> Result<Option<(File, Option<File>)>> {
+pub(super) fn transport_lock(state: &Path, scope: Option<&str>) -> Result<Option<(File, Option<File>)>> {
     let mut options = super::private_file();
     options.create(true);
     #[cfg(target_os = "linux")]
@@ -583,7 +635,7 @@ fn envelope(m: &Value) -> String {
 }
 
 // Discriminants also serve as private exit codes for the Codex queue supervisor.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum Outcome {
     Delivered = 0,
@@ -594,19 +646,79 @@ pub(super) enum Outcome {
     TargetFull = 24,
 }
 
+enum RelayWork {
+    Send((Vec<Value>, String, RelayClaim)),
+    Reconcile(RelayClaim, Vec<Value>),
+}
+
+#[derive(Default)]
+struct Pending {
+    scopes: HashSet<String>,
+    batches: std::collections::BTreeMap<String, Option<(RelayClaim, Vec<Value>)>>,
+}
+
+impl Pending {
+    fn read(inbox: &Inbox, scope: Option<&str>, channel: &RelayDestination, assignments: &ScopeAssignments) -> Self {
+        let mut pending = Self::default();
+        if channel.mode == RelayMode::OpenCode {
+            return pending;
+        }
+        for message in &inbox.messages {
+            let message_scope = message.worker.scope();
+            if message.delivery.state != State::Unknown
+                || !message.is_controller_message()
+                || message.legacy_body.is_some()
+                || scope.is_some_and(|scope| scope != message_scope)
+            {
+                continue;
+            }
+            if let Some(claim) = &message.relay_claim {
+                if claim.refused || claim.destination.target != channel.target
+                    || claim.destination.codex_home != channel.codex_home
+                {
+                    continue;
+                }
+                pending.scopes.insert(message_scope.to_owned());
+                if claim.version == message.delivery.status_version
+                    && claim.scope == message_scope
+                    && assignments.permits(&inbox.dir.join("dispatches"), &message.worker)
+                {
+                    let batch = pending.batches.entry(claim.client_id.clone())
+                        .or_insert_with(|| Some((claim.clone(), Vec::new())));
+                    if let Some((first, messages)) = batch {
+                        if first.destination == claim.destination && first.payload_hash == claim.payload_hash {
+                            messages.push(message.view_at(State::Unknown, claim.version));
+                        } else {
+                            *batch = None;
+                        }
+                    }
+                }
+            } else {
+                // Upgraded unknown receipts have no reliable destination.
+                pending.scopes.insert(message_scope.to_owned());
+                pending.batches.insert(message.message_id.clone(), None);
+            }
+        }
+        pending
+    }
+}
+
 fn claim_batch(
     inbox: &mut Inbox,
     scope: Option<&str>,
     assignments: &ScopeAssignments,
+    channel: &RelayDestination,
+    blocked_scopes: &HashSet<String>,
     budget: usize,
     diagnosed: &mut HashSet<u64>,
     #[cfg(windows)] detached: bool,
-) -> Result<Option<(Vec<Value>, String)>> {
+) -> Result<Option<(Vec<Value>, String, RelayClaim)>> {
     let mut messages = Vec::new();
     let mut text = String::from(PREFIX);
     let dispatches = inbox.dir.join("dispatches");
     for m in &mut inbox.messages {
-        if !m.claimable() || scope.is_some_and(|s| s != m.worker.scope()) {
+        if !m.claimable() || scope.is_some_and(|s| s != m.worker.scope())
+            || blocked_scopes.contains(m.worker.scope()) {
             continue;
         }
         if !assignments.permits(&dispatches, &m.worker) {
@@ -637,17 +749,33 @@ fn claim_batch(
             text.push_str(", ");
         }
         text.push_str(&envelope);
-        m.claim(State::Unknown)?;
         messages.push(view);
     }
     if messages.is_empty() {
         return Ok(None);
     }
     text.push_str(SUFFIX);
+    let mut claim = RelayClaim {
+        destination: channel.clone(),
+        scope: String::new(),
+        client_id: format!("wfc:{}:{}", messages[0]["messageId"].as_str().unwrap(), messages[0]["statusVersion"]),
+        payload_hash: body_hash(&text),
+        version: 0,
+        refused: false,
+    };
+    let mut claimed = messages.iter().peekable();
+    for message in &mut inbox.messages {
+        if claimed.next_if(|view| view["id"].as_u64() == Some(message.id)).is_some() {
+            message.claim(State::Unknown)?;
+            claim.scope = message.worker.scope().to_owned();
+            claim.version = message.delivery.status_version;
+            message.relay_claim = Some(claim.clone());
+        }
+    }
     inbox
         .save()
         .context("claim controller messages for relay")?;
-    Ok(Some((messages, text)))
+    Ok(Some((messages, text, claim)))
 }
 
 #[cfg(target_os = "linux")]
@@ -814,7 +942,7 @@ fn scope_assignments(
     Ok(Some(result))
 }
 
-fn settle(inbox: &mut Inbox, batch: &[Value], received: bool) -> Result<()> {
+fn settle(inbox: &mut Inbox, batch: &[Value], outcome: Outcome) -> Result<()> {
     let dir = inbox.dir.join("dispatches");
     let mut boundaries = HashMap::new();
     let mut changed = false;
@@ -835,11 +963,18 @@ fn settle(inbox: &mut Inbox, batch: &[Value], received: bool) -> Result<()> {
             if m.worker.refusal(boundary).is_some() {
                 continue;
             }
-            m.advance_delivery(if received {
-                State::Received
+            if outcome == Outcome::TargetFull {
+                if let Some(claim) = &mut m.relay_claim {
+                    claim.refused = true;
+                    m.original_row = None;
+                }
             } else {
-                State::Unsent
-            })?;
+                m.advance_delivery(if outcome == Outcome::Delivered {
+                    State::Received
+                } else {
+                    State::Unsent
+                })?;
+            }
             changed = true;
         }
     }
@@ -893,10 +1028,20 @@ mod tests {
             let assignments =
                 scope_assignments(&state, None, None, || false)?.context("missing proof")?;
             let mut inbox = Inbox::open(&state)?;
-            let (batch, _) = claim_batch(
+            let channel = RelayDestination {
+                mode: RelayMode::Direct,
+                target: "fixture-thread".into(),
+                codex_home: Some(state.clone()),
+                rollout: Some(state.join("rollout.jsonl")),
+                socket: Some(state.join("control.sock")),
+                opencode_url: None,
+            };
+            let (batch, _, _) = claim_batch(
                 &mut inbox,
                 None,
                 &assignments,
+                &channel,
+                &HashSet::new(),
                 16_384,
                 &mut HashSet::new(),
                 #[cfg(windows)]
@@ -905,7 +1050,7 @@ mod tests {
             .context("missing current claim")?;
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0]["messageId"], "m-current");
-            settle(&mut inbox, &batch, true)?;
+            settle(&mut inbox, &batch, Outcome::Delivered)?;
             let saved: Vec<Value> = serde_json::from_slice(&fs::read(ledger)?)?;
             assert_eq!(saved[0], previous_message);
             assert_eq!(saved[1]["state"], "received");

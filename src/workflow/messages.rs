@@ -12,7 +12,7 @@ mod reply;
 #[cfg(target_os = "linux")]
 mod runtime_fault;
 pub use receipt::{Confirm, ACK_USAGE, RESOLVE_USAGE};
-use receipt::{Delivery, Resolution, State};
+use receipt::{Delivery, RelayClaim, Resolution, State};
 #[cfg(target_os = "linux")]
 pub use reply::{Reply, REPLY_USAGE};
 
@@ -402,6 +402,8 @@ struct Message {
     delivery: Delivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolution: Option<Resolution>,
+    #[serde(rename = "relayClaim", default, skip_serializing_if = "Option::is_none")]
+    relay_claim: Option<RelayClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<String>,
     // Keep additive fields when rewriting a receipt from a newer publisher.
@@ -577,6 +579,7 @@ impl Message {
             legacy_body: None,
             delivery: Delivery::unsent(),
             resolution: None,
+            relay_claim: None,
             created_at: Some(receipt::timestamp()),
             additional_fields: Map::new(),
             original_row: None,
@@ -632,6 +635,17 @@ impl Message {
     }
 
     fn valid_payload(&self) -> bool {
+        if let Some(claim) = &self.relay_claim {
+            if claim.scope != self.worker.scope()
+                || claim.version == 0
+                || claim.version > self.delivery.status_version
+                || claim.client_id.is_empty()
+                || claim.payload_hash.len() != 64
+                || !claim.payload_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return false;
+            }
+        }
         if let Some(raw) = &self.legacy_body {
             if self.body_hash.as_deref() != Some(body_hash(raw).as_str()) {
                 return false;
@@ -824,7 +838,11 @@ impl Message {
     }
 
     fn view(&self) -> Value {
-        self.view_at(self.delivery.state, self.delivery.status_version)
+        let mut view = self.view_at(self.delivery.state, self.delivery.status_version);
+        if let Some(claim) = &self.relay_claim {
+            view["relayClaim"] = json!(claim);
+        }
+        view
     }
 
     fn view_at(&self, state: State, version: u64) -> Value {
@@ -1965,6 +1983,7 @@ impl Reclaimed {
             legacy_body: None,
             delivery: Delivery::unsent(),
             resolution: None,
+            relay_claim: None,
             created_at: Some(receipt::timestamp()),
             additional_fields: Map::from_iter([
                 ("type".into(), json!("reclaimed")),

@@ -45,20 +45,6 @@ fn natural_worker(report: PathBuf) -> ! {
 fn main() {
     let args: Vec<_> = env::args().collect();
     match args[1].as_str() {
-        "app-server" => {
-            assert!(!cfg!(fixture_decoy));
-            assert_eq!(&args[2], "proxy");
-            // The relay assigns the fixture to its Job before its first RPC.
-            let mut first = String::new();
-            assert_ne!(io::stdin().read_line(&mut first).unwrap(), 0);
-            let status = Command::new(setting("WFC_FIXTURE_PROXY_PYTHON"))
-                .arg(setting("WFC_FIXTURE_PROXY_SCRIPT"))
-                .args(&args[1..])
-                .env("WFC_FIXTURE_PROXY_FIRST", first)
-                .status()
-                .unwrap();
-            std::process::exit(status.code().unwrap());
-        }
         "queue" => {
             if cfg!(fixture_decoy) {
                 fs::write(setting("WFC_FIXTURE_DECOY"), "wrong executable").unwrap();
