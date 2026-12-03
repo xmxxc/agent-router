@@ -256,17 +256,18 @@ fn enter_not_sent(diagnostic: impl Into<String>) -> Value {
     json!({"result": ENTER_NOT_SENT, "diagnostic": diagnostic.into()})
 }
 
+fn halfwidth_marks(grapheme: &str) -> usize {
+    grapheme
+        .chars()
+        .filter(|ch| matches!(ch, '\u{ff9e}' | '\u{ff9f}'))
+        .count()
+}
+
 fn codex_input_width(text: &str) -> usize {
     // Codex 0.172 measures each grapheme while wrapping the textarea. Its
     // width helper adds a cell for each halfwidth sound mark.
     text.graphemes(true)
-        .map(|grapheme| {
-            grapheme.width()
-                + grapheme
-                    .chars()
-                    .filter(|ch| matches!(ch, '\u{ff9e}' | '\u{ff9f}'))
-                    .count()
-        })
+        .map(|grapheme| grapheme.width() + halfwidth_marks(grapheme))
         .sum()
 }
 
@@ -280,6 +281,15 @@ fn verification_columns(text: &str, operation: &str) -> Result<u64> {
     ensure!(
         text_cols.saturating_add(CODEX_INPUT_MARGIN) <= max_cols,
         "bundled {operation} exceeds the widest verifiable Codex input line ({max_cols} columns with the prompt and margin)"
+    );
+    // A styled terminal capture cannot attribute blank cells to the draft or
+    // to Codex's wider glyph positions. Keep exact whitespace verification.
+    ensure!(
+        !text.graphemes(true).any(|grapheme| {
+            let marks = halfwidth_marks(grapheme);
+            marks != 0 && grapheme.width() + marks != ghostty_vt::display_width(grapheme)
+        }),
+        "bundled {operation} cannot verify halfwidth voicing marks: Codex and the terminal use different cell widths"
     );
     Ok(text_cols.max(text.len()).saturating_add(8).min(max_cols) as u64)
 }
@@ -790,7 +800,16 @@ mod tests {
 
         let fits = format!("{prefix}{}", "ｶﾞﾞ".repeat(199));
         assert_eq!(super::codex_input_width(&fits), 997);
-        assert_eq!(super::verification_columns(&fits, "nudge")?, 1000);
+        for text in [fits, format!("{prefix}{} ｶﾞﾞ", "ｶﾞﾞ".repeat(197))] {
+            assert!(super::verification_columns(&text, "nudge")
+                .unwrap_err()
+                .to_string()
+                .contains("halfwidth voicing marks"));
+        }
+        assert_eq!(
+            super::verification_columns(&format!("{prefix} {}", "界".repeat(298)), "nudge")?,
+            1000
+        );
         Ok(())
     }
 

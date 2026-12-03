@@ -57,6 +57,7 @@ pub(super) struct Row {
     pub has_nondefault_background: bool,
     pub has_nonplaceholder_body: bool,
     pub dim_arrow: Option<char>,
+    pub codex_queue_hint: bool,
 }
 
 pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
@@ -65,6 +66,7 @@ pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
         .lines()
         .map(|line| {
             let mut row = Row::default();
+            let mut queue_key = false;
             for (index, span) in line.split('\x1b').enumerate() {
                 let text = if index == 0 {
                     span
@@ -75,6 +77,13 @@ pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
                 };
                 if text.chars().any(char::is_control) {
                     return None;
+                }
+                let default_background = !style.background && !style.reverse && !style.hidden;
+                if row.text == "  " && text == "tab" {
+                    queue_key = default_background && style.bold && !style.dim;
+                }
+                if queue_key && row.text == "  tab" && text == " to queue message" {
+                    row.codex_queue_hint = default_background && !style.bold;
                 }
                 let prompt = row.text.is_empty() && text.starts_with(['›', '»']);
                 if prompt {
@@ -102,6 +111,7 @@ pub(super) fn rows(input: &str) -> Option<Vec<Row>> {
                 }
                 row.text.push_str(text);
             }
+            row.codex_queue_hint &= row.text == "  tab to queue message";
             Some(row)
         })
         .collect()

@@ -416,8 +416,36 @@ fn observe_reply_box(
 
 /// Classify a single styled terminal capture and return its visible text.
 pub fn classify_reply_capture(host: &str, capture: &str) -> Option<(String, ReplyBox)> {
-    let rows = ansi::rows(capture)?;
+    let mut rows = ansi::rows(capture)?;
     let plain = visible_text(&rows);
+    let end = rows
+        .iter()
+        .rposition(|row| !row.text.trim_end_matches(' ').is_empty());
+    if let Some(end) = end.filter(|_| host == "codex") {
+        // The running composer can put the styled Tab hint below its status
+        // line. Require both rows and the blank separator before the footer.
+        if let [.., separator, status, hint] = &rows[..=end] {
+            if hint.codex_queue_hint
+                && codex_footer(status.text.trim_end_matches(' '))
+                && !status.has_nondefault_background
+                && separator.text.trim_end_matches(' ').is_empty()
+            {
+                rows.truncate(end);
+                let text = visible_text(&rows);
+                let observation = observe_codex(&text, || Ok(Some(rows))).ok()?;
+                // Codex emits this hint only for a nonempty composer.
+                return Some((
+                    plain,
+                    match observation {
+                        ReplyBox::Empty => {
+                            ReplyBox::Unproven("Codex queue hint has no visible draft")
+                        }
+                        draft => draft,
+                    },
+                ));
+            }
+        }
+    }
     let observation = observe_reply_box(host, &plain, || Ok(Some(rows))).ok()?;
     Some((plain, observation))
 }
@@ -730,6 +758,28 @@ mod tests {
             observe_codex(&empty, || Ok(newly_attached)).unwrap(),
             ReplyBox::Draft(None)
         ));
+    }
+
+    #[test]
+    fn bundled_codex_queue_hint_requires_its_own_styled_footer_row() {
+        let prompt = "\x1b[1m›\x1b[0m café ｶﾞﾞ ｶﾞﾞ\n  中文  text";
+        let status = "  GPT-6.2-Sol high · ~/work · C…";
+        let hint = "  \x1b[1mtab\x1b[0m to queue message";
+        let capture = format!("{prompt}\n \n{status}\n{hint}");
+        let (visible, draft) = super::classify_reply_capture("codex", &capture).unwrap();
+        assert!(visible.ends_with("  tab to queue message"));
+        assert!(matches!(draft, ReplyBox::WrappedDraft(rows)
+            if rows == ["› café ｶﾞﾞ ｶﾞﾞ", "  中文  text"]));
+
+        for capture in [
+            format!("{prompt}\n{status}\n{hint}"),
+            format!("{prompt}\n\n{status}\n  tab to queue message"),
+            format!("{prompt}\n\n{status}\n{hint} extra"),
+            format!("\x1b[1m›\x1b[0m\n\n{status}\n{hint}"),
+        ] {
+            let (_, box_state) = super::classify_reply_capture("codex", &capture).unwrap();
+            assert!(matches!(box_state, ReplyBox::Unproven(_)), "{capture:?}");
+        }
     }
 
     #[test]

@@ -25,12 +25,20 @@ END_PASTE = b"\x1b[201~"
 REPLIES = ("reply", "reply-draft", "reply-empty", "reply-one-anchor")
 OLD_ENTRIES = ("old-entry", "old-entry-tail")
 REPLACEMENTS = ("missing-space", "extra-space")
+QUEUE_FOOTER = ("unicode-near-width", *REPLACEMENTS)
+PREFLIGHT_ERRORS = {
+    "too-wide": "widest verifiable",
+    "near-width-limit": "widest verifiable",
+    "paste-preview-limit": "paste preview limit",
+    "halfwidth-too-wide": "widest verifiable",
+    "halfwidth-near-width": "cannot verify halfwidth voicing marks",
+    "halfwidth-with-space": "cannot verify halfwidth voicing marks",
+}
 CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced-after-read")
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
-         *LATE_REDRAWS, "restore-owner-lost", "too-wide", "near-width-limit", "paste-preview-limit",
-         "halfwidth-too-wide", "halfwidth-near-width")
+         *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width")
 
 
 def reminder(case):
@@ -50,21 +58,23 @@ def reminder(case):
         return HALFWIDTH_PREFIX + HALFWIDTH_CLUSTER * 200
     if case == "halfwidth-near-width":
         return HALFWIDTH_PREFIX + HALFWIDTH_CLUSTER * 199
+    if case == "halfwidth-with-space":
+        return HALFWIDTH_PREFIX + HALFWIDTH_CLUSTER * 197 + " " + HALFWIDTH_CLUSTER
+    if case == "unicode-near-width":
+        return HALFWIDTH_PREFIX + " " + "界" * 298
     return REMINDER
 
 
 def wrap(text, width, margin=2):
     rows, row, cells = [], "", 0
-    # The synthetic composer keeps this cluster intact and wraps it at three
-    # cells, as Codex does even when the PTY renders it in only two.
-    for part in re.findall(f"{HALFWIDTH_CLUSTER}|.", text, flags=re.DOTALL):
-        size = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in part)
+    for character in text:
+        size = 2 if unicodedata.east_asian_width(character) in "WF" else 1
         if cells + size > width - margin:
             rows.append(row)
             row, cells = "", 0
-            if part == " ":
+            if character == " ":
                 continue
-        row += part
+        row += character
         cells += size
     rows.append(row)
     return ["› " + rows[0], *["  " + line for line in rows[1:]]]
@@ -85,7 +95,7 @@ def waiting_on(ledger):
 
 def worker(case):
     tty.setraw(0)
-    composer_margin = 3 if case == "halfwidth-near-width" else 2
+    composer_margin = 3 if case == "unicode-near-width" else 2
     history = [f"• Prior history item {i:02}" for i in range(70)] + [""]
     old_entry = wrap(REMINDER_PREFIX + REMINDER, 64) + [""]
     anchor_count = 19 - len(old_entry) if case == "old-entry-tail" else 8
@@ -105,6 +115,8 @@ def worker(case):
         cols, rows = os.get_terminal_size(0)
         body = wrap(draft, cols, composer_margin) if draft else ["›"]
         composer = ["\x1b[1m›\x1b[0m" + body[0][1:], *body[1:], "", "  model · fixture"]
+        if draft and case in QUEUE_FOOTER:
+            composer.append("  \x1b[1mtab\x1b[0m to queue message")
         if draft and case == "clipped":
             composer[0] += " \x1b[2m↑\x1b[0m"
         entry = wrap(submitted, cols) + ["", "• New worker response", ""] if submitted else []
@@ -244,6 +256,7 @@ def exercise(binary, root, case):
     ]}}}))
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(home), "WFC_STATE": str(state)}
     scope = "bundled-composer-fixture"
+    initial_rows = 24 if case == "unicode-near-width" else 22
 
     def cli(*args, code=0, request=None):
         completed = subprocess.run([binary, *map(str, args)], cwd=root, env=env,
@@ -278,10 +291,10 @@ def exercise(binary, root, case):
         return terminal("read")
 
     try:
-        terminal("resize", cols=64, rows=22)
+        terminal("resize", cols=64, rows=initial_rows)
         size_file = root / "size.json"
-        wait_for(lambda: size_file.is_file() and json.loads(size_file.read_text()) == [64, 22])
-        before = wait_for(lambda: ready(read(), case))
+        wait_for(lambda: size_file.is_file() and json.loads(size_file.read_text()) == [64, initial_rows])
+        before = wait_for(lambda: ready(read(), case, initial_rows))
         assert before["last_input"] == 0
         if case in OLD_ENTRIES:
             first = wrap(REMINDER_PREFIX + REMINDER, 64)[0].rstrip()
@@ -307,15 +320,14 @@ def exercise(binary, root, case):
             args = ("nudge", dispatch, "--text", reminder(case), "--message-id", "reminder-1")
             expected = REMINDER_PREFIX + reminder(case)
 
-        if case in ("too-wide", "near-width-limit", "paste-preview-limit", "halfwidth-too-wide"):
-            expected_error = "paste preview limit" if case == "paste-preview-limit" else "widest verifiable"
-            assert expected_error in cli(*args, code=1)
+        if case in PREFLIGHT_ERRORS:
+            assert PREFLIGHT_ERRORS[case] in cli(*args, code=1)
             assert read()["last_input"] == 0 and not (root / "entered.json").exists()
             assert cli("nudge", dispatch, "--text", "short reminder")["result"] == "accepted"
             assert read()["last_input"] == 2
         elif case in ("continue", "continue-redraw", "nudge", "word-wrap", "space-wrap", "literal-arrow",
                       "restore-reflow", "restore-owner-lost", "reply", "reply-empty", "reply-one-anchor",
-                      "halfwidth-near-width"):
+                      "unicode-near-width"):
             if case in ("continue", "continue-redraw"):
                 with ThreadPoolExecutor(max_workers=2) as clients:
                     answers = list(clients.map(lambda _: cli(*args), range(2)))
@@ -383,7 +395,8 @@ def exercise(binary, root, case):
         if case == "restore-owner-lost":
             assert read()["data"]["cols"] > 64
         else:
-            assert read()["data"]["cols"] == 64
+            restored = read()["data"]
+            assert (restored["cols"], restored["rows"]) == (64, initial_rows)
     finally:
         if case == "restore-owner-lost" and (root / "lease-expired").is_file() and not took_over:
             take_over()
@@ -393,12 +406,12 @@ def exercise(binary, root, case):
     print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
 
 
-def ready(snapshot, case):
+def ready(snapshot, case, initial_rows):
     data = snapshot["data"]
     marker = "• Retained history item" if case in OLD_ENTRIES else "• Prior history item 69"
     if case == "reply-empty":
         marker = "›"
-    if (data["cols"] == 64 and data["rows"] == 22 and "model · fixture" in data["text"]
+    if (data["cols"] == 64 and data["rows"] == initial_rows and "model · fixture" in data["text"]
             and marker in data["text"]):
         return snapshot
     return None
