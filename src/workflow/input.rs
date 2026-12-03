@@ -764,7 +764,7 @@ fn nudge_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn authorized_generation(
+pub(super) fn authorized_generation(
     state: &Path,
     scope: &str,
     token: Option<&str>,

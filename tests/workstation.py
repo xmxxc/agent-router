@@ -91,10 +91,10 @@ class Workstation(unittest.TestCase):
         ).strip()
         self.write_policy()
 
-    def cli(self, *args, code=0, env=None):
+    def cli(self, *args, code=0, env=None, request=None):
         result = subprocess.run(
             [BINARY, *args], cwd=self.root, env=self.env if env is None else env,
-            capture_output=True, text=True, timeout=35,
+            capture_output=True, text=True, timeout=35, input=request,
         )
         self.assertEqual(result.returncode, code, (args, result.stdout, result.stderr))
         return json.loads(result.stdout) if result.stdout else result.stderr
@@ -656,14 +656,55 @@ class Workstation(unittest.TestCase):
             second[key] = str(path)
         new_task = Path(second["tasks"]) / "task.md"
         new_task.write_text("a disjoint workstation\n")
+        new_task.chmod(0o600)
         new_report = Path(second["reports"]) / "report.md"
         self.write_policy([second])
         row = self.cli(
             "dispatch", "--host", "codex", "--task", new_task, "--cwd", second["cwd"],
             "--report", new_report, "--scope", "scope", "--role", "worker",
         )
-        self.assertEqual(row["create"]["startup"], "codex-entered")
+        self.assertEqual(row["create"]["startup"], "codex-entered", row["create"])
         self.assertNotEqual(row["dispatch"], first["dispatch"])
+
+    @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
+    def test_live_managed_wrapped_reply_and_revoked_resize(self):
+        self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
+        composer = self.tasks / "composer.py"
+        shutil.copyfile(Path(__file__).with_name("bundled_composer.py"), composer)
+        composer.chmod(0o600)
+        self.codex.write_text(f"#!/bin/sh\nexec /usr/bin/python3 {shlex.quote(str(composer))} --worker reply\n")
+        row = self.successful_dispatch()
+        dispatch = row["dispatch"]
+        entered = self.cwd / "entered.json"
+        size = self.cwd / "size.json"
+        ticket = row["create"]["ticket"]
+
+        def terminal(op, **fields):
+            request = json.dumps({"op": op, "ticket": ticket, **fields})
+            return self.cli("--bundled", self.state, request=request)
+
+        self.assertEqual(terminal("resize", cols=64, rows=22)["result"], "accepted")
+        self.until(lambda: size.is_file() and json.loads(size.read_text()) == [64, 22])
+        (self.cwd / "start").touch()
+        callback_file = self.cwd / "callback.json"
+        self.until(callback_file.is_file)
+        question = json.loads(callback_file.read_text())["message"]
+        lines = ["请检查 café 和 naïve résumé，再回报。"] * 7
+        reply = self.cli("reply", str(question), "\n".join(lines))
+        self.assertEqual(reply["replied"], question)
+        self.assertEqual(json.loads(entered.read_text()),
+                         [f"[router] Answer to question {question}: " + " ".join(lines)])
+        before = terminal("read")
+        self.assertEqual(before["last_input"], 2)
+        self.assertEqual((before["data"]["cols"], before["data"]["rows"]), (64, 22))
+        self.until(lambda: json.loads(size.read_text()) == [64, 22])
+
+        self.write_policy([])
+        rejected = terminal("resize", cols=85, rows=24)
+        self.assertNotEqual(rejected["result"], "accepted", rejected)
+        self.until(lambda: self.cli("close", dispatch)["result"] == "completed")
+        self.assertEqual(json.loads(size.read_text()), [64, 22])
+        self.assertEqual(len(json.loads(entered.read_text())), 1)
 
     @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
     def test_live_implementation_network_git_and_revocation(self):

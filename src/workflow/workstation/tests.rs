@@ -216,3 +216,31 @@ fn check_replacement_settlement(phase: ResumeFixture) -> Result<()> {
 
     Ok(())
 }
+
+pub(in crate::workflow) fn with_reply_grant(
+    run: impl FnOnce(&Path, &Value, &str, bool) -> Result<()>,
+) -> Result<()> {
+    let temp = Fixture::new()?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&temp.codex, fs::Permissions::from_mode(0o700))?;
+    let grant = temp.grant("seat", DISPATCH)?;
+    super::super::write_json(&grant.policy, &json!({
+        "controllerState":temp.state,"allocationRoot":temp.allocation,"seats":[grant.seat],
+    }), None)?;
+    grant.check_domain(true)?;
+    grant.check_claim(&temp.state, true)?;
+    let token = "synthetic-reply-owner";
+    super::super::write_json(&temp.state.join("controller-owners.json"), &json!({
+        "fixture":{"owner":"fixture","generation":1,
+            "until":chrono::Utc::now().timestamp() as f64 + 300.0,
+            "fingerprint":super::super::messages::body_hash(token),"retired":[]},
+    }), None)?;
+    let task = grant.tasks().join("task");
+    fs::write(&task, b"synthetic task")?;
+    fs::set_permissions(&task, fs::Permissions::from_mode(0o600))?;
+    let row = json!({"dispatch":DISPATCH,"role":"worker","scope":"fixture",
+        "cwd":grant.cwd(),"report":grant.reports().join("report"),"task":task,
+        "workstation":grant,"workstationTask":grant.task_binding(&task)?});
+    let launch_supported = grant.checked_tools(&mounts::Snapshot::read()?).is_ok();
+    run(&temp.state, &row, token, launch_supported)
+}

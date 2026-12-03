@@ -309,6 +309,44 @@ fn receive(socket: &mut Wire<TcpStream>, token: &str) -> Result<Value> {
     socket.read(LIMIT, Instant::now() + FRAME)
 }
 
+// None means the grant was revoked before any kernel operation or sequence
+// change. The caller records the revocation and exits as for expired grants.
+fn terminal_frame(
+    op: &str,
+    req: &Value,
+    last_input: &mut u64,
+    check_write: impl FnOnce() -> Result<()>,
+    call: impl FnOnce(&str, Value) -> Result<Value>,
+) -> Result<Option<Value>> {
+    if matches!(op, "input" | "resize") && check_write().is_err() {
+        return Ok(None);
+    }
+    let (kernel_op, data) = match op {
+        "input" => {
+            // Reserve before touching the PTY. A lost acknowledgement never replays bytes.
+            *last_input += 1;
+            ("input", json!({"text":req["text"],"ifViewport":req["ifViewport"]}))
+        }
+        "resize" => ("resize", json!({"cols":req["cols"],"rows":req["rows"]})),
+        _ => ("read", json!({"styled":req["styled"] == true})),
+    };
+    let answer = call(kernel_op, data)?;
+    let reply = if op == "input" && answer["ok"] == true
+        && answer["result"]["written"] == false
+        && answer["result"]["viewport_changed"] == true
+    {
+        *last_input -= 1;
+        json!({"result":"refused","category":"viewport_changed","last_input":last_input})
+    } else if answer["ok"] == true {
+        json!({"result":"accepted","data":answer["result"],"last_input":last_input})
+    } else if op == "input" {
+        json!({"result":"uncertain"})
+    } else {
+        json!({"result":"refused"})
+    };
+    Ok(Some(reply))
+}
+
 pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
     if spec["userService"].is_object() {
         user_service::startup_live(&spec["userService"])?;
@@ -418,33 +456,21 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
                     json!({"result":"refused"})
                 }
                 "input" | "read" | "inspect" | "resize" => {
-                    let (kernel_op, data) = match op {
-                        "input" => {
-                            if scope_grant.as_ref().is_some_and(|grant| grant.check_live_owner(state).is_err()) {
-                                store.save_signed("workstation-revoked", json!({"reason":"authorization_no_longer_current"}))?;
-                                return Ok(11);
-                            }
-                            // Reserve before touching the PTY. A lost acknowledgement never replays bytes.
-                            last_input += 1;
-                            ("input", json!({"text":req["text"],"ifViewport":req["ifViewport"]}))
-                        }
-                        "resize" => ("resize", json!({"cols":req["cols"],"rows":req["rows"]})),
-                        _ => ("read", json!({"styled":req["styled"] == true})),
+                    let reply = terminal_frame(
+                        op,
+                        &req,
+                        &mut last_input,
+                        || match &scope_grant {
+                            Some(grant) => grant.check_live_owner(state),
+                            None => Ok(()),
+                        },
+                        |kernel_op, data| kernel.call(kernel_op, data),
+                    )?;
+                    let Some(reply) = reply else {
+                        store.save_signed("workstation-revoked", json!({"reason":"authorization_no_longer_current"}))?;
+                        return Ok(11);
                     };
-                    let answer = kernel.call(kernel_op, data)?;
-                    if op == "input" && answer["ok"] == true
-                        && answer["result"]["written"] == false
-                        && answer["result"]["viewport_changed"] == true
-                    {
-                        last_input -= 1;
-                        json!({"result":"refused","category":"viewport_changed","last_input":last_input})
-                    } else if answer["ok"] == true {
-                        json!({"result":"accepted","data":answer["result"],"last_input":last_input})
-                    } else if op == "input" {
-                        json!({"result":"uncertain"})
-                    } else {
-                        json!({"result":"refused"})
-                    }
+                    reply
                 }
                 _ => json!({"result":"refused"}),
             }
@@ -455,5 +481,62 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
         if owned && op == "close" {
             return Ok(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoked_terminal_frames_do_not_touch_the_viewport_or_input() -> Result<()> {
+        let text = "[router] Answer: a wrapped reply. ".repeat(4);
+        let paste = json!({"text":format!("\x1b[200~{text}\x1b[201~")});
+        let wide = json!({"cols":140,"rows":22});
+        let enter = json!({"text":"\r","ifViewport":{"output":3,"resize":1}});
+        let restore = json!({"cols":64,"rows":22});
+        let frames = [("input", &paste), ("resize", &wide), ("input", &enter), ("resize", &restore)];
+
+        for revoked_at in 0..=frames.len() {
+            let mut sequence = 0;
+            let mut input = Vec::new();
+            let mut viewport = (64, 22);
+            for (index, (op, data)) in frames.iter().enumerate() {
+                let before = (sequence, input.len(), viewport);
+                let answer = terminal_frame(
+                    op, data, &mut sequence,
+                    || {
+                        ensure!(index != revoked_at, "fixture workstation grant was revoked");
+                        Ok(())
+                    },
+                    |operation, data| {
+                        assert_eq!(operation, *op);
+                        match operation {
+                            "input" => {
+                                input.push(data["text"].as_str().context("fixture input text")?.to_owned());
+                                assert_eq!(data["ifViewport"], frames[index].1["ifViewport"]);
+                            }
+                            "resize" => {
+                                viewport = (data["cols"].as_u64().unwrap(), data["rows"].as_u64().unwrap());
+                            }
+                            _ => unreachable!("unexpected fixture operation"),
+                        }
+                        Ok(json!({"ok":true,"result":{"written":true}}))
+                    },
+                )?;
+                if index == revoked_at {
+                    assert!(answer.is_none());
+                    assert_eq!((sequence, input.len(), viewport), before);
+                    break;
+                }
+                assert_eq!(answer.unwrap()["result"], "accepted");
+            }
+            if revoked_at == frames.len() {
+                assert_eq!(sequence, 2);
+                assert_eq!(input, [paste["text"].as_str().unwrap(), "\r"]);
+                assert_eq!(viewport, (64, 22));
+            }
+        }
+        Ok(())
     }
 }

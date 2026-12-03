@@ -5,6 +5,8 @@ pub(crate) mod mounts;
 pub(crate) mod paths;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::with_reply_grant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{

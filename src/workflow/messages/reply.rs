@@ -321,12 +321,6 @@ fn submit(
         // execution is busy, release the scope so takeover can proceed.
         if let Some(_scope_lock) = controller::try_scope_lock(state, scope)? {
             controller::Owners::read(state)?.require(scope, token, "reply")?;
-            let check_write = || {
-                crate::workflow::ensure_state_writable(state)
-                    .and_then(|()| controller::Owners::read(state))
-                    .and_then(|owners| owners.require(scope, token, "reply"))
-                    .map(|_| ())
-            };
             match row["backend"].as_str() {
                 Some("bundled") => {
                     if let Some(_input_lock) = assignment::try_reply_lock(state, row)? {
@@ -335,7 +329,7 @@ fn submit(
                             row,
                             text,
                             &mut begin,
-                            check_write,
+                            || check_bundled_reply_write(state, row, scope, token),
                         );
                     }
                 }
@@ -353,6 +347,14 @@ fn submit(
         ensure!(!remaining.is_zero(), "input_lock_timeout");
         sleep(remaining.min(Duration::from_millis(50)));
     }
+}
+
+fn check_bundled_reply_write(state: &Path, row: &Value, scope: &str, token: Option<&str>) -> Result<()> {
+    use crate::workflow::{ensure_state_writable, input::authorized_generation, workstation};
+
+    ensure_state_writable(state)?;
+    let generation = authorized_generation(state, scope, token, "reply")?;
+    workstation::recheck_row(state, row, &generation)
 }
 
 fn reply_record<'a>(inbox: &'a Inbox, uid: &str) -> Result<&'a ReplyRecord> {
@@ -393,4 +395,35 @@ fn update(
     })?;
     claim.body_hash = Some(claim.computed_hash());
     inbox.save()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_reply_rechecks_task_and_policy_even_with_the_current_owner() -> Result<()> {
+        use crate::workflow::workstation::{with_reply_grant, Preflight};
+
+        with_reply_grant(|state, row, token, launch_supported| {
+            let check = || check_bundled_reply_write(state, row, "fixture", Some(token));
+            let policy = Path::new(row["workstation"]["policy"].as_str().context("fixture policy")?);
+            // Workstation validation can proceed past the policy and into
+            // task binding only on hosts with the supported launcher.
+            if launch_supported {
+                check()?;
+                let task = row["task"].as_str().context("fixture task")?;
+                std::fs::write(task, "replacement task")?;
+                assert!(check().unwrap_err().to_string().contains("workstation task was replaced"));
+            }
+            let mut definition: Value = serde_json::from_slice(&std::fs::read(policy)?)?;
+            definition["seats"] = json!([]);
+            crate::workflow::write_json(policy, &definition, None)?;
+            let denied = check().unwrap_err();
+            assert_eq!(denied.downcast_ref::<Preflight>().unwrap().category, "workstation_stale");
+            assert!(denied.to_string().contains("workstation permission was withdrawn"));
+            assert!(controller::Owners::read(state)?.require("fixture", Some(token), "reply")?);
+            Ok(())
+        })
+    }
 }
