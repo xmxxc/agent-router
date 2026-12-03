@@ -35,7 +35,7 @@ python tools/collect_notices.py x86_64-pc-windows-msvc target/bundled-notices
 
 prepare 校验并解出仓内的 Ghostty 源码包，校验 zlib 下载字节和 Zig 包哈希。已有原始 zlib 源包时可传入 `--zlib-archive <文件>`。其他 Zig 依赖按 Ghostty 的 .zon 清单校验内容，Rust 依赖按 Cargo.lock 校验。许可证输出目录须为新目录。
 
-Windows 上的 Codex 派发默认使用 bundled。由原聊天中的 PowerShell 为本次派发的 scope 注册 relay。relay 从 PATH 启动原生 `codex.exe`，派发用 `--launch-config` 选择 worker 的 Codex 程序和进程级配置。
+Windows 上的 Codex 派发默认使用 bundled。由原聊天中的 PowerShell 为本次派发的 scope 注册 relay。默认 relay 需要原聊天已接入可访问的共享 Codex app-server，并由该服务持有原线程。使用专用服务时，给 relay 传入与聊天相同的绝对套接字路径 `--codex-socket PATH`。Codex 0.172.0 的私有进程内聊天没有公共控制入口。初次连接失败或原线程未加载时，原号仍可由 `wait` 领取。显式指定 `--queue` 时，relay 从 PATH 启动 `codex.exe` 的队列命令。派发用 `--launch-config` 选择 worker 的 Codex 程序和进程级配置。
 
 ```powershell
 $env:WFC_STATE = "$env:LOCALAPPDATA\agent-router\native state"

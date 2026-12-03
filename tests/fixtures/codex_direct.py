@@ -72,9 +72,10 @@ class Codex:
         self.thread = thread
         self.mode = mode
         self.turns = []
-        if mode in ("busy", "race", "race-twice"):
+        if mode in ("busy", "race", "race-twice") or mode.startswith("query-race"):
             self.turns = [{"id": ACTIVE, "status": "inProgress", "items": []}]
         self.attempts = []
+        self.reads = []
         self.submitted = []
         self.readback = []
         self.queued = []
@@ -141,11 +142,21 @@ class Codex:
                     status = "notLoaded" if self.mode == "unloaded" else "idle"
                     if any(turn["status"] == "inProgress" for turn in self.turns):
                         status = "active"
-                    path = self.rollout.with_suffix(".wrong") if self.mode == "wrong-rollout" else self.rollout
+                    self.reads.append((method, status))
+                    wrong_rollout = self.mode == "wrong-rollout" or (
+                        self.mode == "query-race-wrong-rollout" and status == "idle")
+                    path = self.rollout.with_suffix(".wrong") if wrong_rollout else self.rollout
                     result = {"thread": {"id": self.thread, "path": str(path),
                                          "status": {"type": status}, "turns": self.turns}}
                 elif method == "thread/turns/list":
+                    if self.mode.startswith("query-race") and self.turns[0]["id"] == ACTIVE:
+                        self.turns[0]["status"] = "completed"
+                        if self.mode == "query-race-rpc-error":
+                            error = {"code": -32603, "message": "history unavailable"}
+                    self.reads.append((method, self.turns[0]["status"] if self.turns else None))
                     result = {"data": self.turns}
+                    if self.mode == "query-race-malformed":
+                        result["data"] = [{"id": ACTIVE, "status": "completed"}]
                 elif method == "thread/queue/list":
                     result = {"data": self.queued}
                 else:

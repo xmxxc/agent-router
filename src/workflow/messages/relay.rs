@@ -276,6 +276,7 @@ impl<'a> Relay<'a> {
                 socket: None,
             },
         };
+        channel.validate()?;
         let start = Instant::now();
         let remaining = || {
             self.lifetime

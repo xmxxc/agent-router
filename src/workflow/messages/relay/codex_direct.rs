@@ -33,7 +33,6 @@ pub(super) fn destination(
         codex_home: Some(fs::canonicalize(home)?),
         rollout: Some(fs::canonicalize(&target.rollout)?),
         socket: Some(socket),
-        #[cfg(target_os = "linux")]
         opencode_url: None,
     })
 }
@@ -230,6 +229,7 @@ struct Client {
 
 impl Client {
     fn connect(destination: &RelayDestination, deadline: Instant) -> Result<Self> {
+        destination.validate()?;
         let socket = destination
             .socket
             .as_deref()
@@ -275,15 +275,34 @@ impl Client {
     fn action(&mut self, dest: &RelayDestination, deadline: Instant) -> Result<Action> {
         let snapshot = self.verify(dest, deadline)?;
         match snapshot["status"]["type"].as_str() {
-            Some("active") => self
-                .turns(&dest.target, None, deadline)?
-                .0
-                .iter()
-                .find(|turn| turn["status"] == "inProgress")
-                .and_then(|turn| turn["id"].as_str())
-                .filter(|id| !id.is_empty())
-                .map(|id| Action::Steer(id.to_owned()))
-                .context("active thread has no identifiable turn"),
+            Some("active") => {
+                let (turns, _) = self.turns(&dest.target, None, deadline)?;
+                if let Some(turn) = turns.iter().find(|turn| turn["status"] == "inProgress") {
+                    return turn["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| Action::Steer(id.to_owned()))
+                        .context("active thread has no identifiable turn");
+                }
+                ensure!(
+                    turns.iter().all(|turn| {
+                        matches!(
+                            turn["status"].as_str(),
+                            Some("completed" | "interrupted" | "failed")
+                        ) && turn["id"].as_str().is_some_and(|id| !id.is_empty())
+                            && turn["items"].is_array()
+                    }),
+                    "invalid Codex turn history"
+                );
+                // The active turn can end between the two read-only requests.
+                // Confirm idle on the same verified connection before starting a turn.
+                let current = self.verify(dest, deadline)?;
+                ensure!(
+                    current["status"]["type"] == "idle",
+                    "original thread is not idle and has no identifiable active turn"
+                );
+                Ok(Action::Start)
+            }
             Some("idle") => Ok(Action::Start),
             Some("notLoaded") => bail!("original thread is not loaded by this app-server"),
             _ => bail!("app-server did not report a deliverable thread status"),
@@ -539,7 +558,11 @@ impl Client {
 }
 
 fn page(mut result: Value) -> Result<(Vec<Value>, Option<String>)> {
-    let cursor = result["nextCursor"].as_str().map(str::to_owned);
+    let cursor = match result.get("nextCursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) => Some(cursor.clone()),
+        _ => bail!("invalid Codex page cursor"),
+    };
     let data = result["data"]
         .as_array_mut()
         .context("invalid Codex page")?;

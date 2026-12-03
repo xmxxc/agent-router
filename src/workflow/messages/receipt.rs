@@ -44,6 +44,37 @@ pub(super) struct RelayDestination {
     pub opencode_url: Option<String>,
 }
 
+impl RelayDestination {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.target.is_empty(), "missing relay target");
+        match self.mode {
+            RelayMode::Direct | RelayMode::Queue => {
+                ensure!(
+                    self.codex_home
+                        .as_ref()
+                        .is_some_and(|path| path.is_absolute())
+                        && self.rollout.as_ref().is_some_and(|path| path.is_absolute())
+                        && self.socket.as_ref().is_some_and(|path| path.is_absolute())
+                        && self.opencode_url.is_none(),
+                    "incomplete or inconsistent Codex relay destination"
+                );
+            }
+            RelayMode::OpenCode => {
+                ensure!(
+                    self.opencode_url
+                        .as_ref()
+                        .is_some_and(|url| !url.is_empty())
+                        && self.codex_home.is_none()
+                        && self.rollout.is_none()
+                        && self.socket.is_none(),
+                    "incomplete or inconsistent OpenCode relay destination"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RelayClaim {

@@ -127,16 +127,22 @@ sys.exit(1 if mode else 0)
             ("disconnect", "turn/start", codex_direct.NEW),
             ("malformed-error", "turn/start", codex_direct.NEW),
             ("race", "turn/start", codex_direct.NEW),
+            ("query-race", "turn/start", codex_direct.NEW),
         ):
             with self.subTest(mode=mode), self.socket_fixture(mode) as peer:
                 receipt = self.publish(mode)
                 message = receipt["messageId"]
                 result = self.cli(*args, "--scope", mode, stderr=True)
                 self.assertIn("read back", result)
-                if mode in ("busy", "idle", "race"):
+                if mode in ("busy", "idle", "race", "query-race"):
                     self.assertIn("accepted", result)
                 if mode == "race":
                     self.assertEqual(peer.attempts, ["turn/steer", "turn/start"])
+                if mode == "query-race":
+                    self.assertEqual(peer.attempts, ["turn/start"])
+                    self.assertEqual(peer.reads[:3], [("thread/read", "active"),
+                                                     ("thread/turns/list", "completed"),
+                                                     ("thread/read", "idle")])
                 self.assertEqual(peer.submitted, [[method, self.thread, turn_id, [message]]])
                 self.assertEqual(peer.readback, [message])
                 row = self.status_message(receipt)
@@ -147,6 +153,8 @@ sys.exit(1 if mode else 0)
 
     def test_direct_rejection_and_unknown_survive_restart_without_resubmission(self):
         for mode, state in (("reject", "unsent"), ("unloaded", "unsent"), ("wrong-rollout", "unsent"),
+                            ("query-race-malformed", "unsent"), ("query-race-rpc-error", "unsent"),
+                            ("query-race-wrong-rollout", "unsent"),
                             ("race-twice", "unsent"), ("wrong-content", "unknown"),
                             ("foreign-error", "unknown"), ("unknown", "unknown")):
             with self.subTest(mode=mode), self.socket_fixture(mode) as peer:
@@ -159,6 +167,8 @@ sys.exit(1 if mode else 0)
                 self.assertEqual((row["messageId"], row["state"]), (message, state))
                 if mode == "race-twice":
                     self.assertEqual(peer.attempts, ["turn/steer", "turn/steer"])
+                if mode.startswith("query-race"):
+                    self.assertEqual(peer.attempts, [])
                 if state == "unknown":
                     self.assertIn("retry after relay readback", self.cli("ack", message, code=1, stderr=True))
                     calls = list(peer.attempts)
