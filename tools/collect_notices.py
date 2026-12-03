@@ -96,6 +96,13 @@ def collect(prepared, target, out):
                                      source='https://www.x.org/releases/individual/app/rgb-1.1.0.tar.xz')],
                  cargo_lock_sha256=hashlib.sha256((prepared / 'Cargo.lock').read_bytes()).hexdigest(),
                  scope='Cargo target metadata including build dependencies. Zig package directories describe fetched inputs, not a link map.')
+    if '-windows-' in target:
+        codex_notices = copy_files([licenses / 'codex/LICENSE', licenses / 'codex/NOTICE'], licenses, out)
+        index['adapted_source'] = [dict(
+            name='OpenAI Codex', version='0.172.0', license='Apache-2.0',
+            commit='3d86e43b075adeba2193ec5c22ac92f55afd82e6',
+            source='https://github.com/openai/codex/tree/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/uds/src',
+            paths=['windows_socket_validation.rs', 'windows_peer.rs'], notices=codex_notices)]
     (out / 'sources.json').write_text(json.dumps(index, indent=2) + '\n', encoding='utf-8')
 
 

@@ -144,7 +144,8 @@ jobs:
           [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
           $exe = Join-Path $unpacked 'wfc.exe'
           Assert-FileIdentity $exe $manifest.exe
-          foreach ($required in 'README.md', 'LICENSE-WFC', 'bundled-notices/sources.json') {
+          foreach ($required in 'README.md', 'LICENSE-WFC', 'bundled-notices/sources.json',
+                                'bundled-notices/codex/LICENSE', 'bundled-notices/codex/NOTICE') {
             if (!(Test-Path -LiteralPath (Join-Path $unpacked $required) -PathType Leaf)) {
               throw "Missing product ZIP file: $required"
             }
@@ -164,14 +165,26 @@ jobs:
           $fixtureOutput = @(python tests/windows_product.py $env:VERIFIED_EXE)
           $fixtureExit = $LASTEXITCODE
           $fixtureOutput
+          if ($fixtureExit -notin 0, 69) { exit $fixtureExit }
+          $fixture = $fixtureOutput[-1] | ConvertFrom-Json -NoEnumerate
+          if ($fixture -isnot [System.Management.Automation.PSCustomObject] -or
+              $fixture.queue.status -cne 'passed' -or $fixture.queue.receipt -cne 'processed') {
+            throw 'Missing Windows explicit queue and ACK evidence'
+          }
           if ($fixtureExit -eq 0) {
-            $fixture = @{ status = 'passed' }
+            if ($fixture.status -cne 'passed' -or $fixture.detached_lifecycle -cne 'passed') {
+              throw 'Missing Windows detached lifecycle evidence'
+            }
+            foreach ($route in 'default_foreground', 'default_detached', 'explicit_foreground', 'explicit_detached') {
+              if ($fixture.direct.$route.status -cne 'passed' -or
+                  $fixture.direct.$route.receipt -cne 'processed') {
+                throw "Missing Windows direct relay and ACK evidence for $route"
+              }
+            }
             $artifactKind = 'product'
           } elseif ($fixtureExit -eq 69 -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
-            $fixture = $fixtureOutput[-1] | ConvertFrom-Json -NoEnumerate
-            if ($fixture -isnot [System.Management.Automation.PSCustomObject] -or
-                $fixture.status -isnot [string] -or $fixture.status -cne 'enclosing-windows-job') {
-              throw 'Missing enclosing Job classification'
+            if ($fixture.status -cnotin 'enclosing-windows-job', 'elevated-default-codex-socket') {
+              throw 'Missing Windows platform refusal classification'
             }
             $artifactKind = 'transport'
           } else {

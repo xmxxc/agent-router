@@ -16,10 +16,11 @@ import uuid
 from fixtures import codex_direct, windows_unix
 
 
-ENCLOSING_JOB_EXIT = 69
+PLATFORM_REFUSAL_EXIT = 69
 ENCLOSING_JOB_STDERR = (
     "Error: enclosing Windows Job prevents detachment\n\nCaused by:\n    permission denied\n"
 )
+DEFAULT_ELEVATED = "the default Windows Codex socket requires a non-elevated current-user peer"
 BAD_RELAY = b'{"kind":'
 
 
@@ -135,48 +136,121 @@ def foreground_relay(binary, cwd, env, scope):
                 child.communicate(timeout=5)
 
 
-def direct_delivery(cli, root, host, task, home, thread, detached=False):
+def direct_delivery(cli, root, host, task, home, thread, *, explicit, detached):
     scope = "direct"
-    state = root / ("detached direct state" if detached else "direct state")
-    opts = {"WFC_STATE": str(state)}
-    dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
     mode = "idle" if detached else "busy"
+    method, turn = (("turn/start", codex_direct.NEW) if detached
+                    else ("turn/steer", codex_direct.ACTIVE))
+    route = "explicit" if explicit else "default"
+    run = "detached" if detached else "foreground"
+    state = root / f"{route} {run} state"
+    opts = {"WFC_STATE": str(state)}
+
+    def receipt_state(expected):
+        row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
+        receipt, = row["messages"]
+        assert (receipt["messageId"], receipt["state"]) == (message, expected), receipt
+
     with tempfile.TemporaryDirectory(prefix="w76-") as temp:
+        if explicit:
+            private = Path(temp) / "private"
+            endpoint = private / "control.sock"
+        else:
+            # Keep the default Windows AF_UNIX path within sockaddr_un's UTF-8 limit.
+            short_home = Path(temp)
+            shutil.copytree(home / "sessions", short_home / "sessions")
+            home = short_home
+            opts["CODEX_HOME"] = str(home)
+            private = home / "app-server-control"
+            endpoint = private / "app-server-control.sock"
         if not detached:
-            unsafe = Path(temp) / "inherited"
-            unsafe.mkdir()
-            endpoint = unsafe / "control.sock"
-            with codex_direct.session(endpoint, home, thread, mode) as peer:
-                result = cli("relay", "--codex", "--codex-socket", str(endpoint),
-                             "--scope", scope, "--for", "3", check=False, changes=opts)
+            dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
+        args = ("relay", "--codex", "--scope", scope, "--for", "8" if detached else "3")
+        if explicit and not detached:
+            inherited = Path(temp) / "inherited"
+            inherited.mkdir()
+            unsafe_endpoint = inherited / "control.sock"
+            with codex_direct.session(unsafe_endpoint, home, thread, mode) as peer:
+                result = cli(*args, "--codex-socket", str(unsafe_endpoint), check=False, changes=opts)
                 assert result.returncode == 1, result
                 assert "protected, current-user-only ACL" in result.stderr, result
                 assert peer.connections == 0 and not peer.attempts, peer.attempts
-                row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
-                receipt, = row["messages"]
-                assert (receipt["messageId"], receipt["state"]) == (message, "unsent"), receipt
-        private = Path(temp) / "private"
+                receipt_state("unsent")
         windows_unix.private_directory(private)
-        socket = private / "control.sock"
-        args = ("relay", "--codex", "--codex-socket", str(socket), "--scope", scope, "--for", "3")
-        with codex_direct.session(socket, home, thread, mode) as peer, ExitStack() as cleanup:
+        if explicit:
+            args += ("--codex-socket", str(endpoint))
+        if detached:
+            args += ("--detach",)
+        with codex_direct.session(endpoint, home, thread, mode) as peer, ExitStack() as cleanup:
+            result = cli(*args, check=False, changes=opts)
+            code, log = result.returncode, result.stderr
             if detached:
-                record = cli(*args, "--detach", changes=opts)
+                if job_refused(result):
+                    dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
+                    result = cli(*args, check=False, changes=opts)
+                    assert job_refused(result), result
+                    assert peer.connections == 0 and not peer.attempts, peer.attempts
+                    assert not cli("status", changes=opts)["waiters"]
+                    receipt_state("unsent")
+                    return {"command": ["wfc.exe", *args], "messageId": message,
+                            "status": "enclosing-windows-job", "exit_code": result.returncode,
+                            "stderr": result.stderr, "receipt": "unsent"}
+                assert code == 0 and log == "", result
+                record = json.loads(result.stdout)
                 proc = Process(record["pid"], record["process"]["creation"], own_runtime=True)
                 cleanup.callback(proc.close)
-                assert proc.exit_code() == 0
+                # Pin the live child before giving it work that could make it exit.
+                try:
+                    dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
+                    assert proc.exited(10000), f"detached direct relay did not exit: {record}"
+                finally:
+                    if not proc.exited():
+                        assert proc.api.TerminateProcess(proc.handle, 1) and proc.exited(5000)
+                code = proc.exit_code()
                 log = Path(record["log"]).read_text(encoding="utf-8")
-            else:
-                result = cli(*args, check=False, changes=opts)
-                assert result.returncode == 0, result
-                log = result.stderr
+            evidence = {"command": ["wfc.exe", *args], "messageId": message}
+            if not explicit and code == 1 and log.rstrip().endswith(DEFAULT_ELEVATED):
+                assert "direct delivery unavailable or rejected" in log and message in log, log
+                assert not peer.attempts and not peer.reads, peer.attempts
+                receipt_state("unsent")
+                return dict(evidence, status="elevated-default-codex-socket", exit_code=code,
+                            stderr=log, receipt="unsent")
+            assert code == 0, (args, code, log)
             assert "accepted" in log and "read back" in log, log
-            assert peer.readback == [message], peer.submitted
-            row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
-            receipt, = row["messages"]
-            assert (receipt["messageId"], receipt["state"]) == (message, "received"), receipt
+            assert peer.attempts == [method] and peer.readback == [message], peer.submitted
+            assert peer.submitted == [[method, thread, turn, [message]]], peer.submitted
+            receipt_state("received")
             ack = cli("ack", message, changes=opts)
             assert (ack["messageId"], ack["state"]) == (message, "processed"), ack
+            return dict(evidence, status="passed", exit_code=code, method=method, receipt="processed")
+
+
+def job_refused(result):
+    return (result.returncode == 1 and result.stderr == ENCLOSING_JOB_STDERR
+            and result.stdout == "")
+
+
+def direct_sockets(cli, root, host, task, home, thread):
+    return {
+        f"{route}_{run}": direct_delivery(cli, root, host, task, home, thread,
+                                         explicit=route == "explicit", detached=run == "detached")
+        for route in ("explicit", "default") for run in ("foreground", "detached")
+    }
+
+
+def report_relay_evidence(direct, queue, **details):
+    blocked = {case["status"] for case in direct.values()} - {"passed"}
+    status = details.pop("status", None)
+    if status is None:
+        if "enclosing-windows-job" in blocked:
+            status = "enclosing-windows-job"
+        elif "elevated-default-codex-socket" in blocked:
+            status = "elevated-default-codex-socket"
+        else:
+            assert not blocked, blocked
+            status = "passed"
+    print(json.dumps(dict(details, status=status, direct=direct, queue=queue)), flush=True)
+    return 0 if status == "passed" else PLATFORM_REFUSAL_EXIT
 
 
 def queue_outcomes(cli, root, host, task, decoy):
@@ -209,7 +283,8 @@ def queue_outcomes(cli, root, host, task, decoy):
     assert not calls.exists() and not decoy.exists()
     assert not relay("retry")
     receipt_status(dispatch, message_id, "received")
-    assert cli("ack", message_id, changes=opts)["messageId"] == message_id
+    ack = cli("ack", message_id, changes=opts)
+    assert (ack["messageId"], ack["state"]) == (message_id, "processed"), ack
 
     expected = [message_id]
     for mode, diagnostic in [("utf8", "os error 5"), ("invalid", "not UTF-8")]:
@@ -230,6 +305,7 @@ def queue_outcomes(cli, root, host, task, decoy):
     assert not list(state.glob("wfc-queue-*"))
     assert not cli("status", changes=opts)["waiters"]
     print("Windows queue fixture: PATH, Unicode, exact ACK, unsent retry, unknown without replay")
+    return {"status": "passed", "messageId": ack["messageId"], "receipt": ack["state"]}
 
 
 def generation_neighbor(cli, root, task, host, suffix, kind):
@@ -518,24 +594,23 @@ def main(candidate, root, queue_only=False, require_staging_job=None, direct_soc
         return proc
 
     if direct_socket_only:
-        direct_delivery(cli, root, host, task, home, thread)
-        return
-    queue_outcomes(cli, root, host, task, decoy)
+        direct = direct_sockets(cli, root, host, task, home, thread)
+        return report_relay_evidence(direct, {"status": "not_run"})
+    queue_evidence = queue_outcomes(cli, root, host, task, decoy)
     for suffix in (".pending", ".json"):
         for kind in ("directory", "exclusive"):
             generation_neighbor(cli, root, task, host, suffix, kind)
     generation_access_changes(cli, binary, cwd, env, root, task, host)
     if queue_only:
         return
-    direct_delivery(cli, root, host, task, home, thread)
+    direct = direct_sockets(cli, root, host, task, home, thread)
     status_neighbor(cli, binary, cwd, env, root, task, host)
     relay_startup_gate(binary, cwd, env, root / "staging state")
 
     try:
         detach_args = ("relay", "--codex", "--queue", "--scope", "original", "--detach", "--for", "18")
         detach_result = cli(*detach_args, check=False)
-        if (detach_result.returncode == 1 and detach_result.stderr == ENCLOSING_JOB_STDERR
-                and detach_result.stdout == ""):
+        if job_refused(detach_result):
             sys.stderr.write(detach_result.stderr)
             # This diagnostic follows verified staging-process exit before relay activation.
             status = cli("status")
@@ -564,18 +639,12 @@ def main(candidate, root, queue_only=False, require_staging_job=None, direct_soc
             assert closed["diagnostic"] == blocked_row["create"]["diagnostic"], closed
             notes.remove(blocked_id)
             print("Windows guardian fixture: pre-authorization Job refusal, confirmed cleanup")
-            print(json.dumps({
-                "status": "enclosing-windows-job",
-                "command": ["wfc.exe", *detach_args],
-                "exit_code": detach_result.returncode,
-                "stderr": detach_result.stderr,
-                "stdout": detach_result.stdout,
-                "waiters": status["waiters"],
-                "dispatches": status["dispatches"],
-                "queue_fixture": "passed",
-                "detached_lifecycle": "not_run",
-            }))
-            return ENCLOSING_JOB_EXIT
+            return report_relay_evidence(
+                direct, queue_evidence, status="enclosing-windows-job", command=["wfc.exe", *detach_args],
+                exit_code=detach_result.returncode, stderr=detach_result.stderr, stdout=detach_result.stdout,
+                waiters=status["waiters"], dispatches=status["dispatches"],
+                queue_fixture="passed", detached_lifecycle="not_run",
+            )
         if detach_result.returncode != 0:
             raise AssertionError((
                 detach_args, detach_result.returncode, detach_result.stderr, detach_result.stdout,
@@ -731,7 +800,6 @@ def main(candidate, root, queue_only=False, require_staging_job=None, direct_soc
         assert len(deliveries) == 1 and msg in deliveries[0], deliveries
         print(f"Windows dispatch {primary['dispatch']}, exact identities {identity}, message {msg}, Job zero")
         detached_startup(cli, binary, cwd, env, root, task, host)
-        direct_delivery(cli, root, host, task, home, thread, detached=True)
     finally:
         for note in notes:
             cli("close", note, check=False)
@@ -745,6 +813,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None, direct_soc
                 with_handle.close()
         for process in processes:
             process.close()
+    return report_relay_evidence(direct, queue_evidence, detached_lifecycle="passed")
 
 
 if __name__ == "__main__":

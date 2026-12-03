@@ -1,4 +1,11 @@
 //! Match Codex 0.172's Windows private directory and socket peer checks.
+//!
+//! Adapted from codex-rs/uds/src/windows_socket_validation.rs and windows_peer.rs
+//! in OpenAI Codex commit 3d86e43b075adeba2193ec5c22ac92f55afd82e6.
+//! Copyright 2025 OpenAI. The adapted portions are licensed under Apache-2.0.
+//! WFC uses synchronous Winsock, validates the endpoint tag, and checks tokens
+//! for explicit endpoints too. See licenses/codex/LICENSE and NOTICE.
+use super::WindowsPeer;
 use anyhow::{ensure, Context, Result};
 use socket2::Socket;
 use std::{
@@ -167,7 +174,7 @@ fn private_to(directory: HANDLE, user: PSID) -> Result<bool> {
     Ok(trusted)
 }
 
-pub(super) fn verify_peer(socket: &Socket, socket_explicit: bool) -> Result<()> {
+pub(super) fn peer_identity(socket: &Socket) -> Result<WindowsPeer> {
     let mut pid = 0u32;
     let mut returned = 0;
     let size = size_of::<u32>() as u32;
@@ -205,21 +212,11 @@ pub(super) fn verify_peer(socket: &Socket, socket_explicit: bool) -> Result<()> 
     let current = process_token(unsafe { GetCurrentProcess() })?;
     let peer_user = TokenUserBuffer::read(&peer)?;
     let current_user = TokenUserBuffer::read(&current)?;
-    ensure!(
-        unsafe { EqualSid(peer_user.sid(), current_user.sid()) } != 0,
-        "Windows Codex socket peer belongs to another user"
-    );
-    let current_elevated = elevated(&current)?;
-    let peer_elevated = elevated(&peer)?;
-    ensure!(
-        current_elevated == peer_elevated,
-        "Windows Codex socket peer has a different elevation level"
-    );
-    ensure!(
-        socket_explicit || !peer_elevated,
-        "the default Windows Codex socket requires a non-elevated current-user peer"
-    );
-    Ok(())
+    Ok(WindowsPeer {
+        same_user: unsafe { EqualSid(peer_user.sid(), current_user.sid()) } != 0,
+        current_elevated: elevated(&current)?,
+        peer_elevated: elevated(&peer)?,
+    })
 }
 
 fn process_token(process: HANDLE) -> Result<OwnedHandle> {
