@@ -50,11 +50,28 @@ pub(super) fn finish_publication(pending: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_reservation(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(ErrorKind::InvalidData, "expected a regular reservation"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    File::open(path)
+}
+
 // Capture the pending handle first. A concurrent promotion either leaves that
 // handle readable or supplies the published generation on the second open.
 pub(super) fn open_assignment(dir: &Path, id: &str) -> std::io::Result<(File, PathBuf)> {
     let reservation = dir.join(format!("{id}.pending"));
-    let pending = File::open(&reservation);
+    let pending = open_reservation(&reservation);
     let published = dir.join(format!("{id}.json"));
     match File::open(&published) {
         Ok(file) => Ok((file, published)),
@@ -359,6 +376,10 @@ pub(super) fn unresolved_lifecycle(row: &Value) -> Option<&Value> {
 }
 
 pub(super) fn public_record(dir: &Path, id: &str) -> Result<Option<Value>> {
+    read_public_record(dir, id, None)
+}
+
+fn read_public_record(dir: &Path, id: &str, pending_limit: Option<u64>) -> Result<Option<Value>> {
     let (file, path) = match open_assignment(dir, id) {
         Ok(pair) => pair,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -366,6 +387,9 @@ pub(super) fn public_record(dir: &Path, id: &str) -> Result<Option<Value>> {
     };
     if path.extension().and_then(|s| s.to_str()) != Some("pending") {
         return Ok(Some(decode_record(file, &path)?));
+    }
+    if let Some(limit) = pending_limit {
+        ensure!(file.metadata()?.len() <= limit, "workstation reservation exceeds its size limit");
     }
     let mut row = match decode_record(file, &path) {
         Ok(row) => row,
@@ -379,6 +403,43 @@ pub(super) fn public_record(dir: &Path, id: &str) -> Result<Option<Value>> {
             json!("pending assignment lacks a verifiable execution identity");
     }
     Ok(Some(row))
+}
+
+/// Resolve a scoped retry while holding its original request lock. A synced
+/// reservation can coexist with the older preflight record it supersedes.
+#[cfg(target_os = "linux")]
+pub(super) fn workstation_record(dir: &Path, id: &str) -> Result<Option<Value>> {
+    const PENDING_LIMIT: u64 = 1024 * 1024;
+    let Some(published) = read_public_record(dir, id, Some(PENDING_LIMIT))? else { return Ok(None) };
+    if published["workstationRequest"].is_null()
+        || published["workstationRetired"] == true
+        || published["create"]["startup"] != "preflight"
+        || published["create"]["result"] != "definitely-not-sent"
+        || !published["create"]["ticket"].is_null()
+    {
+        return Ok(Some(published));
+    }
+    let path = dir.join(format!("{id}.pending"));
+    let file = match open_reservation(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Some(published)),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(file.metadata()?.len() <= PENDING_LIMIT, "workstation reservation exceeds its size limit");
+    let mut pending = decode_record(file, &path)?;
+    ensure!(
+        valid_reservation(&pending)
+            && pending["create"].is_null()
+            && pending["workstationTask"].is_object()
+            && super::workstation::on_row(&pending)?.is_some()
+            && [
+                "dispatch", "workstationRequest", "attempt", "round", "scope",
+                "role", "backend", "host", "cwd", "task", "report",
+            ].iter().all(|key| pending[*key] == published[*key]),
+        "cannot verify the reservation following workstation preflight for {id}"
+    );
+    pending["createPending"] = json!(true);
+    Ok(Some(pending))
 }
 
 pub(super) fn ids(dir: &Path) -> Result<BTreeSet<String>> {

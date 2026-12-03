@@ -196,6 +196,7 @@ fn read_policy(path: &Path) -> Result<Policy> {
 }
 
 fn check_policy_layout(policy: &Policy, policy_path: &Path) -> Result<()> {
+    let (allocation, _) = mounts::allocation(&policy.allocation_root, &policy.controller_state)?;
     let mut roots = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -224,12 +225,18 @@ fn check_policy_layout(policy: &Policy, policy_path: &Path) -> Result<()> {
                 "workstation root overlaps another grant or a protected path at {}",
                 root.display()
             );
-            if let Ok(metadata) = fs::metadata(root) {
-                ensure!(
-                    directories.insert((metadata.dev(), metadata.ino())),
-                    "workstation paths share the same directory at {}",
-                    root.display()
-                );
+            match paths::child(&allocation, root.strip_prefix(&policy.allocation_root)?) {
+                Ok(file) => {
+                    let metadata = file.metadata()?;
+                    ensure!(
+                        metadata.is_dir() && directories.insert(paths::identity(&metadata)),
+                        "workstation paths share or do not name a directory at {}",
+                        root.display()
+                    );
+                }
+                Err(error) if error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::NotFound) => (),
+                Err(error) => return Err(error).context("open workstation root beneath its allocation"),
             }
             roots.push(root);
         }
@@ -528,16 +535,34 @@ impl Grant {
         Ok(())
     }
 
-    fn check_paths(&self, state: &Path) -> Result<()> {
+    /// The same checked file descriptors are passed to bwrap as mount sources.
+    pub(crate) fn mount_roots(&self) -> Result<[(fs::File, &Path, bool); 4]> {
+        let (allocation, controller) = mounts::allocation(&self.allocation_root, &self.controller_state)?;
         ensure!(
-            state == self.controller_state
-                && self.authority
-                    == [
-                        paths::identity(&directory(state)?),
-                        paths::identity(&directory(&self.allocation_root)?),
-                    ],
+            self.authority == [
+                    paths::identity(&controller.metadata()?),
+                    paths::identity(&allocation.metadata()?),
+                ],
             "workstation controller or allocation root changed"
         );
+        let open = |path: &Path, index: usize| -> Result<fs::File> {
+            let file = paths::child(&allocation, path.strip_prefix(&self.allocation_root)?)?;
+            let meta = file.metadata()?;
+            ensure!(meta.is_dir() && paths::identity(&meta) == self.directories[index],
+                "workstation directory was replaced at {}", path.display());
+            Ok(file)
+        };
+        Ok([
+            (open(self.cwd(), 0)?, self.cwd(), self.writes_cwd()),
+            (open(self.reports(), 1)?, self.reports(), true),
+            (open(self.runtime(), 2)?, self.runtime(), true),
+            (open(self.tasks(), 3)?, self.tasks(), false),
+        ])
+    }
+
+    fn check_paths(&self, state: &Path) -> Result<()> {
+        ensure!(state == self.controller_state, "workstation controller state changed");
+        self.mount_roots()?;
         directory(&self.allocation_root.join(&self.seat.id))?;
         let sensitive = [state, self.policy.as_path()];
         ensure!(
@@ -825,6 +850,7 @@ impl Grant {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("check workstation assignments"),
         };
+        let proposed = self.mount_roots()?;
         for claim in claims {
             let claim = claim?;
             if claim.path().extension() != Some("json".as_ref()) {
@@ -849,8 +875,31 @@ impl Grant {
                     "workstation overlaps an existing dispatch grant",
                 ));
             }
+            match old.mount_roots() {
+                Ok(roots) if !mounts::grants_overlap(&proposed, &roots)? => (),
+                Ok(_) => return Err(failure(
+                    "workstation_stale", "workstation backing overlaps an existing dispatch grant",
+                )),
+                Err(_) if old.execution_clean(state).unwrap_or(false) => (),
+                Err(error) => return Err(failure(
+                    "workstation_stale", format!("cannot verify active workstation backing: {error:#}"),
+                )),
+            }
         }
         Ok(())
+    }
+
+    fn execution_clean(&self, state: &Path) -> Result<bool> {
+        let Some(row) = super::assignment::public_record(&state.join("dispatches"), &self.dispatch)? else {
+            return Ok(false);
+        };
+        let ticket = &row["create"]["ticket"];
+        if on_row(&row)?.as_ref() != Some(self) || row["backendHandle"] != *ticket
+            || ticket["unit"] != self.dispatch || row["create"]["result"] != "accepted"
+        {
+            return Ok(false);
+        }
+        crate::bundled::workstation_execution_clean(state, ticket)
     }
 
     pub(super) fn check_claim(&self, state: &Path, establish: bool) -> Result<()> {
@@ -879,6 +928,7 @@ impl Grant {
 pub(super) fn recheck_row(state: &Path, row: &Value, owner_generation: &Value) -> Result<()> {
     if let Some(grant) = on_row(row)? {
         grant.recheck(state, owner_generation)?;
+        grant.check_available(state)?;
         grant.check_claim(state, false)?;
         ensure!(
             grant.task_binding(Path::new(row["task"].as_str().context("missing task")?))?
@@ -909,7 +959,8 @@ pub(super) fn bind_create(row: &mut Value, mut receipt: Value) {
         row["workstationInitial"] = json!({
             "attempt":row["attempt"],"round":row["round"],"task":row["task"],"report":row["report"],
             "create":row["create"],"worker":row["worker"],"backendHandle":row["backendHandle"],
-            "workstationTask":row["workstationTask"],
+            "workstationTask":row["workstationTask"],"executionId":row["executionId"],
+            "rounds":row["rounds"],"audit":row["audit"],
         });
     }
 }
@@ -939,6 +990,13 @@ pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
             ] {
                 row[name] = initial[name].clone();
             }
+            for name in ["executionId", "rounds", "audit"] {
+                if initial[name].is_null() {
+                    row.as_object_mut().unwrap().remove(name);
+                } else {
+                    row[name] = initial[name].clone();
+                }
+            }
         } else if let Some(attempt) = expected.filter(|attempt| row["attempt"] != *attempt) {
             let original = row["rounds"]
                 .as_array()
@@ -954,6 +1012,9 @@ pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
             row["create"] = Value::Null;
             row["worker"] = json!({"state":"unknown"});
             row["backendHandle"] = Value::Null;
+            for name in ["executionId", "rounds", "audit"] {
+                row.as_object_mut().unwrap().remove(name);
+            }
         }
     }
     let result = row["create"]["result"]
@@ -989,10 +1050,53 @@ pub(super) fn request_lock(state: &Path, key: &str) -> Result<fs::File> {
     super::controller::lock_scope(state, &format!("\0workstation:{key}"))
 }
 
+/// An intent binds any recovered backend receipt to the original request.
+pub(super) fn has_launch_intent(dir: &Path, dispatch: &str, row: &Value) -> Result<bool> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("{dispatch}.workstation-intent")))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && metadata.len() <= 4096, "invalid workstation launch intent");
+    let saved: Value = serde_json::from_reader(file)?;
+    ensure!(
+        saved == json!({"request":row["workstationRequest"],"dispatch":dispatch,
+            "attempt":row["attempt"],"scope":row["scope"]}),
+        "unverified workstation launch intent"
+    );
+    Ok(true)
+}
+
+/// The caller holds the request and publication locks and has authorized use.
+pub(super) fn publish_recovered(
+    dir: &Path, dispatch: &str, prior: &Value, receipt: Value,
+) -> Result<Value> {
+    ensure!(
+        super::assignment::workstation_record(dir, dispatch)?.as_ref() == Some(prior),
+        "workstation request changed during startup recovery"
+    );
+    let mut recovered = prior.clone();
+    recovered.as_object_mut().context("invalid workstation request")?.remove("createPending");
+    bind_create(&mut recovered, receipt);
+    super::write_json(&dir.join(format!("{dispatch}.json")), &recovered, None)?;
+    super::messages::sync_directory(dir)?;
+    super::assignment::finish_publication(&dir.join(format!("{dispatch}.pending")))?;
+    Ok(recovered)
+}
+
 pub(super) fn historically_retired(state: &Path, row: &Value) -> Result<bool> {
     if row["workstationRetired"] == true {
         return Ok(true);
     }
+    archived_release(state, row)
+}
+
+fn archived_release(state: &Path, row: &Value) -> Result<bool> {
     let dispatch = row["dispatch"]
         .as_str()
         .filter(|id| super::valid_id(id))
@@ -1039,7 +1143,7 @@ pub(super) fn retire_unsubmitted(state: &Path, row: &Value) -> Result<Option<Val
     );
     let _ledger = super::messages::lock_for_publish(state)?;
     ensure!(
-        super::assignment::public_record(&dir, dispatch)?.as_ref() == Some(row),
+        super::assignment::workstation_record(&dir, dispatch)?.as_ref() == Some(row),
         "workstation assignment changed before retirement"
     );
     let mut retired = row.clone();
@@ -1103,11 +1207,11 @@ pub(super) fn release_unstarted(state: &Path, row: &Value) -> Result<bool> {
     let claim = grant.claim_path(state);
     let file = match fs::File::open(&claim) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return archived_release(state, row),
         Err(error) => return Err(error.into()),
     };
     if serde_json::from_reader::<_, Grant>(file)? != grant {
-        return Ok(false);
+        return archived_release(state, row);
     }
     let directory = claim.parent().context("missing workstation directory")?;
     let history = directory.join("retired");

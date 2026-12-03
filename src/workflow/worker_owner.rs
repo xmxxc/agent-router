@@ -201,7 +201,7 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
         .map(|request| super::workstation::request_lock(&state, request)).transpose()?;
     let _scope_lock = controller::lock_scope(&state, scope)?;
     authorize()?;
-    let mut record = super::assignment::public_record(&dir, id)?.context("dispatch disappeared")?;
+    let mut record = super::assignment::workstation_record(&dir, id)?.context("dispatch disappeared")?;
     ensure!(record_scope(&record) == Some(scope), "dispatch scope changed before close");
     if record["workstationRequest"].is_string()
         && (record["createPending"] == true
@@ -209,6 +209,19 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
     {
         if let Some(retired) = super::workstation::retire_unsubmitted(&state, &record)? {
             record = retired;
+        }
+    }
+    if record["workstation"].is_object()
+        && record["workstationRequest"].is_string()
+        && (record["createPending"] == true || record["create"]["result"] == "uncertain")
+        && super::workstation::has_launch_intent(&dir, id, &record)?
+    {
+        if let Ok(Some(receipt)) = crate::bundled::recover_workstation_create(&state, id, &record["attempt"]) {
+            if receipt["result"] == "definitely-not-sent" && receipt["cleanup"] == "confirmed" {
+                let _ledger = super::messages::lock_for_publish(&state)?;
+                authorize()?;
+                record = super::workstation::publish_recovered(&dir, id, &record, receipt)?;
+            }
         }
     }
     if record["workstation"].is_object() && record["create"]["result"] == "definitely-not-sent"

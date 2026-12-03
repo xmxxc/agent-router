@@ -1,6 +1,7 @@
 """Scoped Linux startup through the public CLI. Pass --live for the user-service test."""
 import hashlib
 import json
+import resource
 import shlex
 import shutil
 import socket
@@ -202,16 +203,25 @@ class Workstation(unittest.TestCase):
         path = self.state / "dispatches" / f"{dispatch}.json"
         original["create"]["result"] = "accepted"
         original["worker"] = {"state": "running"}
+        original["executionId"] = attempt
+        original["audit"] = [{"operation": "launch", "attempt": attempt}]
+        original["rounds"] = [{"attempt": attempt, "round": 1}]
         original["workstationInitial"] = {name: original.get(name) for name in (
             "attempt", "round", "task", "report", "create", "worker", "backendHandle",
+            "executionId", "audit", "rounds",
         )}
         updated = {**original, "round": 2, "attempt": "a-" + "b" * 32, "report": str(self.reports / "new.md"),
+                   "executionId": "a-" + "b" * 32,
+                   "audit": [{"operation": "resume", "attempt": "a-" + "b" * 32}],
+                   "rounds": [{"attempt": "a-" + "b" * 32, "round": 2}],
                    "create": {"result": "uncertain", "attempt": "a-" + "b" * 32}}
         path.write_text(json.dumps(updated))
         replay = self.dispatch()
         self.assertEqual((replay["dispatch"], replay["attempt"], replay["round"], replay["result"],
                           replay["duplicate"]), (dispatch, attempt, 1, "accepted", True))
         self.assertEqual(replay["report"], str(self.report))
+        for name in ("executionId", "audit", "rounds"):
+            self.assertEqual(replay[name], original[name])
         self.assertEqual(json.loads(path.read_text())["attempt"], updated["attempt"])
 
     def test_unknown_original_launch_stays_unknown_without_backend_evidence(self):
@@ -228,11 +238,36 @@ class Workstation(unittest.TestCase):
         self.assertEqual(observed["create"], create)
         self.assertEqual(observed["backendResult"], "uncertain")
         self.assertEqual(observed["worker"]["state"], "unknown")
+        published = path.read_bytes()
+        replay = self.dispatch(code=1)
+        self.assertEqual(replay["create"], create)
+        self.assertTrue(replay["duplicate"])
+        self.assertEqual(path.read_bytes(), published)
+        self.assertFalse((self.state / "bundled").exists())
 
     @unittest.skipIf(ISOLATION, "requires locally unavailable network isolation")
     def test_no_network_namespace_refuses_before_launch(self):
         self.refused("workstation_unsupported")
         self.assertEqual(list(self.runtime.iterdir()), [])
+
+    @LOCAL_MOUNTS
+    def test_allocation_cannot_cover_controller_state_through_a_bind_alias(self):
+        actual_state = self.cwd / "controller"
+        self.state.rename(actual_state)
+        self.state.mkdir(mode=0o700)
+        result = subprocess.run(
+            ["/usr/bin/bwrap", "--unshare-user", "--ro-bind", "/", "/",
+             "--bind", self.root, self.root, "--bind", actual_state, self.state,
+             "--chdir", self.root, BINARY, "dispatch", "--host", "codex", "--backend", "bundled",
+             "--task", self.task, "--cwd", self.cwd, "--report", self.report,
+             "--scope", "scope", "--role", "worker"],
+            env=self.env, capture_output=True, text=True, timeout=12,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        reply = json.loads(result.stdout)
+        self.assertEqual(reply["create"]["category"], "workstation_denied")
+        self.assertIn("allocation backing overlaps controller state", reply["diagnostic"])
+        self.assertFalse((self.allocation / ".wfc-controller.json").exists())
 
     def test_policy_cannot_grant_from_another_controller(self):
         other = self.root / "other-state"
@@ -272,13 +307,14 @@ class Workstation(unittest.TestCase):
         self.codex.chmod(0o722)
         self.refused("workstation_denied")
 
-    def initial_pending(self):
+    def initial_pending(self, *, keep_preflight=False):
         category = "bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported"
         original = self.refused(category)
         dispatch = original["dispatch"]
         base = self.state / "dispatches" / dispatch
         saved = json.loads(base.with_suffix(".json").read_text())
-        base.with_suffix(".json").unlink()
+        if not keep_preflight:
+            base.with_suffix(".json").unlink()
         saved.pop("create")
         saved["worker"] = {"state": "running"}
         saved["workerCallbackHash"] = "1" * 64
@@ -293,6 +329,39 @@ class Workstation(unittest.TestCase):
         self.assertEqual((recovered["dispatch"], recovered["attempt"]),
                          (original["dispatch"], original["attempt"]))
         self.assertEqual(base.with_suffix(".pending").read_bytes(), pending)
+
+    def test_pending_task_binding_survives_old_preflight_record(self):
+        _, original, base = self.initial_pending(keep_preflight=True)
+        pending = base.with_suffix(".pending")
+        published = base.with_suffix(".json")
+        before = pending.read_bytes()
+        old_preflight = published.read_bytes()
+        self.task.write_text("replacement after reservation\n")
+
+        result = self.dispatch(code=1)
+        self.assertEqual(result["create"]["category"], "workstation_task_changed")
+        self.assertEqual(result["dispatch"], original["dispatch"])
+        self.assertEqual(result["attempt"], original["attempt"])
+        self.assertEqual(pending.read_bytes(), before)
+        self.assertEqual(published.read_bytes(), old_preflight)
+        self.assertFalse((self.state / "bundled").exists())
+        closed = self.cli("close", original["dispatch"])
+        self.assertEqual(closed["result"], "completed")
+        replay = self.dispatch(code=1)
+        self.assertTrue(replay["workstationRetired"])
+        self.assertEqual(replay["create"]["category"], "workstation_unsubmitted")
+
+    def test_preflight_recovery_refuses_special_pending_records(self):
+        _, _, base = self.initial_pending(keep_preflight=True)
+        pending = base.with_suffix(".pending")
+        published = base.with_suffix(".json")
+        before = published.read_bytes()
+        pending.unlink()
+        os.mkfifo(pending)
+        error = self.dispatch(code=1)
+        self.assertIn("expected a regular reservation", error)
+        self.assertEqual(published.read_bytes(), before)
+        self.assertFalse((self.state / "bundled").exists())
 
     def test_pending_request_cannot_replace_original_task_contents(self):
         _, original, base = self.initial_pending()
@@ -363,6 +432,10 @@ class Workstation(unittest.TestCase):
         self.assertFalse(claim.exists())
         held = json.loads((grants / "retired" / f"{row['dispatch']}.json").read_text())
         self.assertEqual(held["release"], "verified-unstarted")
+        replay = self.dispatch(code=1)
+        self.assertEqual(replay["create"], row["create"])
+        self.assertTrue(replay["workstationRetired"])
+        self.assertTrue(self.cli("close", row["dispatch"])["workstationReleased"])
         self.assertEqual(held["create"], row["create"])
 
     @LOCAL_ISOLATION
@@ -389,7 +462,7 @@ class Workstation(unittest.TestCase):
         self.write_policy()
         return repo / ".git", git("-C", repo, "rev-parse", "HEAD")
 
-    def mounted_stage(self, row, overlay=None, nested=None):
+    def mounted_stage(self, row, overlay=None, nested=None, nofile=None):
         # Exercise the trusted stage's mount checks only. The scoped program
         # is never executed, and its host network namespace is unnecessary.
         args = ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc",
@@ -409,7 +482,13 @@ class Workstation(unittest.TestCase):
                      "--ro-bind", BINARY, "/run/wfc/wfc", "--ro-bind", self.codex, "/run/wfc/codex",
                      "--chdir", self.cwd, "/run/wfc/wfc", "--workstation-stage",
                      json.dumps(row["workstation"]), json.dumps(row["workstationTask"])))
-        result = subprocess.run(args, capture_output=True, text=True, timeout=12)
+        def limit_descriptors():
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            limit = nofile if soft == resource.RLIM_INFINITY else min(soft, nofile)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+
+        result = subprocess.run(args, capture_output=True, text=True, timeout=12,
+                                preexec_fn=limit_descriptors if nofile is not None else None)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -425,6 +504,17 @@ class Workstation(unittest.TestCase):
         self.assertIn("cross-device", self.mounted_stage(reply, nested=replacement)["error"].lower())
         os.mkfifo(self.cwd / "ipc")
         self.assertIn("unsupported workstation file type", self.mounted_stage(reply)["error"])
+
+    @LOCAL_MOUNTS
+    def test_mount_stage_scans_wide_tree_with_service_descriptor_limit(self):
+        self.linked_worktree()
+        for index in range(1400):
+            child = self.cwd / f"directory-{index}"
+            child.mkdir()
+            (child / "leaf").mkdir()
+        reply = self.dispatch(code=1)
+        self.assertIn(reply["create"]["category"], ("workstation_unsupported", "bundled_delegation_unavailable"))
+        self.assertEqual(self.mounted_stage(reply, nofile=1024), {"ok": True})
 
     @LOCAL_MOUNTS
     def test_review_linked_worktree_hash_uses_its_readonly_candidate_mount(self):
@@ -457,6 +547,32 @@ class Workstation(unittest.TestCase):
                 return value
             self.assertLess(time.monotonic(), deadline, "condition did not settle")
             time.sleep(0.05)
+
+    @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
+    def test_live_removed_checkout_of_closed_seat_allows_disjoint_dispatch(self):
+        self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
+        self.codex.write_text("#!/bin/sh\nexec /usr/bin/sleep 30\n")
+        first = self.successful_dispatch()
+        self.until(lambda: self.cli("close", first["dispatch"])["result"] == "completed")
+        shutil.rmtree(self.cwd)
+
+        second = {**self.seat, "id": "seat-2"}
+        new_root = self.allocation / second["id"]
+        new_root.mkdir(mode=0o700)
+        for key in ("cwd", "tasks", "reports", "runtime"):
+            path = new_root / key
+            path.mkdir(mode=0o700)
+            second[key] = str(path)
+        new_task = Path(second["tasks"]) / "task.md"
+        new_task.write_text("a disjoint workstation\n")
+        new_report = Path(second["reports"]) / "report.md"
+        self.write_policy([second])
+        row = self.cli(
+            "dispatch", "--host", "codex", "--task", new_task, "--cwd", second["cwd"],
+            "--report", new_report, "--scope", "scope", "--role", "worker",
+        )
+        self.assertEqual(row["create"]["startup"], "codex-entered")
+        self.assertNotEqual(row["dispatch"], first["dispatch"])
 
     @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
     def test_live_implementation_network_git_and_revocation(self):

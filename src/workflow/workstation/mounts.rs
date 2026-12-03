@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::ffi::OsStringExt,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
     path::{Path, PathBuf},
 };
 
@@ -17,6 +17,7 @@ pub(crate) const SYSTEM_FILES: &[&str] = &[
 ];
 
 struct Mount {
+    id: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -40,11 +41,14 @@ fn decode(mut tail: &[u8]) -> Result<PathBuf> {
 fn parse(info: &str) -> Result<Vec<Mount>> {
     info.lines()
         .map(|line| {
-            let mut fields = line.split_ascii_whitespace().skip(2);
+            let mut fields = line.split_ascii_whitespace();
+            let id = fields.next().context("missing mount ID")?.parse()?;
+            fields.next().context("missing parent mount ID")?;
             let device = fields.next().context("missing mount device")?.to_owned();
             let root = decode(fields.next().context("missing mount root")?.as_bytes())?;
             let point = decode(fields.next().context("missing mount point")?.as_bytes())?;
             Ok(Mount {
+                id,
                 device,
                 root,
                 point,
@@ -71,6 +75,66 @@ fn backing<'a>(path: &Path, mounts: &'a [Mount]) -> Result<(&'a str, PathBuf)> {
         &mount.device,
         mount.root.join(path.strip_prefix(&mount.point)?),
     ))
+}
+
+fn descriptor_backing<'a>(
+    path: &Path, file: &fs::File, mounts: &'a [Mount],
+) -> Result<(&'a str, PathBuf)> {
+    ensure!(
+        fs::read_link(super::paths::name(file))? == path,
+        "workstation mount source moved"
+    );
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let id: u64 = info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .context("missing descriptor mount ID")?
+        .trim()
+        .parse()?;
+    backing_on(path, id, mounts)
+}
+
+fn backing_on<'a>(path: &Path, id: u64, mounts: &'a [Mount]) -> Result<(&'a str, PathBuf)> {
+    let mount = mounts.iter().find(|mount| mount.id == id)
+        .context("descriptor mount is no longer visible")?;
+    Ok((&mount.device, mount.root.join(path.strip_prefix(&mount.point)?)))
+}
+
+fn check_allocation_backing(
+    allocation: (&str, PathBuf), state: (&str, PathBuf),
+) -> Result<()> {
+    ensure!(
+        allocation.0 != state.0 || !super::overlaps(&allocation.1, &state.1),
+        "workstation allocation backing overlaps controller state"
+    );
+    Ok(())
+}
+
+/// All grant roots must be opened beneath the checked allocation without
+/// crossing a mount. This also excludes aliases mounted inside the allocation.
+pub(super) fn allocation(path: &Path, state: &Path) -> Result<(fs::File, fs::File)> {
+    let state_file = super::paths::root(state)?;
+    let allocation = super::paths::root(path)?;
+    let table = mounts()?;
+    check_allocation_backing(
+        descriptor_backing(path, &allocation, &table)?,
+        descriptor_backing(state, &state_file, &table)?,
+    )?;
+    Ok((allocation, state_file))
+}
+
+pub(super) fn grants_overlap(
+    proposed: &[(fs::File, &Path, bool); 4],
+    existing: &[(fs::File, &Path, bool); 4],
+) -> Result<bool> {
+    let table = mounts()?;
+    let backings = |roots: &[(fs::File, &Path, bool); 4]| -> Result<Vec<(&str, PathBuf)>> {
+        roots.iter().map(|(file, path, _)| descriptor_backing(path, file, &table)).collect()
+    };
+    let proposed = backings(proposed)?;
+    let existing = backings(existing)?;
+    Ok(proposed.iter().any(|(device, path)| {
+        existing.iter().any(|(other, occupied)| device == other && super::overlaps(path, occupied))
+    }))
 }
 
 fn check_source(path: &Path, private: &[&Path], mounts: &[Mount]) -> Result<()> {
@@ -125,6 +189,29 @@ pub(super) fn check_git_source(path: &Path, private: &[&Path]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_backing_uses_the_opened_mount_and_checks_both_directions() -> Result<()> {
+        let table = parse(concat!(
+            "1 0 8:1 / / rw - ext4 /dev/a rw\n",
+            "2 1 8:2 / /volume rw - ext4 /dev/b rw\n",
+            "3 2 8:1 /private /volume rw - ext4 /dev/a rw\n",
+        ))?;
+        let allocation = Path::new("/volume/allocations");
+        let state = Path::new("/private/allocations/seat-1/work/controller");
+        assert!(check_allocation_backing(
+            backing_on(allocation, 3, &table)?, backing_on(state, 1, &table)?,
+        ).is_err());
+        assert!(check_allocation_backing(
+            backing_on(state, 1, &table)?, backing_on(allocation, 3, &table)?,
+        ).is_err());
+        check_allocation_backing(backing_on(allocation, 2, &table)?, backing_on(state, 1, &table)?)?;
+        check_allocation_backing(
+            backing_on(allocation, 3, &table)?,
+            backing_on(Path::new("/private/other"), 1, &table)?,
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn system_exposure_rejects_bind_aliases_and_nested_mounts() -> Result<()> {

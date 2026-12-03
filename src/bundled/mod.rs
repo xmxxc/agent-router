@@ -293,6 +293,9 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
             }
         }
         if child.try_wait()?.is_some() || Instant::now() >= end {
+            if let Some(answer) = workstation::launch_result(&store) {
+                return Ok(answer);
+            }
             let mut answer = json!({"result":"uncertain","ticket":ticket});
             if ticket["workstationProtocol"] == 1 {
                 answer["startup"] = json!(workstation::pending_phase(&store));
@@ -446,6 +449,15 @@ pub(crate) fn recover_workstation_create(state: &Path, dispatch: &str, attempt: 
         && store::ordered(&unit, &store)?, "workstation launch evidence names another attempt");
     Ok(workstation::launch_result(&store))
 
+}
+
+pub(crate) fn workstation_execution_clean(state: &Path, ticket: &Value) -> Result<bool> {
+    if ticket["workstationProtocol"] != 1 {
+        return Ok(false);
+    }
+    let (unit, guard) = unit_lock_file(state, field(ticket, "unit")?)?;
+    guard.try_lock_shared()?;
+    Ok(current_store(&unit, ticket)?.proof().is_ok())
 }
 
 pub(crate) fn workstation_unstarted_and_clean(state: &Path, ticket: &Value) -> Result<bool> {

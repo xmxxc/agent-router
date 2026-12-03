@@ -265,37 +265,33 @@ impl<'a> Dispatch<'a> {
         #[cfg(target_os = "linux")]
         let previous = if request.is_some() {
             authorize()?;
-            let previous = assignment::public_record(&records, &dispatch)?;
+            let previous = assignment::workstation_record(&records, &dispatch)?;
             if let Some(prior) = previous.as_ref() {
                 ensure!(prior["workstationRequest"] == json!(request) && prior["publicationDiagnostic"].is_null(),
                     "cannot verify original workstation request {dispatch}");
+                if prior["attempt"] == attempt && workstation::historically_retired(&state, prior)? {
+                    let mut retired = prior.clone();
+                    retired["workstationRetired"] = json!(true);
+                    return Ok(workstation::initial_result(retired, true));
+                }
                 if prior["workstationInitial"].is_object() || prior["attempt"] != attempt
-                    || prior["create"]["result"] == "accepted" || workstation::historically_retired(&state, prior)?
+                    || prior["create"]["result"] == "accepted"
                 {
                     return Ok(workstation::initial_result(prior.clone(), true));
                 }
-                if intent.try_exists()? {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let saved: Value = serde_json::from_reader(OpenOptions::new().read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&intent)?)?;
-                    ensure!(saved == json!({"request":request,"dispatch":dispatch,
-                        "attempt":prior["attempt"],"scope":scope}), "unverified workstation launch intent");
+                if workstation::has_launch_intent(&records, &dispatch, prior)? {
                     if prior["create"]["result"] == "definitely-not-sent" {
                         return Ok(workstation::initial_result(prior.clone(), true));
                     }
                     if let Ok(Some(receipt)) = crate::bundled::recover_workstation_create(&state, &dispatch, &prior["attempt"]) {
                         let _ledger = messages::lock_for_publish(&state)?;
                         authorize()?;
-                        ensure!(assignment::public_record(&records, &dispatch)?.as_ref() == Some(prior),
-                            "workstation request changed during startup recovery");
-                        let mut recovered = prior.clone();
-                        recovered.as_object_mut().context("invalid workstation request")?.remove("createPending");
-                        workstation::bind_create(&mut recovered, receipt);
-                        write_json(&records.join(format!("{dispatch}.json")), &recovered, None)?;
-                        messages::sync_directory(&records)?;
-                        assignment::finish_publication(&records.join(format!("{dispatch}.pending")))?;
+                        let recovered = workstation::publish_recovered(&records, &dispatch, prior, receipt)?;
                         return Ok(workstation::initial_result(recovered, true));
                     }
+                    return Ok(workstation::initial_result(prior.clone(), true));
+                }
+                if prior["create"]["result"] == "uncertain" {
                     return Ok(workstation::initial_result(prior.clone(), true));
                 }
             } else {
@@ -342,10 +338,6 @@ impl<'a> Dispatch<'a> {
             record["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
             write_json(&records.join(format!("{dispatch}.json")), record, None)?;
             messages::sync_directory(&records)?;
-            #[cfg(target_os = "linux")]
-            if request.is_some() {
-                assignment::finish_publication(&records.join(format!("{dispatch}.pending")))?;
-            }
             Ok(())
         };
         #[cfg(target_os = "linux")]
@@ -587,8 +579,9 @@ impl<'a> Dispatch<'a> {
                     category: "workstation_stale",
                     diagnostic: format!("{error:#}"),
                 };
+                // The reservation is already bound. Keep it across a failed
+                // claim so a retry cannot replace the original task.
                 record_preflight(&mut record, &failure)?;
-                assignment::finish_publication(&pending)?;
                 return Ok(workstation::initial_result(record, false));
             }
             (pending, callback)

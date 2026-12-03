@@ -97,10 +97,9 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
     for (source, destination) in grant.system_sources()? {
         sandbox.mount_file(source, &destination, false);
     }
-    for path in [grant.reports(), grant.runtime()] {
-        sandbox.mount(path, path, true)?;
+    for (source, destination, writable) in grant.mount_roots()? {
+        sandbox.mount_file(source, destination, writable);
     }
-    sandbox.mount(grant.cwd(), grant.cwd(), grant.writes_cwd())?;
     if let Some(git) = grant.git_source()?.filter(|_| grant.writes_cwd()) {
         sandbox.mount_file(git, &grant.cwd().join(".git"), false);
     }
@@ -111,7 +110,6 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
         grant.task_binding(Path::new(field(task, "path")?))? == *task,
         "workstation task changed"
     );
-    sandbox.mount(grant.tasks(), grant.tasks(), false)?;
     let exe = std::env::current_exe()?;
     grant.check_binary_path(&exe)?;
     // This procfs file names the running binary, even when its installed
@@ -236,77 +234,84 @@ impl Scan {
     fn system_dirs(&mut self) -> Result<()> {
         use workstation::paths;
         let mut seen = std::collections::HashSet::new();
-        let mut pending = Vec::new();
         for path in workstation::mounts::SYSTEM_DIRS {
             match paths::root(Path::new(path)) {
-                Ok(dir) => pending.push(dir),
+                Ok(dir) => self.system_tree(&dir, &mut seen, 0)?,
                 Err(error)
                     if error
                         .downcast_ref::<io::Error>()
-                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
-                {
-                    ()
-                }
+                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) => (),
                 Err(error) => return Err(error),
             }
         }
-        while let Some(dir) = pending.pop() {
-            if !seen.insert(paths::identity(&dir.metadata()?)) {
-                continue;
-            }
-            for entry in paths::entries(&dir)? {
-                self.entry()?;
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                ensure!(
-                    kind.is_file() || kind.is_dir() || kind.is_symlink(),
-                    "unexpected IPC or device node in system mount"
-                );
-                if kind.is_dir() {
-                    pending.push(paths::child(&dir, Path::new(&entry.file_name()))?);
-                }
+        Ok(())
+    }
+
+    // Keep one pinned directory and iterator per ancestor, independent of
+    // tree width. Match the candidate hash's depth bound.
+    fn system_tree(
+        &mut self,
+        dir: &File,
+        seen: &mut std::collections::HashSet<(u64, u64)>,
+        depth: usize,
+    ) -> Result<()> {
+        use workstation::paths;
+        if !seen.insert(paths::identity(&dir.metadata()?)) {
+            return Ok(());
+        }
+        ensure!(depth <= 64, "system mount is nested too deeply");
+        for entry in paths::entries(dir)? {
+            self.entry()?;
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            ensure!(
+                kind.is_file() || kind.is_dir() || kind.is_symlink(),
+                "unexpected IPC or device node in system mount"
+            );
+            if kind.is_dir() {
+                let child = paths::child(dir, Path::new(&entry.file_name()))?;
+                self.system_tree(&child, seen, depth + 1)?;
             }
         }
         Ok(())
     }
 
     fn tree(&mut self, root: &Path, protected: Option<&Path>, writable: bool) -> Result<()> {
-        self.pinned_tree(workstation::paths::root(root)?, root, protected, writable)
+        self.pinned_tree(&workstation::paths::root(root)?, root, protected, writable, 0)
     }
 
     fn pinned_tree(
         &mut self,
-        fd: File,
-        root: &Path,
+        directory: &File,
+        path: &Path,
         protected: Option<&Path>,
         writable: bool,
+        depth: usize,
     ) -> Result<()> {
         use workstation::paths;
-        let mut directories = vec![(fd, root.to_owned())];
-        while let Some((directory, path)) = directories.pop() {
-            for entry in paths::entries(&directory)? {
-                self.entry()?;
-                let entry = entry?;
-                let name = entry.file_name();
-                let looked_up = path.join(&name);
-                if Some(looked_up.as_path()) == protected || entry.file_type()?.is_symlink() {
-                    continue;
-                }
-                let pinned = paths::child(&directory, Path::new(&name))?;
-                let metadata = pinned.metadata()?;
-                ensure!(
-                    metadata.is_dir() || metadata.is_file(),
-                    "unsupported workstation file type at {}",
-                    looked_up.display()
-                );
-                ensure!(
-                    !writable || !metadata.is_file() || metadata.nlink() == 1,
-                    "writable workstation file has hardlink aliases at {}",
-                    looked_up.display()
-                );
-                if metadata.is_dir() {
-                    directories.push((pinned, looked_up));
-                }
+        ensure!(depth <= 64, "workstation mount is nested too deeply");
+        for entry in paths::entries(directory)? {
+            self.entry()?;
+            let entry = entry?;
+            let name = entry.file_name();
+            let looked_up = path.join(&name);
+            if Some(looked_up.as_path()) == protected || entry.file_type()?.is_symlink() {
+                continue;
+            }
+            let pinned = paths::child(directory, Path::new(&name))?;
+            let metadata = pinned.metadata()?;
+            ensure!(
+                metadata.is_dir() || metadata.is_file(),
+                "unsupported workstation file type at {}",
+                looked_up.display()
+            );
+            ensure!(
+                !writable || !metadata.is_file() || metadata.nlink() == 1,
+                "writable workstation file has hardlink aliases at {}",
+                looked_up.display()
+            );
+            if metadata.is_dir() {
+                self.pinned_tree(&pinned, &looked_up, protected, writable, depth + 1)?;
             }
         }
         Ok(())
@@ -355,7 +360,7 @@ fn verify_mounts(grant: &Grant, task: &Value) -> Result<()> {
         );
     } else if let Some(marker) = marker {
         if marker.metadata()?.is_dir() {
-            scan.pinned_tree(marker, &grant.cwd().join(".git"), None, false)?;
+            scan.pinned_tree(&marker, &grant.cwd().join(".git"), None, false, 0)?;
         }
     }
     if let Some(git) = grant.git_read() {
@@ -410,15 +415,16 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
         "protect workstation stage identity"
     );
     let deadline = Instant::now() + TIMEOUT;
-    if verify_mounts(&grant, &task).is_err() {
-        callback_request("stage-failed", json!("mount_rejected"), deadline)?;
+    if let Err(error) = verify_mounts(&grant, &task) {
+        let errno = error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
+        callback_request("stage-failed", json!({"phase":"mount_rejected","errno":errno}), deadline)?;
         bail!("scoped mount verification failed");
     }
     loop {
         if workstation::check_worker_expiry(&grant).is_err() || Instant::now() >= deadline {
             let _ = callback_request(
                 "stage-failed",
-                json!("authorization_expired"),
+                json!({"phase":"authorization_expired"}),
                 Instant::now() + wire::FRAME,
             );
             bail!("workstation launch was not authorized");
@@ -429,7 +435,7 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
             Err(error) => {
                 let _ = callback_request(
                     "stage-failed",
-                    json!("authorization_rejected"),
+                    json!({"phase":"authorization_rejected"}),
                     Instant::now() + wire::FRAME,
                 );
                 return Err(error);
@@ -443,7 +449,7 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
         Err(error) => {
             callback_request(
                 "stage-failed",
-                json!("codex_exec_failed"),
+                json!({"phase":"codex_exec_failed"}),
                 Instant::now() + wire::FRAME,
             )?;
             return Err(error).context("start scoped Codex");
@@ -593,7 +599,7 @@ impl Callback {
                                             return Ok(json!(true));
                                         }
                                         "stage-failed" => {
-                                            let reason = data["payload"]
+                                            let reason = data["payload"]["phase"]
                                                 .as_str()
                                                 .context("missing startup phase")?;
                                             ensure!(
@@ -611,10 +617,15 @@ impl Callback {
                                                         .is_none(),
                                                 "invalid startup phase"
                                             );
-                                            store.save_signed(
-                                                "codex-unstarted",
-                                                json!({"phase":reason}),
-                                            )?;
+                                            let mut evidence = json!({"phase":reason});
+                                            if reason == "mount_rejected" {
+                                                if let Some(errno) = data["payload"]["errno"].as_u64()
+                                                    .filter(|errno| (1..=4095).contains(errno))
+                                                {
+                                                    evidence["errno"] = json!(errno);
+                                                }
+                                            }
+                                            store.save_signed("codex-unstarted", evidence)?;
                                             return Ok(json!(true));
                                         }
                                         _ => (),
@@ -876,16 +887,22 @@ pub(super) fn launch_result(store: &Store) -> Option<Value> {
                 "cleanup":if store.authorizes_unstarted().ok()? {"confirmed"} else {"unknown"}}),
             )
         }
-        (None, None, None, None)
-            if proof
-                .as_ref()
-                .is_some_and(|proof| proof["state"] == "startup-aborted") =>
-        {
-            Some(
-                json!({"result":"definitely-not-sent","ticket":ticket,"startup":"unstarted",
-                "category":"workstation_startup_rejected","proof":proof,"diagnostic":"startup_aborted_before_authorization",
-                "cleanup":"confirmed"}),
-            )
+        (None, None, None, None) => {
+            let proof = proof?;
+            let phase = match proof["state"].as_str()? {
+                "startup-aborted" => "startup_aborted_before_authorization",
+                // Recheck after reading the proof: a fault can also have
+                // been signed against a ready identity published meanwhile.
+                "faulted" if store.signed_optional("ready").ok()?.is_none()
+                    && store.signed_optional("prepared").ok()?.is_none() =>
+                {
+                    "runtime_failed_before_authorization"
+                }
+                _ => return None,
+            };
+            Some(json!({"result":"definitely-not-sent","ticket":ticket,"startup":"unstarted",
+                "category":"workstation_startup_rejected","proof":proof,"diagnostic":phase,
+                "cleanup":"confirmed"}))
         }
         _ => None,
     }
@@ -894,6 +911,59 @@ pub(super) fn launch_result(store: &Store) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_fault_before_ready_requires_verified_cleanup() -> Result<()> {
+        for managed in [true, false] {
+            check_scoped_pre_ready_fault(managed)?;
+        }
+        Ok(())
+    }
+
+    fn check_scoped_pre_ready_fault(managed: bool) -> Result<()> {
+        let run = std::env::temp_dir().join(format!("wfc-scoped-start-{}", fresh()));
+        fs::create_dir(&run)?;
+        let store = Store {
+            run: run.clone(),
+            ticket: json!({"startupProtocol":u8::from(managed),"workstationProtocol":1}),
+            token: "scoped-start-fixture".into(),
+        };
+        let result = (|| -> Result<()> {
+            let process = json!({"pid":7,"start_ticks":5,"boot":fresh()});
+            let identity = json!({"guardian":process,"service":process,
+                "containment":{"kind":"cgroup-v2","path":"/fixture","device":1,"inode":2}});
+            store.save_signed("starting", identity.clone())?;
+            assert!(launch_result(&store).is_none());
+            store.save_signed("cleanup", json!({
+                "state":"faulted","identity":identity,"proves":"execution-empty",
+            }))?;
+            let receipt = launch_result(&store).context("missing verified pre-ready fault")?;
+            assert_eq!(receipt["result"], "definitely-not-sent");
+            assert_eq!(receipt["cleanup"], "confirmed");
+            assert_eq!(receipt["diagnostic"], "runtime_failed_before_authorization");
+            let mut proposal = identity;
+            proposal["kernel"] = process.clone();
+            proposal["worker"] = process;
+            proposal["kernel_generation"] = json!(fresh());
+            proposal["endpoint"] = json!(42);
+            if managed {
+                store.save_signed("prepared", proposal.clone())?;
+                assert!(launch_result(&store).is_none());
+                fs::remove_file(run.join("cleanup.json"))?;
+                store.commit_ready(&proposal, || Ok(()))?;
+            } else {
+                fs::remove_file(run.join("cleanup.json"))?;
+                store.save_signed("ready", proposal.clone())?;
+            }
+            store.save_signed("cleanup", json!({
+                "state":"faulted","identity":proposal,"proves":"execution-empty",
+            }))?;
+            assert!(launch_result(&store).is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(run)?;
+        result
+    }
 
     #[test]
     fn scoped_ready_remains_unconfirmed_until_the_exec_receipt() -> Result<()> {

@@ -437,12 +437,15 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
     if let Some(error) = &failure {
         let _ = cancel_unconsumed(state, store, spec, &format!("{error:#}"));
     }
+    let durable_result = || {
+        let answer = workstation::launch_result(store)?;
+        File::open(&store.run).and_then(|dir| dir.sync_all()).ok()?;
+        Some(answer)
+    };
     let deadline = Instant::now() + startup_time_remaining(context).unwrap_or_default();
     loop {
-        if let Some(answer) = workstation::launch_result(store) {
-            if File::open(&store.run).and_then(|dir| dir.sync_all()).is_ok() {
-                return Ok(answer);
-            }
+        if let Some(answer) = durable_result() {
+            return Ok(answer);
         }
         if ticket["workstationProtocol"] != 1 || store.signed("ready").is_err()
             || Instant::now() >= deadline || store.proof().is_ok()
@@ -457,12 +460,15 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
         }
     }
     if let Ok(proof) = store.proof() {
-        if proof["state"] == "startup-aborted" {
+        if ticket["workstationProtocol"] != 1 && proof["state"] == "startup-aborted" {
             return Ok(
                 json!({"result":"uncertain","ticket":ticket,"startup":"aborted",
                 "cleanup":"confirmed","proof":proof,"diagnostic":"bundled startup was cancelled before ready"}),
             );
         }
+    }
+    if let Some(answer) = durable_result() {
+        return Ok(answer);
     }
     let mut answer = json!({"result":"uncertain","ticket":ticket,
         "diagnostic":failure.map_or_else(|| "bundled user service exited before ready; inspect the original dispatch".to_owned(),
