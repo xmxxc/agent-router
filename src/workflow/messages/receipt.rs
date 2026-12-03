@@ -10,7 +10,7 @@ use std::{ffi::OsString, path::PathBuf};
 
 pub const ACK_USAGE: &str = "wfc ack MESSAGE [--body BODY] [--owner-token TOKEN]";
 pub const RESOLVE_USAGE: &str =
-    "wfc resolve MESSAGE --actor ACTOR [--source SOURCE] --reason REASON --evidence EVIDENCE --body-hash SHA256 [--outcome received|unsent] [--owner-token TOKEN]";
+    "wfc resolve MESSAGE --actor ACTOR [--source SOURCE] --reason REASON --evidence EVIDENCE --body-hash SHA256 [--outcome received | --outcome unsent --claim-version VERSION] [--owner-token TOKEN]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -139,6 +139,12 @@ pub(super) struct Resolution {
     at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outcome: Option<State>,
+    #[serde(
+        rename = "claimVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    claim_version: Option<u64>,
 }
 
 enum Confirmation<'a> {
@@ -149,6 +155,7 @@ enum Confirmation<'a> {
         claim: Claim,
         body_hash: &'a str,
         outcome: State,
+        claim_version: Option<u64>,
     },
 }
 
@@ -169,24 +176,37 @@ impl<'a> Confirm<'a> {
             )?;
             (Confirmation::Ack { body }, owner_token)
         } else {
-            let [actor, source, reason, evidence, hash, outcome, owner_token] = options(
-                args,
-                [
-                    "--actor",
-                    "--source",
-                    "--reason",
-                    "--evidence",
-                    "--body-hash",
-                    "--outcome",
-                    "--owner-token",
-                ],
-                Some((&mut id, "message id")),
-            )?;
+            let [actor, source, reason, evidence, hash, outcome, claim_version, owner_token] =
+                options(
+                    args,
+                    [
+                        "--actor",
+                        "--source",
+                        "--reason",
+                        "--evidence",
+                        "--body-hash",
+                        "--outcome",
+                        "--claim-version",
+                        "--owner-token",
+                    ],
+                    Some((&mut id, "message id")),
+                )?;
             let required = |value: Option<&'a str>, name| -> Result<String> {
                 Ok(value
                     .filter(|v| !v.trim().is_empty())
                     .context(name)?
                     .to_owned())
+            };
+            let (outcome, claim_version) = match (outcome.unwrap_or("received"), claim_version) {
+                ("received", None) => (State::Received, None),
+                ("received", Some(_)) => bail!("--claim-version requires --outcome unsent"),
+                ("unsent", Some(version)) => {
+                    let version = version.parse::<u64>().context("invalid --claim-version")?;
+                    ensure!(version > 0, "--claim-version must be positive");
+                    (State::Unsent, Some(version))
+                }
+                ("unsent", None) => bail!("--outcome unsent requires --claim-version"),
+                _ => bail!("resolve outcome must be received or unsent"),
             };
             (
                 Confirmation::Resolve {
@@ -197,11 +217,8 @@ impl<'a> Confirm<'a> {
                         evidence: required(evidence, "missing evidence")?,
                     },
                     body_hash: hash.context("missing --body-hash")?,
-                    outcome: match outcome.unwrap_or("received") {
-                        "received" => State::Received,
-                        "unsent" => State::Unsent,
-                        _ => bail!("resolve outcome must be received or unsent"),
-                    },
+                    outcome,
+                    claim_version,
                 },
                 owner_token,
             )
@@ -305,16 +322,21 @@ impl Confirmation<'_> {
                 claim,
                 body_hash,
                 outcome,
+                claim_version,
             } => {
                 let matches_body = message.matches_hash(body_hash);
                 let outcome_field = (outcome == State::Unsent).then_some(outcome);
                 if matches_body
                     && (message.delivery.state == outcome
                         || outcome == State::Received && message.delivery.state == State::Processed)
-                    && message
-                        .resolution
-                        .as_ref()
-                        .is_some_and(|r| r.claim == claim && r.outcome == outcome_field)
+                    && claim_version.is_none_or(|version| {
+                        version.checked_add(1) == Some(message.delivery.status_version)
+                    })
+                    && message.resolution.as_ref().is_some_and(|r| {
+                        r.claim == claim
+                            && r.outcome == outcome_field
+                            && r.claim_version == claim_version
+                    })
                 {
                     return Ok(true);
                 }
@@ -326,12 +348,17 @@ impl Confirmation<'_> {
                     "resolve requires unknown"
                 );
                 ensure!(matches_body, "body hash does not match the stored receipt");
+                ensure!(
+                    claim_version.is_none_or(|version| version == message.delivery.status_version),
+                    "claim version changed; verify the current attempt before resolving"
+                );
                 message.advance_delivery(outcome)?;
                 message.body_hash = Some(body_hash.to_owned());
                 message.resolution = Some(Resolution {
                     claim,
                     at: timestamp(),
                     outcome: outcome_field,
+                    claim_version,
                 });
             }
         }

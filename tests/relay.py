@@ -203,13 +203,55 @@ sys.exit(1 if mode else 0)
             digest = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             resolve = ("resolve", mid, "--actor", "reviewer", "--reason", "verified non-delivery",
                        "--evidence", "controlled original owner transcript", "--body-hash", digest,
-                       "--outcome", "unsent")
+                       "--outcome", "unsent", "--claim-version", str(row["statusVersion"]))
             self.assertEqual(self.data(*resolve)["state"], "unsent")
             self.assertTrue(self.data(*resolve)["duplicate"])
             self.assertEqual(self.status_message(receipt)["messageId"], mid)
             peer.mode = "idle"
             self.cli(*args)
             self.assertEqual(self.data("ack", mid)["state"], "processed")
+
+    def test_unsent_resolution_cannot_release_a_new_claim(self):
+        receipt = self.publish("reviewed")
+        mid = receipt["messageId"]
+        owner = self.data("owner", "acquire", "--scope", "reviewed")
+        auth = {"WFC_CONTROLLER_TOKEN": owner["token"]}
+        args = ("relay", "--codex", "--queue", "--scope", "reviewed", "--for", ".45")
+        self.cli(*args, **auth, OUTCOME="error")
+        first = self.status_message(receipt)
+        self.assertEqual(first["state"], "unknown")
+        body = {k: first[k] for k in ("attempt", "head", "dirty", "report", "role", "round", "scope")}
+        digest = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        resolve = ("resolve", mid, "--actor", "reviewer", "--reason", "checked first submission",
+                   "--evidence", "first claim absent from original controller", "--body-hash", digest,
+                   "--outcome", "unsent")
+        self.assertIn("--claim-version", self.cli(*resolve, code=2, stderr=True, **auth))
+        first_release = (*resolve, "--claim-version", str(first["relayClaim"]["version"]))
+        self.cli(*first_release, code=1, WFC_CONTROLLER_TOKEN="wrong")
+        result = self.data(*first_release, **auth)
+        self.assertEqual((result["messageId"], result["state"]), (mid, "unsent"))
+        self.assertEqual(result["resolution"]["claimVersion"], first["statusVersion"])
+        self.assertEqual(self.data(*first_release, **auth), dict(result, duplicate=True))
+
+        self.cli(*args, **auth, OUTCOME="error")
+        second = self.status_message(receipt)
+        self.assertEqual((second["messageId"], second["state"]), (mid, "unknown"))
+        self.assertGreater(second["statusVersion"], first["statusVersion"])
+        self.assertNotEqual(first["relayClaim"]["clientId"], second["relayClaim"]["clientId"])
+        self.assertIn("claim version changed", self.cli(*first_release, code=1, stderr=True, **auth))
+        self.assertEqual(self.status_message(receipt), second)
+        self.cli(*args, **auth)
+        self.assertEqual(self.status_message(receipt), second)
+        self.assertEqual(len(self.calls()), 2)
+
+        # A deliberate disposition using newly verified evidence can release it.
+        latest_release = (*resolve, "--claim-version", str(second["statusVersion"]))
+        result = self.data(*latest_release, **auth)
+        self.assertEqual((result["messageId"], result["state"], result["duplicate"]), (mid, "unsent", False))
+        self.assertEqual(self.data(*latest_release, **auth), dict(result, duplicate=True))
+        self.cli(*args, **auth)
+        self.assertEqual(self.status_message(receipt)["state"], "received")
+        self.assertEqual(len(self.calls()), 3)
 
     def test_new_owner_cannot_skip_unresolved_queue_claim(self):
         original = self.publish("held")

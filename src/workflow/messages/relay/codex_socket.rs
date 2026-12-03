@@ -2,6 +2,8 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use socket2::{Domain, SockAddr, Socket, Type};
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -16,23 +18,25 @@ pub(super) struct Connection(WebSocket<BoundedSocket>);
 
 impl Connection {
     pub(super) fn connect(path: &Path, deadline: Instant) -> Result<Self> {
-        let file = fs::symlink_metadata(path)
-            .with_context(|| format!("open Codex control socket {}", path.display()))?;
-        ensure!(
-            !file.file_type().is_symlink(),
-            "Codex control socket is a symlink"
-        );
         #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let endpoint = linux_socket_path(path, || {
+            let temporary_root = fs::canonicalize("/tmp")?;
+            let uid = unsafe { libc::geteuid() };
+            Ok(temporary_root.join(format!("codex-daemon-{uid}")))
+        })?;
+        #[cfg(windows)]
+        let endpoint = {
+            let file = fs::symlink_metadata(path)
+                .with_context(|| format!("open Codex control socket {}", path.display()))?;
             ensure!(
-                file.file_type().is_socket() && file.uid() == unsafe { libc::geteuid() },
-                "Codex control socket must belong to the current user"
+                !file.file_type().is_symlink(),
+                "Codex control socket is a symlink"
             );
-        }
+            path.to_owned()
+        };
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket
-            .connect_timeout(&SockAddr::unix(path)?, time_left(deadline)?)
+            .connect_timeout(&SockAddr::unix(endpoint)?, time_left(deadline)?)
             .with_context(|| format!("connect Codex control socket {}", path.display()))?;
         #[cfg(target_os = "linux")]
         verify_peer(&socket)?;
@@ -75,6 +79,67 @@ impl Connection {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_socket_path(
+    path: &Path,
+    daemon_directory: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt},
+    };
+
+    let entry = fs::symlink_metadata(path)
+        .with_context(|| format!("open Codex control socket {}", path.display()))?;
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        entry.uid() == uid,
+        "Codex control socket path belongs to another user"
+    );
+
+    if !entry.file_type().is_symlink() {
+        ensure!(
+            entry.file_type().is_socket(),
+            "Codex control path must be a socket"
+        );
+        return Ok(path.to_owned());
+    }
+
+    // Match Codex 0.172's rendezvous path derivation. Connect by the verified
+    // physical path to avoid following the alias again and to support long names.
+    let directory = daemon_directory()?;
+    let parent = fs::canonicalize(path.parent().context("Codex control path has no parent")?)?;
+    let name = path
+        .file_name()
+        .context("Codex control path has no file name")?;
+    let parent_meta = fs::metadata(&parent)?;
+    ensure!(
+        parent_meta.is_dir()
+            && (parent_meta.uid() == uid || parent_meta.uid() == 0)
+            && (parent_meta.mode() & 0o022 == 0 || parent_meta.mode() & 0o1000 != 0),
+        "Codex socket alias has an unsafe parent directory"
+    );
+    let hash = Sha256::digest(parent.join(name).as_os_str().as_bytes());
+    let endpoint = directory.join(format!("{hash:x}"));
+    ensure!(
+        fs::read_link(path)? == endpoint,
+        "Codex socket link is not its native rendezvous alias"
+    );
+    let private_dir =
+        fs::symlink_metadata(&directory).context("open Codex private socket directory")?;
+    ensure!(
+        private_dir.is_dir() && private_dir.uid() == uid && private_dir.mode() & 0o777 == 0o700,
+        "Codex socket alias requires a current-user private directory"
+    );
+    let socket = fs::symlink_metadata(&endpoint).context("open Codex rendezvous socket")?;
+    ensure!(
+        socket.file_type().is_socket() && socket.uid() == uid && socket.mode() & 0o777 == 0o600,
+        "Codex socket alias must point to a current-user private socket"
+    );
+    Ok(endpoint)
 }
 
 #[cfg(target_os = "linux")]
@@ -155,4 +220,57 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
     }
     // Winsock converts durations to whole milliseconds.
     Ok(left.max(Duration::from_millis(1)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{symlink, DirBuilderExt, PermissionsExt},
+    };
+
+    #[test]
+    fn rejects_non_native_aliases_and_non_socket_targets() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("wfc-codex-socket-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = (|| -> Result<()> {
+            let alias = root.join("control.sock");
+            let private = root.join("codex-daemon-private");
+            fs::DirBuilder::new().mode(0o700).create(&private)?;
+            let resolve = || {
+                linux_socket_path(&alias, || Ok(private.clone()))
+                    .unwrap_err()
+                    .to_string()
+            };
+
+            fs::write(&alias, "not a socket")?;
+            assert!(resolve().contains("path must be a socket"));
+            fs::remove_file(&alias)?;
+            symlink(private.join("arbitrary"), &alias)?;
+            assert!(resolve().contains("not its native rendezvous alias"));
+
+            let rendezvous = fs::canonicalize(&root)?.join("control.sock");
+            let endpoint = private.join(format!(
+                "{:x}",
+                Sha256::digest(rendezvous.as_os_str().as_bytes())
+            ));
+            fs::remove_file(&alias)?;
+            symlink(&endpoint, &alias)?;
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o755))?;
+            assert!(resolve().contains("current-user private directory"));
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+            assert!(resolve().contains("open Codex rendezvous socket"));
+            fs::write(&endpoint, "not a socket")?;
+            fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))?;
+            assert!(resolve().contains("private socket"));
+            fs::remove_file(&endpoint)?;
+            symlink(private.join("next-link"), &endpoint)?;
+            assert!(resolve().contains("private socket"));
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
 }

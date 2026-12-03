@@ -268,7 +268,7 @@ Linux 和 Windows 默认通过本地控制套接字上的 WebSocket 连接已持
 
 正在运行的线程使用 `turn/steer` 向当前轮交付，空闲时用 `turn/start` 在原线程开启一轮。Codex 在该轮允许接收输入时将消息写入历史。relay 记录接口接受和原线程读回，读回之后回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后才变为 `processed`。收到「等待读回」的 ACK 诊断时，可在账本显示 `received` 后重试同一个原号。可确认的未提交使原号恢复为 `unsent`。忙转闲或换轮导致原生接口拒绝时，relay 会重新核对目标和 owner，最多再提交一次。
 
-无法确认的投递保留为 `unknown`。账本保留原 scope、目标、通道、批次和认领版本。同一 scope 向同一 Codex 线程发送前须先核对原目标，重启、换 owner 和换用 `--queue` 都遵循这一顺序。不同 scope 或目标的直投可独立推进。仅观察到原线程历史中的完整原文，或观察到显式队列中的同一提交，才可自动确认。需要人工处置时，依据原目标证据使用 `resolve`。确认未提交时，在原 relay 停止后用 `wfc resolve MESSAGE --outcome unsent`，并提供原正文哈希和证据。下一次领取使用同一个 `messageId`。早期账本的未知回执可能缺少目标记录，该 scope 需人工核对。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者设置期限。
+无法确认的投递保留为 `unknown`。账本保留原 scope、目标、通道、批次和认领版本。同一 scope 向同一 Codex 线程发送前须先核对原目标，重启、换 owner 和换用 `--queue` 都遵循这一顺序。不同 scope 或目标的直投可独立推进。仅观察到原线程历史中的完整原文，或观察到显式队列中的同一提交，才可自动确认。需要人工处置时，依据原目标证据使用 `resolve`。确认未提交时，在原 relay 停止后用 `wfc resolve MESSAGE --outcome unsent --claim-version VERSION`，并提供原正文哈希和证据。VERSION 取自核对时未知回执的 `statusVersion`。再次认领会保留 `messageId` 并分配新版本，需要为新版本单独核对证据。早期账本的未知回执可能缺少目标记录，该 scope 需人工核对。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者设置期限。
 
 指定 `--queue` 后，relay 使用 `codex queue --thread … --message … --resume`。忙碌的 Codex 聊天会等到后续轮次再处理队列。队列确认即记为 `received`，聊天仍需按原号确认 `processed`。队列程序启动失败会恢复为 `unsent`，下次轮询可重试。队列明确报告找不到目标时恢复为 `unsent` 并退出。超时或其他不明结果保留 `unknown`。
 
