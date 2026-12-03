@@ -270,9 +270,9 @@ impl<'a> Request<'a> {
             {
                 let evidence = json!(messages::CONTINUED_INPUT_CALLBACK);
                 event["inputEvidence"] = evidence.clone();
-                receipt = Some((inbox.publish_worker_input(&current, &event)?, evidence));
+                receipt = Some((inbox.publish_worker_input(&current, &event)?, evidence, event.get("viewportRestore").cloned()));
             }
-            let (id, evidence) = receipt
+            let (id, evidence, viewport_restore) = receipt
                 .context("input is pending or uncertain; verify the prior input before retrying")?;
             if event["result"] == "accepted" && assignment::input_unresolved(&current) {
                 return Ok(input_response(self.dispatch, &event, true));
@@ -287,6 +287,9 @@ impl<'a> Request<'a> {
                 let event_fields = event.as_object_mut().context("invalid input audit")?;
                 event_fields.remove("diagnostic");
                 event_fields.remove("inputResult");
+                if let Some(restore) = viewport_restore {
+                    event_fields.insert("viewportRestore".into(), restore);
+                }
                 current["audit"][index] = event.clone();
                 current
                     .as_object_mut()
@@ -567,6 +570,14 @@ impl<'a> Request<'a> {
         if let Some(evidence) = answer.get("inputEvidence") {
             event["inputEvidence"] = evidence.clone();
         }
+        if let Some(restore) = answer.get("viewportRestore") {
+            event["viewportRestore"] = restore.clone();
+            if outcome != "accepted" {
+                if let Some(diagnostic) = restore["diagnostic"].as_str() {
+                    event["diagnostic"] = json!(format!("{}. {diagnostic}", event["diagnostic"].as_str().unwrap_or_default()));
+                }
+            }
+        }
         // Keep the unresolved claim while the paste may still occupy the PTY.
         let enter_not_sent = answer["result"] == backend::BUNDLED_ENTER_NOT_SENT;
         if enter_not_sent {
@@ -657,6 +668,9 @@ fn input_response(dispatch: &str, event: &Value, duplicate: bool) -> Value {
     result[action] = json!(dispatch);
     if duplicate {
         result["duplicate"] = json!(true);
+    }
+    if let Some(restore) = event.get("viewportRestore") {
+        result["viewportRestore"] = restore.clone();
     }
     result
 }

@@ -25,6 +25,7 @@ enum Event {
 const EVENT_CAPACITY: usize = 64;
 const WRITE_CAPACITY: usize = 32;
 const INPUT_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_VIEWPORT_DIMENSION: u16 = 1000;
 
 struct WriteRequest {
     bytes: Vec<u8>,
@@ -134,7 +135,8 @@ fn size(v: &Value) -> Result<(u16, u16)> {
     let cols = u16::try_from(v["cols"].as_u64().context("missing cols")?)?;
     let rows = u16::try_from(v["rows"].as_u64().context("missing rows")?)?;
     ensure!(
-        (1..=1000).contains(&cols) && (1..=1000).contains(&rows),
+        (1..=MAX_VIEWPORT_DIMENSION).contains(&cols)
+            && (1..=MAX_VIEWPORT_DIMENSION).contains(&rows),
         "invalid size"
     );
     Ok((cols, rows))

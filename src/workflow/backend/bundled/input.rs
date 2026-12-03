@@ -7,6 +7,12 @@ use std::{path::Path, thread::sleep, time::Duration};
 use wfc_herdr::{classify_reply_capture, matches_single_line_draft, reply_input_paused, ReplyBox};
 
 const CODEX_PASTE_SETTLE: Duration = Duration::from_millis(500);
+const ENTER_ATTEMPTS: u32 = 5;
+const REDRAW_SETTLE: Duration = Duration::from_millis(120);
+// Codex reserves the two-cell prompt prefix and at least one right margin cell.
+const CODEX_INPUT_MARGIN: usize = 3;
+// Codex 0.172 replaces larger bracketed pastes with a summary in the editor.
+const CODEX_VISIBLE_PASTE_CHARS: usize = 1000;
 pub(in crate::workflow) const APPENDED_USER_ENTRY: &str = "bundled-appended-user-entry";
 pub(in crate::workflow) const ENTER_NOT_SENT: &str = "enter-not-sent";
 
@@ -248,7 +254,32 @@ fn enter_not_sent(diagnostic: impl Into<String>) -> Value {
     json!({"result": ENTER_NOT_SENT, "diagnostic": diagnostic.into()})
 }
 
-fn send_enter(
+fn verification_columns(text: &str, operation: &str) -> Result<u64> {
+    ensure!(
+        text.chars().take(CODEX_VISIBLE_PASTE_CHARS + 1).count() <= CODEX_VISIBLE_PASTE_CHARS,
+        "bundled {operation} exceeds the Codex paste preview limit ({CODEX_VISIBLE_PASTE_CHARS} characters)"
+    );
+    let max_cols = usize::from(crate::kernel::MAX_VIEWPORT_DIMENSION);
+    let text_cols = ghostty_vt::display_width(text);
+    ensure!(
+        text_cols.saturating_add(CODEX_INPUT_MARGIN) <= max_cols,
+        "bundled {operation} exceeds the widest verifiable Codex input line ({max_cols} columns with the prompt and margin)"
+    );
+    Ok(text_cols.max(text.len()).saturating_add(8).min(max_cols) as u64)
+}
+
+fn same_transcript(old: &str, new: &str, reply: bool) -> bool {
+    let Some((old, new)) = history(old).zip(history(new)) else {
+        return false;
+    };
+    // A repaint can restore or drop leading rows. Keep the known conversation
+    // tail so a matching draft in a different transcript cannot be sent.
+    old == new
+        || added_history(&old, &new, reply).is_some_and(<[_]>::is_empty)
+        || added_history(&new, &old, reply).is_some_and(<[_]>::is_empty)
+}
+
+fn send_enter_once(
     session: &InputSession,
     draft: &Composer,
     check_write: &impl Fn() -> Result<()>,
@@ -263,6 +294,9 @@ fn send_enter(
         }
         answer => answer?,
     };
+    if may_have_written && answer["category"] == "viewport_changed" {
+        return Ok(answer);
+    }
     if !may_have_written || answer["result"] == "refused" {
         return Ok(enter_not_sent(
             answer["diagnostic"]
@@ -277,10 +311,104 @@ fn send_enter(
     Ok(answer)
 }
 
+fn retry_guarded_enter(
+    mut draft: Composer,
+    entry: &Entry<'_>,
+    mut refresh: impl FnMut() -> Result<Composer>,
+    mut send: impl FnMut(&Composer) -> Result<Value>,
+) -> Result<(Value, Composer)> {
+    for attempt in 1..=ENTER_ATTEMPTS {
+        let answer = send(&draft)?;
+        if answer["category"] != "viewport_changed" {
+            return Ok((answer, draft));
+        }
+        ensure!(
+            answer["result"] == "refused" && answer["last_input"] == draft.sequence,
+            "bundled viewport refusal did not match the input sequence"
+        );
+        if attempt == ENTER_ATTEMPTS {
+            break;
+        }
+        // Only the authenticated zero-write refusal from InputSession reaches
+        // this path. Allow an application redraw to finish before rereading.
+        sleep(REDRAW_SETTLE * attempt);
+        let fresh = match refresh() {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                return Ok((
+                    enter_not_sent(format!("could not recheck Codex draft: {error:#}")),
+                    draft,
+                ))
+            }
+        };
+        if fresh.sequence != draft.sequence
+            || fresh.dimensions != draft.dimensions
+            || fresh.viewport["resize"] != draft.viewport["resize"]
+            || reply_input_paused(&draft.visible, &fresh.visible)
+            || !matches!(&fresh.composer, ReplyBox::Draft(Some(text)) if matches_single_line_draft(text, entry.text))
+            || !same_transcript(&draft.visible, &fresh.visible, entry.reply)
+        {
+            return Ok((
+                enter_not_sent(format!(
+                    "Codex {} draft or viewport changed before Enter could be retried",
+                    entry.operation
+                )),
+                draft,
+            ));
+        }
+        draft = fresh;
+    }
+    Ok((
+        enter_not_sent("bundled viewport kept changing before Enter could be written"),
+        draft,
+    ))
+}
+
+fn send_enter(
+    session: &InputSession,
+    draft: Composer,
+    entry: &Entry<'_>,
+    begin: &mut impl FnMut(bool) -> Result<()>,
+    check_write: &impl Fn() -> Result<()>,
+) -> Result<(Value, Composer)> {
+    retry_guarded_enter(
+        draft,
+        entry,
+        || {
+            begin(false)?;
+            check_write()?;
+            observe(session)
+        },
+        |draft| send_enter_once(session, draft, check_write),
+    )
+}
+
+fn viewport_restoration(
+    session: &InputSession,
+    (cols, rows): (u64, u64),
+    error: &anyhow::Error,
+    sent: bool,
+) -> Value {
+    let mut result = json!({
+        "result": if sent { "unconfirmed" } else { "not-restored" },
+        "expected": {"cols":cols,"rows":rows},
+        "diagnostic":format!("could not restore the viewport: {error:#}")
+    });
+    if error.is::<ControllerError>() {
+        result["authorization"] = json!("lost");
+    }
+    if let Ok(snapshot) = session.read() {
+        let view = &snapshot["data"];
+        result["observed"] = json!({"cols":view["cols"],"rows":view["rows"]});
+    }
+    result
+}
+
 fn enter_wrapped(
     session: &InputSession,
     draft: &Composer,
     entry: &Entry<'_>,
+    verification_cols: u64,
     original_history: &[&str],
     begin: &mut impl FnMut(bool) -> Result<()>,
     check_write: &impl Fn() -> Result<()>,
@@ -288,17 +416,31 @@ fn enter_wrapped(
     // The same visual rows can encode a word split or a missing space. Verify
     // the original bytes in one visual row and bind Enter to that exact frame.
     let (cols, rows) = draft.dimensions;
-    let verification_cols = (entry.text.len().saturating_add(8).min(1000)) as u64;
     if verification_cols <= cols {
         return Ok((
             enter_not_sent("Codex wrapped draft requires a wider verification viewport"),
             false,
         ));
     }
+    let (wide, resize_sent) = session.resize(verification_cols, rows, check_write);
+    if let Err(error) = &wide {
+        if !resize_sent
+            || session.read().is_ok_and(|answer| {
+                let view = &answer["data"];
+                view["cols"] == cols
+                    && view["rows"] == rows
+                    && view["viewportRevision"]["resize"] == draft.viewport["resize"]
+            })
+        {
+            return Ok((enter_not_sent(format!("{error:#}")), false));
+        }
+    }
     let verify = || -> Result<Composer> {
-        session.resize(verification_cols, rows, check_write)?;
+        wide?;
+        // Codex debounces transcript reflow after a width change. Give the
+        // wider layout time to settle before selecting the first guarded frame.
+        sleep(REDRAW_SETTLE);
         for _ in 0..10 {
-            sleep(Duration::from_millis(50));
             let shown = observe(session)?;
             ensure!(
                 shown.sequence == draft.sequence,
@@ -310,6 +452,7 @@ fn enter_wrapped(
             {
                 return Ok(shown);
             }
+            sleep(Duration::from_millis(50));
         }
         bail!("Codex did not show the exact single-line draft in the verification viewport")
     };
@@ -319,36 +462,31 @@ fn enter_wrapped(
         Ok(shown)
     }) {
         Ok(shown) => {
-            let result = send_enter(session, &shown, check_write);
+            let result = send_enter(session, shown, entry, begin, check_write);
             // Codex can re-emit scrollback when restoring the original width.
             // Confirm at one width when there is enough history and resizing
             // could not have hidden a matching old visible entry.
-            confirmed = result.as_ref().is_ok_and(|answer| {
+            confirmed = result.as_ref().is_ok_and(|(answer, shown)| {
                 answer["result"] == "accepted"
                     && !clipped_old_entry(original_history, entry.text)
                     && !(0..original_history.len()).any(|start| {
                         complete_user_entry(&original_history[start..], entry.text).is_some()
                     })
                     && history(&shown.visible).is_some_and(|rows| has_distinct_history(&rows))
-                    && entry.confirm(session, &shown, answer).is_ok()
+                    && entry.confirm(session, shown, answer).is_ok()
             });
-            result
+            result.map(|(answer, _)| answer)
         }
         Err(error) => Ok(enter_not_sent(format!("{error:#}"))),
     };
-    if let Err(error) = session.resize(cols, rows, check_write) {
-        if let Ok(answer) = &entered {
-            if answer["result"] == ENTER_NOT_SENT {
-                return Ok((
-                    enter_not_sent(format!(
-                        "{}. Could not restore the viewport: {error:#}",
-                        answer["diagnostic"]
-                    )),
-                    false,
-                ));
-            }
-        }
-        return Err(error).context("could not restore the viewport after checking the Codex draft");
+    let (restored, restore_sent) = session.resize(cols, rows, check_write);
+    if let Err(error) = restored {
+        let mut answer = entered.unwrap_or_else(
+            |error| json!({"result":"uncertain", "diagnostic":format!("{error:#}")}),
+        );
+        answer["viewportRestore"] =
+            viewport_restoration(session, (cols, rows), &error, restore_sent);
+        return Ok((answer, confirmed));
     }
     entered.map(|answer| (answer, confirmed))
 }
@@ -455,6 +593,7 @@ fn submit(
         !text.is_empty() && !text.chars().any(char::is_control),
         "invalid bundled {operation} text"
     );
+    let verification_cols = verification_columns(text, operation)?;
     let create = &row["create"];
     let ticket = registered_ticket(row)?;
     ensure!(
@@ -559,22 +698,141 @@ fn submit(
         )));
     }
     let (entered, confirmed) = if matches!(draft.composer, ReplyBox::WrappedDraft(_)) {
-        enter_wrapped(&session, &draft, &entry, &baseline, begin, &check_write)?
+        enter_wrapped(
+            &session,
+            &draft,
+            &entry,
+            verification_cols,
+            &baseline,
+            begin,
+            &check_write,
+        )?
     } else {
-        (send_enter(&session, &draft, &check_write)?, false)
+        let (answer, _) = send_enter(&session, draft, &entry, begin, &check_write)?;
+        (answer, false)
     };
     if entered["result"] != "accepted" {
         return Ok(entered);
     }
-    if !confirmed {
-        entry.confirm(&session, &before, &entered)?;
+    let mut result = if confirmed {
+        json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY})
+    } else {
+        match entry.confirm(&session, &before, &entered) {
+            Ok(()) => json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY}),
+            Err(error) if entered.get("viewportRestore").is_some() => {
+                json!({"result":"uncertain","diagnostic":format!("{error:#}")})
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if let Some(restore) = entered.get("viewportRestore") {
+        result["viewportRestore"] = restore.clone();
     }
-    Ok(json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY}))
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::complete_user_entry;
+    use super::{
+        complete_user_entry, retry_guarded_enter, Composer, Entry, ReplyBox, ENTER_NOT_SENT,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn preflight_counts_display_cells_and_the_codex_margin() -> anyhow::Result<()> {
+        let max = usize::from(crate::kernel::MAX_VIEWPORT_DIMENSION);
+        assert_eq!(
+            super::verification_columns(&"a".repeat(max - 3), "nudge")?,
+            max as u64
+        );
+        assert!(super::verification_columns(&"a".repeat(max - 2), "nudge").is_err());
+        assert_eq!(
+            super::verification_columns(&"界".repeat(480), "nudge")?,
+            max as u64
+        );
+        assert!(super::verification_columns(&"界".repeat(500), "nudge").is_err());
+        assert!(
+            super::verification_columns(&"e\u{301}".repeat(501), "nudge")
+                .unwrap_err()
+                .to_string()
+                .contains("paste preview limit")
+        );
+        Ok(())
+    }
+
+    fn drawn(text: &str, output: u64) -> Composer {
+        Composer {
+            visible: format!("• prior history\n\n› {text}\n\n  model · fixture"),
+            composer: ReplyBox::Draft(Some(text.into())),
+            sequence: 7,
+            dimensions: (64, 22),
+            viewport: json!({"output":output,"resize":1}),
+        }
+    }
+
+    #[test]
+    fn only_a_verified_zero_write_refusal_can_retry_enter() -> anyhow::Result<()> {
+        let entry = Entry {
+            operation: "continue",
+            text: "alpha beta",
+            reply: false,
+        };
+        for (fresh, success) in [("alpha beta", true), ("alphabeta", false)] {
+            let mut revisions = Vec::new();
+            let (answer, _) = retry_guarded_enter(
+                drawn(entry.text, 11),
+                &entry,
+                || Ok(drawn(fresh, 12)),
+                |draft| {
+                    let output = draft.viewport["output"].as_u64().unwrap();
+                    revisions.push(output);
+                    Ok(if output == 11 {
+                        json!({"result":"refused","category":"viewport_changed","last_input":7})
+                    } else {
+                        json!({"result":"accepted","last_input":8})
+                    })
+                },
+            )?;
+            assert_eq!(
+                answer["result"],
+                if success { "accepted" } else { ENTER_NOT_SENT }
+            );
+            assert_eq!(revisions, if success { vec![11, 12] } else { vec![11] });
+        }
+        let (answer, _) = retry_guarded_enter(
+            drawn(entry.text, 11),
+            &entry,
+            || panic!("an uncertain write must not refresh for another Enter"),
+            |_| Ok(json!({"result":"uncertain"})),
+        )?;
+        assert_eq!(answer["result"], "uncertain");
+        assert!(retry_guarded_enter(
+            drawn(entry.text, 11),
+            &entry,
+            || panic!("an unproven refusal must not refresh for another Enter"),
+            |_| Ok(json!({"result":"refused","category":"viewport_changed","last_input":8})),
+        )
+        .is_err());
+        let mut writes = 0;
+        let (answer, _) = retry_guarded_enter(
+            drawn(entry.text, 11),
+            &entry,
+            || {
+                let mut changed = drawn(entry.text, 12);
+                changed.visible = changed
+                    .visible
+                    .replace("prior history", "different conversation");
+                Ok(changed)
+            },
+            |_| {
+                writes += 1;
+                Ok(json!({"result":"refused","category":"viewport_changed","last_input":7}))
+            },
+        )?;
+        assert_eq!(answer["result"], ENTER_NOT_SENT);
+        assert_eq!(writes, 1);
+        Ok(())
+    }
 
     fn appended_user_entry(before: &[&str], after: &[&str], text: &str) -> Option<()> {
         super::appended_user_entry(before, after, text, false)

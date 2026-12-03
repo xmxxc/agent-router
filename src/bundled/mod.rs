@@ -593,6 +593,7 @@ impl InputSession {
     }
 
     pub(crate) fn read(&self) -> Result<Value> {
+        ensure!(store::process_state(&self.ready["worker"]) == "alive", "bundled worker identity is no longer live");
         let (answer, _) = rpc(
             &self.store,
             &self.ready,
@@ -610,14 +611,15 @@ impl InputSession {
         Ok(answer)
     }
 
+    /// The second field indicates that the resize request may have left the client.
     pub(crate) fn resize(
         &self,
         cols: u64,
         rows: u64,
         check_write: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> (Result<()>, bool) {
         let mut authorization = Ok(());
-        let (answer, _) = rpc_before_send(
+        let (answer, sent) = rpc_before_send(
             &self.store,
             &self.ready,
             &json!({"op":"resize","ticket":self.store.ticket,"cols":cols,"rows":rows}),
@@ -626,12 +628,14 @@ impl InputSession {
                 authorization.is_ok()
             },
         );
-        authorization?;
-        ensure!(
-            answer["result"] == "accepted" && answer["data"]["cols"] == cols && answer["data"]["rows"] == rows,
-            "bundled runtime did not confirm the verification viewport resize"
-        );
-        Ok(())
+        let outcome = authorization.and_then(|()| {
+            ensure!(
+                answer["result"] == "accepted" && answer["data"]["cols"] == cols && answer["data"]["rows"] == rows,
+                "bundled runtime did not confirm the viewport resize"
+            );
+            Ok(())
+        });
+        (outcome, sent)
     }
 
     /// The second field says whether the operation frame may have left the client.
@@ -679,13 +683,18 @@ impl InputSession {
             && viewport.is_none_or(|revision| &reply["data"]["viewportRevision"] == revision)
         {
             reply
-        } else if reply["result"] == "refused" {
-            let diagnostic = if reply["category"] == "viewport_changed" && reply["last_input"] == prior {
-                "bundled viewport changed before the PTY write"
+        } else if reply["result"] == "refused" && reply["category"] == "viewport_changed" {
+            // The authenticated runtime emits this category only after the
+            // kernel refused without writing. Keep the proof only if the
+            // runtime still reports the exact sequence before this Enter.
+            if viewport.is_some() && text == "\r" && reply["last_input"] == prior {
+                json!({"result":"refused","category":"viewport_changed","last_input":prior,
+                       "diagnostic":"bundled viewport changed before the PTY write"})
             } else {
-                "bundled runtime refused the input sequence"
-            };
-            json!({"result":"refused","diagnostic":diagnostic})
+                json!({"result":"uncertain","diagnostic":"bundled viewport refusal did not match the input sequence"})
+            }
+        } else if reply["result"] == "refused" {
+            json!({"result":"refused","diagnostic":"bundled runtime refused the input sequence"})
         } else {
             json!({"result":"uncertain","diagnostic":"bundled runtime did not confirm the input frame"})
         };

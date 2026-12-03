@@ -17,6 +17,22 @@ pub const TERM: &str = "xterm-256color";
 
 pub use bindings as ffi;
 
+/// Measure display cells for printable text using the terminal's grapheme rules.
+pub fn display_width(text: &str) -> usize {
+    let codepoints: Vec<u32> = text.chars().map(u32::from).collect();
+    let mut rest = codepoints.as_slice();
+    let mut cells = 0;
+    while !rest.is_empty() {
+        let mut width = 0;
+        // The nonempty slice and the output byte live through this call.
+        let consumed =
+            unsafe { ffi::ghostty_unicode_grapheme_width(rest.as_ptr(), rest.len(), &mut width) };
+        cells += usize::from(width);
+        rest = &rest[consumed..];
+    }
+    cells
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(ffi::GhosttyResult);
 

@@ -287,6 +287,7 @@ fn bundled_zero_write_recovery_preserves_existing_close_binding() -> Result<()> 
 fn bundled_continue_finishes_matching_first_publication() -> Result<()> {
     for case in [
         "matching",
+        "matching-restore",
         "late-attempt",
         "late-task",
         "missing-startup-mode",
@@ -362,6 +363,9 @@ fn bundled_continue_finishes_matching_first_publication() -> Result<()> {
                 owner
             }),
         ];
+        let restore = json!({"result":"not-restored","authorization":"lost",
+            "expected":{"cols":64,"rows":22}, "observed":{"cols":700,"rows":22}});
+        let matching = matches!(case, "matching" | "matching-restore");
         let answer = Request::parse("continue", &args)?.run_in(
             state.clone(),
             |_, _| {
@@ -377,18 +381,22 @@ fn bundled_continue_finishes_matching_first_publication() -> Result<()> {
                 ))
             },
             |send, prepare, check_write| {
-                assert_eq!(case, "matching");
+                assert!(matching);
                 assert_eq!(send.row["backendHandle"], ticket);
                 assert!(!pending.try_exists().expect("read reservation entry"));
                 let ready = prepare().and_then(|()| check_write());
+                let mut answer = json!({"result":"accepted","inputEvidence":backend::BUNDLED_APPENDED_USER_ENTRY});
+                if case == "matching-restore" {
+                    answer["viewportRestore"] = restore.clone();
+                }
                 (
-                    ready.map(|()| json!({"result":"accepted","inputEvidence":backend::BUNDLED_APPENDED_USER_ENTRY})),
+                    ready.map(|()| answer),
                     true,
                 )
             },
             |_, _| panic!("ordinary continuation does not verify a zero-send proof"),
         );
-        if case == "matching" {
+        if matching {
             let response = answer?;
             assert_eq!(response["round"], 2);
             assert_ne!(response["attempt"], physical);
@@ -404,6 +412,37 @@ fn bundled_continue_finishes_matching_first_publication() -> Result<()> {
             let receipts = messages::history(state, dispatch)?;
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0]["id"], response["message"]);
+            if case == "matching-restore" {
+                assert_eq!(response["viewportRestore"], restore);
+                assert_eq!(after["audit"][0]["viewportRestore"], restore);
+                assert_eq!(receipts[0]["viewportRestore"], restore);
+                let replay = Request::parse("continue", &args)?.run_in(
+                    state.clone(),
+                    |_, _| panic!("replay must not inspect the worker"),
+                    |_, _, _| panic!("replay must not send input"),
+                    |_, _| panic!("replay must not verify a zero-send proof"),
+                )?;
+                assert_eq!(replay["message"], response["message"]);
+                assert_eq!(replay["viewportRestore"], restore);
+                assert_eq!(replay["duplicate"], true);
+
+                // Simulate a crash after publishing the message but before
+                // saving its accepted audit. The same receipt restores both.
+                let mut interrupted = after;
+                let audit = interrupted["audit"][0].as_object_mut().unwrap();
+                audit.insert("result".into(), json!("pending"));
+                for key in ["message", "inputEvidence", "viewportRestore"] {
+                    audit.remove(key);
+                }
+                save(state, &path, &interrupted)?;
+                let recovered = Request::parse("continue", &args)?.run_in(
+                    state.clone(),
+                    |_, _| panic!("receipt recovery must not inspect the worker"),
+                    |_, _, _| panic!("receipt recovery must not send input"),
+                    |_, _| panic!("receipt recovery must not verify a zero-send proof"),
+                )?;
+                assert_eq!(recovered, replay);
+            }
         } else {
             let error = answer.expect_err("an unverified publication must not advance");
             let diagnostic = error.to_string();

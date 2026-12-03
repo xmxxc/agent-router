@@ -469,6 +469,8 @@ struct ReplyRecord {
     input_result: InputResult,
     diagnostic: Option<String>,
     category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewport_restore: Option<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,8 +731,10 @@ impl Message {
         }
         if let Some(input) = &self.worker_input {
             body.insert("scope".into(), json!(self.worker.scope()));
-            if let Some(evidence) = self.additional_fields.get("inputEvidence") {
-                body.insert("inputEvidence".into(), evidence.clone());
+            for key in ["inputEvidence", "viewportRestore"] {
+                if let Some(value) = self.additional_fields.get(key) {
+                    body.insert(key.into(), value.clone());
+                }
             }
             match input {
                 WorkerInput::Continue { task, report } => {
@@ -1608,7 +1612,7 @@ impl Inbox {
         &self,
         row: &Value,
         event: &Value,
-    ) -> Result<Option<(u64, Value)>> {
+    ) -> Result<Option<(u64, Value, Option<Value>)>> {
         let key = Self::worker_input_key(event)?;
         let Some(message) = self
             .messages
@@ -1647,20 +1651,24 @@ impl Inbox {
             .additional_fields
             .get("inputEvidence")
             .and_then(Value::as_str);
+        let viewport_restore = message.additional_fields.get("viewportRestore");
+        if event["result"] == "accepted" {
+            ensure!(event.get("viewportRestore") == viewport_restore, "worker input viewport receipt conflict");
+        }
         let bundled_entry = row["backend"] == "bundled"
             && proof == Some(super::backend::BUNDLED_APPENDED_USER_ENTRY);
         let tmux_entry = proof == Some(APPENDED_USER_ENTRY);
-        match (event["result"].as_str(), proof) {
+        let receipt = match (event["result"].as_str(), proof) {
             (Some("pending"), Some(evidence))
                 if bundled_entry =>
             {
-                Ok(Some((message.id, json!(evidence))))
+                Some(json!(evidence))
             }
             (Some("pending" | "uncertain"), Some(CONTINUED_INPUT_CALLBACK))
                 if matches!(input, WorkerInput::Continue { .. })
                     && self.verified_continued_input_callback(row, event)? =>
             {
-                Ok(Some((message.id, json!(CONTINUED_INPUT_CALLBACK))))
+                Some(json!(CONTINUED_INPUT_CALLBACK))
             }
             (Some("accepted"), Some(evidence))
                 if event["message"] == message.id
@@ -1670,17 +1678,18 @@ impl Inbox {
                         || (evidence == CONTINUED_INPUT_CALLBACK
                             && matches!(input, WorkerInput::Continue { .. }))) =>
             {
-                Ok(Some((message.id, json!(evidence))))
+                Some(json!(evidence))
             }
             // R15 kept the evidence on its settled audit only.
             (Some("accepted"), None)
                 if event["message"] == message.id
                     && event["inputEvidence"] == "new-transcript-entry" =>
             {
-                Ok(Some((message.id, event["inputEvidence"].clone())))
+                Some(event["inputEvidence"].clone())
             }
-            _ => Ok(None),
-        }
+            _ => None,
+        };
+        Ok(receipt.map(|evidence| (message.id, evidence, viewport_restore.cloned())))
     }
 
     #[cfg(target_os = "linux")]
@@ -1707,6 +1716,9 @@ impl Inbox {
         message
             .additional_fields
             .insert("inputEvidence".into(), event["inputEvidence"].clone());
+        if let Some(restore) = event.get("viewportRestore") {
+            message.additional_fields.insert("viewportRestore".into(), restore.clone());
+        }
         message.claim(State::Received)?;
         let id = message.id;
         self.publish(message)?;
@@ -2419,6 +2431,7 @@ mod tests {
                     input_result: InputResult::Refused,
                     diagnostic: None,
                     category: None,
+                    viewport_restore: None,
                 });
                 inbox.publish(reply)?;
             }
