@@ -228,7 +228,7 @@ assert retry["messageId"] == receipt["messageId"] and retry["duplicate"]
                    WFC_CONTROLLER_TOKEN=first["token"], WFC_OWNER_TOKEN=second["token"])
         self.error("controller_owner_required", "wait", "--timeout", "0", **b)
         self.error("controller_owner_required", "wait", "--dispatch", legacy["dispatch"], "--timeout", "0", **b)
-        self.error("controller_owner_required", "relay", "--codex", "--detach", **b)
+        self.error("controller_owner_required", "relay", "--codex", "--queue", "--detach", **b)
         self.error("stale_controller_owner", "close", worker["dispatch"], **a)
         self.error("stale_controller_owner", "done", "--report", "task",
                    WFC_DISPATCH=legacy["dispatch"], **a)
@@ -320,7 +320,7 @@ while not Path("ask-exit").exists() and time.monotonic() < deadline:
         worker = self.dispatch("ours", "/bin/true", **a)
         gate = self.root / "gate"
         gate.touch()
-        old = self.data("relay", "--codex", "--scope", "ours", "--detach", "--for", "20",
+        old = self.data("relay", "--codex", "--queue", "--scope", "ours", "--detach", "--for", "20",
                         "--owner-token", first["token"], WFC_CONTROLLER_TOKEN="wrong")
         pid = old["pid"]
         pidfd = os.pidfd_open(pid)
@@ -357,7 +357,7 @@ while not Path("ask-exit").exists() and time.monotonic() < deadline:
         self.assertEqual(self.data("ack", receipt["messageId"], **b)["statusVersion"], 4)
         later = self.dispatch("ours", "/bin/true", **b)
         next_receipt = self.done(later, **b)
-        self.cli("relay", "--codex", "--scope", "ours", "--for", "1", **b)
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", "1", **b)
         batches = [json.loads(call[4][len(relay.PREFIX):])["messages"] for call in self.calls()]
         self.assertEqual([[m["messageId"] for m in batch] for batch in batches],
                          [[receipt["messageId"]], [next_receipt["messageId"]]])
@@ -374,7 +374,7 @@ while not Path("ask-exit").exists() and time.monotonic() < deadline:
         receipt = self.done(worker, **env)
         gate = self.root / "gate"
         gate.touch()
-        proc = self.start("relay", "--codex", "--scope", "ours", "--for", "10", **env)
+        proc = self.start("relay", "--codex", "--queue", "--scope", "ours", "--for", "10", **env)
         self.addCleanup(gate.unlink, missing_ok=True)
         self.until(self.calls)
         self.until(lambda: not self.record(worker)["controllerOwner"]["active"])

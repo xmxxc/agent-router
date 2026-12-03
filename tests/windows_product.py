@@ -121,7 +121,7 @@ def publish_done(cli, cwd, task, host, scope, opts):
 
 @contextmanager
 def foreground_relay(binary, cwd, env, scope):
-    args = ("relay", "--codex", "--scope", scope, "--for", "6")
+    args = ("relay", "--codex", "--queue", "--scope", scope, "--for", "6")
     with subprocess.Popen([binary, *args], cwd=cwd, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
@@ -130,6 +130,42 @@ def foreground_relay(binary, cwd, env, scope):
             if child.poll() is None:
                 child.kill()
                 child.communicate(timeout=5)
+
+
+def direct_delivery(cli, root, host, task, detached=False):
+    trace = root / ("direct detached" if detached else "direct foreground")
+    trace.mkdir()
+    opts = dict(
+        WFC_STATE=str(trace / "state"),
+        WFC_FIXTURE_PROXY_TRACE=str(trace),
+        WFC_FIXTURE_PROXY_PYTHON=sys.executable,
+        WFC_FIXTURE_PROXY_SCRIPT=str(Path(__file__).resolve().with_name("fixtures") / "codex_direct.py"),
+        PYTHONUTF8="1",
+        DIRECT_MODE="idle" if detached else "busy",
+    )
+    scope = "direct"
+    dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
+    socket = str(trace / "private sock")
+    args = ("relay", "--codex", "--codex-socket", socket, "--scope", scope, "--for", "1.8")
+    with ExitStack() as cleanup:
+        if detached:
+            record = cli(*args, "--detach", changes=opts)
+            proc = Process(record["pid"], record["process"]["creation"], own_runtime=True)
+            cleanup.callback(proc.close)
+            assert proc.exit_code() == 0
+            log = Path(record["log"]).read_text(encoding="utf-8")
+        else:
+            result = cli(*args, check=False, changes=opts)
+            assert result.returncode == 0, result
+            log = result.stderr
+        assert "accepted" in log and "read back" in log, log
+        assert json.loads((trace / "proxy-args").read_text(encoding="utf-8")) == ["--sock", socket]
+        assert json.loads((trace / "readback").read_text(encoding="utf-8")) == [message]
+        row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
+        receipt, = row["messages"]
+        assert (receipt["messageId"], receipt["state"]) == (message, "received"), receipt
+        ack = cli("ack", message, changes=opts)
+        assert (ack["messageId"], ack["state"]) == (message, "processed"), ack
 
 
 def queue_outcomes(cli, root, host, task, decoy):
@@ -141,7 +177,7 @@ def queue_outcomes(cli, root, host, task, decoy):
         return publish_done(cli, task.parent, task, host, scope, opts)
 
     def relay(scope, **changes):
-        result = cli("relay", "--codex", "--scope", scope, "--for", "1.2",
+        result = cli("relay", "--codex", "--queue", "--scope", scope, "--for", "1.2",
                      check=False, changes=dict(opts, **changes))
         assert result.returncode == 0, result
         assert "fixture-private-receipt" not in result.stderr, result.stderr
@@ -200,7 +236,7 @@ def generation_neighbor(cli, root, task, host, suffix, kind):
     else:
         bad.write_bytes(fragment)
     with exclusive_file(bad) if kind == "exclusive" else nullcontext():
-        relay = cli("relay", "--codex", "--scope", "ready", "--for", "1.2", check=False, changes=opts)
+        relay = cli("relay", "--codex", "--queue", "--scope", "ready", "--for", "1.2", check=False, changes=opts)
         assert relay.returncode == 0, relay
         refused = cli("ack", bad_id, check=False, changes=opts)
         assert refused.returncode == 1 and "cannot verify assignment publication identity" in refused.stderr, refused
@@ -319,7 +355,7 @@ def relay_startup_gate(binary, cwd, env, state):
     rows = state / "relays"
     rows.mkdir(parents=True)
     (rows / f"{uuid.uuid4()}.json").write_bytes(BAD_RELAY)
-    args = ("--windows-detached-relay", "--codex", "--scope", "gated")
+    args = ("--windows-detached-relay", "--codex", "--queue", "--scope", "gated")
     with subprocess.Popen([binary, *args], cwd=cwd, env=dict(env, WFC_STATE=str(state)),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
@@ -356,7 +392,7 @@ def detached_startup(cli, binary, cwd, env, root, task, host):
                      "--role", "fixture", "--", host / "codex.exe", "raw", changes=opts)
     receipt = cli("done", "--attempt", assignment["attempt"], "--report", task,
                   changes=dict(opts, WFC_DISPATCH=assignment["dispatch"]))
-    args = ("relay", "--codex", "--scope", "startup", "--detach", "--for", "6")
+    args = ("relay", "--codex", "--queue", "--scope", "startup", "--detach", "--for", "6")
     with subprocess.Popen([binary, *args], env=dict(env, **opts), cwd=cwd,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
         parent.stdout.close()
@@ -471,6 +507,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         return proc
 
     queue_outcomes(cli, root, host, task, decoy)
+    direct_delivery(cli, root, host, task)
     for suffix in (".pending", ".json"):
         for kind in ("directory", "exclusive"):
             generation_neighbor(cli, root, task, host, suffix, kind)
@@ -481,7 +518,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
     relay_startup_gate(binary, cwd, env, root / "staging state")
 
     try:
-        detach_args = ("relay", "--codex", "--scope", "original", "--detach", "--for", "18")
+        detach_args = ("relay", "--codex", "--queue", "--scope", "original", "--detach", "--for", "18")
         detach_result = cli(*detach_args, check=False)
         if (detach_result.returncode == 1 and detach_result.stderr == ENCLOSING_JOB_STDERR
                 and detach_result.stdout == ""):
@@ -680,6 +717,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         assert len(deliveries) == 1 and msg in deliveries[0], deliveries
         print(f"Windows dispatch {primary['dispatch']}, exact identities {identity}, message {msg}, Job zero")
         detached_startup(cli, binary, cwd, env, root, task, host)
+        direct_delivery(cli, root, host, task, detach=True)
     finally:
         for note in notes:
             cli("close", note, check=False)

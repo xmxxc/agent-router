@@ -90,7 +90,8 @@ sys.exit(1 if mode else 0)
     def publish(self, scope):
         d = self.data("dispatch", "--task", "task", "--role", "复核", "--scope", scope,
                       "--report", "task", "--cwd", ".", "--", "/bin/true")
-        return self.data("done", "--report", "task", "--attempt", d["attempt"], WFC_DISPATCH=d["dispatch"])
+        receipt = self.data("done", "--report", "task", "--attempt", d["attempt"], WFC_DISPATCH=d["dispatch"])
+        return dict(receipt, dispatch=d["dispatch"])
 
     def calls(self):
         path = self.root / "calls"
@@ -104,6 +105,65 @@ sys.exit(1 if mode else 0)
                 return result
             time.sleep(.025)
         self.fail("timed out waiting for " + repr(check))
+
+    def direct_fixture(self):
+        fixture = Path(__file__).with_name("fixtures") / "codex_direct.py"
+        self.queue.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(fixture)!r})\n")
+
+
+    def test_direct_delivery_tracks_same_thread_and_original_message(self):
+        self.direct_fixture()
+        args = ("relay", "--codex", "--for", ".8")
+        outsider = self.publish("theirs")
+        for mode, method, turn_id in (
+            ("busy", "turn/steer", "active-turn"),
+            ("idle", "turn/start", "new-turn"),
+            ("lost-response", "turn/start", "new-turn"),
+        ):
+            with self.subTest(mode=mode):
+                receipt = self.publish(mode)
+                message = receipt["messageId"]
+                result = self.cli(*args, "--scope", mode, DIRECT_MODE=mode, stderr=True)
+                self.assertIn("read back", result)
+                if mode != "lost-response":
+                    self.assertIn("accepted", result)
+                self.assertEqual(
+                    json.loads((self.root / "submitted").read_text().splitlines()[-1]),
+                    [method, self.thread, turn_id, [message]],
+                )
+                self.assertEqual(json.loads((self.root / "readback").read_text()), [message])
+                row, = self.data("status", "--dispatch", receipt["dispatch"])["dispatches"][0]["messages"]
+                self.assertEqual((row["messageId"], row["state"]), (message, "received"))
+                ack = self.data("ack", message)
+                self.assertEqual((ack["messageId"], ack["state"]), (message, "processed"))
+        self.assertIn(outsider["messageId"], [m["messageId"] for m in self.data("status")["undelivered"]])
+
+    def test_direct_rejection_and_unknown_survive_restart_without_resubmission(self):
+        self.direct_fixture()
+        for mode, state in (("reject", "unsent"), ("unloaded", "unsent"), ("wrong-rollout", "unsent"),
+                            ("wrong-content", "unknown"), ("unknown", "unknown")):
+            receipt = self.publish(mode)
+            message = receipt["messageId"]
+            args = ("relay", "--codex", "--scope", mode, "--for", "1")
+            error = self.cli(*args, DIRECT_MODE=mode, WFC_QUEUE_TIMEOUT=".35", code=1, stderr=True)
+            self.assertIn(message, error)
+            row, = self.data("status", "--dispatch", receipt["dispatch"])["dispatches"][0]["messages"]
+            self.assertEqual((row["messageId"], row["state"]), (message, state))
+            if state == "unknown":
+                self.cli("ack", message, code=1)
+        calls = (self.root / "submitted").read_text()
+        self.cli(*args, DIRECT_MODE="idle")
+        self.assertEqual((self.root / "submitted").read_text(), calls)
+
+    def test_direct_detach_preserves_socket(self):
+        self.direct_fixture()
+        self.publish("detached")
+        socket = str(self.root / "chosen.sock")
+        self.data("relay", "--codex", "--codex-socket", socket, "--scope", "detached",
+                  "--for", "1", "--detach", DIRECT_MODE="idle")
+        self.until(lambda: (self.root / "readback").exists())
+        self.assertEqual(json.loads((self.root / "proxy-args").read_text()), ["--sock", socket])
+        self.until(lambda: not self.data("status")["waiters"])
 
     def test_question_envelope_matches_python_json_separators(self):
         worker = """import os, subprocess, sys
@@ -127,7 +187,7 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
                  state="unsent", statusVersion=1, type="reclaimed", report=str(self.root / "task")),
         ]
         ledger.write_text(json.dumps([question, *worker_history]))
-        self.cli("relay", "--scope", "ours", "--codex", "--for", "1")
+        self.cli("relay", "--scope", "ours", "--codex", "--queue", "--for", "1")
         command, = self.calls()
         envelope = command[4]
         self.assertTrue(envelope.startswith(PREFIX))
@@ -147,7 +207,7 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
         self.cli("dispatch", "--task", "task", "--role", "启动验证", "--scope", "failure",
                  "--report", "task", "--cwd", ".", "--", str(self.root / "missing"), code=1)
         unrelated = self.publish("other")
-        self.cli("relay", "--codex", "--scope", "failure", "--for", "1.5")
+        self.cli("relay", "--codex", "--queue", "--scope", "failure", "--for", "1.5")
         command, = self.calls()
         notice, = json.loads(command[4][len(PREFIX):])["messages"]
         self.assertEqual((notice["scope"], notice["kind"], notice["type"]),
@@ -163,7 +223,7 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
 
     def test_detached_scope(self):
         other = self.publish("other")
-        args = ["relay", "--scope", "ours", "--codex", "--detach", "--for", "1.5"]
+        args = ["relay", "--scope", "ours", "--codex", "--queue", "--detach", "--for", "1.5"]
         child = self.data(*args)
         pid = child["pid"]
         self.assertNotEqual(os.getsid(pid), os.getsid(0))
@@ -196,7 +256,7 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
                           "otherScopeMessageId": pending["messageId"]}), flush=True)
 
     def foreground(self, seconds, scope="ours", **env):
-        p = subprocess.Popen([WFC, "relay", "--scope", scope, "--codex", "--for", str(seconds)],
+        p = subprocess.Popen([WFC, "relay", "--scope", scope, "--codex", "--queue", "--for", str(seconds)],
                              env=dict(self.env, **env), cwd=self.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def cleanup():
@@ -251,7 +311,7 @@ if Path(sys.argv[3] + '.full').exists():
         peer = self.publish("peer")
         other = self.publish("theirs")
         peer_relay = self.foreground(.9, scope="peer")
-        self.cli("relay", "--codex", "--scope", "theirs", "--for", ".65",
+        self.cli("relay", "--codex", "--queue", "--scope", "theirs", "--for", ".65",
                  CODEX_THREAD_ID=other_thread)
         self.assertEqual([call[2] for call in self.calls()], [self.thread, other_thread])
         release.unlink()
@@ -260,7 +320,7 @@ if Path(sys.argv[3] + '.full').exists():
             self.assertEqual(proc.returncode, 0, output)
 
         later = self.publish("ours")
-        self.cli("relay", "--codex", "--scope", "ours", "--for", ".25")
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".25")
         self.assertEqual([call[2] for call in self.calls()], [self.thread, other_thread])
         rows = self.data("status")["undelivered"]
         self.assertEqual([(row["messageId"], row["state"], row["statusVersion"]) for row in rows],
@@ -269,8 +329,8 @@ if Path(sys.argv[3] + '.full').exists():
         self.assertEqual(self.data("ack", other["messageId"])["state"], "processed")
 
         full.unlink()
-        self.cli("relay", "--codex", "--scope", "ours", "--for", "3")
-        self.cli("relay", "--codex", "--scope", "peer", "--for", ".3")
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", "3")
+        self.cli("relay", "--codex", "--queue", "--scope", "peer", "--for", ".3")
         calls = [json.loads(call[4][len(PREFIX):])["messages"] for call in self.calls()]
         self.assertEqual([[row["messageId"] for row in batch] for batch in calls],
                          [[first["messageId"]], [other["messageId"]],
@@ -289,7 +349,7 @@ if Path(sys.argv[3] + '.full').exists():
     def test_confirmed_full_delays_grow_and_success_resets_them(self):
         def relay(seconds, **env):
             return subprocess.run(
-                [WFC, "relay", "--codex", "--scope", "ours", "--for", str(seconds)],
+                [WFC, "relay", "--codex", "--queue", "--scope", "ours", "--for", str(seconds)],
                 cwd=self.root, env=dict(self.env, **env), capture_output=True, text=True,
                 timeout=10, check=True,
             )
@@ -317,7 +377,7 @@ if Path(sys.argv[3] + '.full').exists():
                          [[r["messageId"]] for r in (first, second, third, fourth)])
 
     def test_ambiguous_capacity_diagnostics_never_pause_new_messages(self):
-        args = ("relay", "--codex", "--scope", "ours", "--for", ".6")
+        args = ("relay", "--codex", "--queue", "--scope", "ours", "--for", ".6")
         unknown = []
         for mode in ("full-before-success", "full-after-success", "full-timeout",
                      "full-truncated", "full-wrong-code", "full-generic",
@@ -452,13 +512,13 @@ if Path(sys.argv[3] + '.full').exists():
         remaining = self.data("status")["undelivered"]
         self.assertEqual([(r["messageId"], r["state"], r["statusVersion"]) for r in remaining],
                          [(second["messageId"], "unsent", 3), (later["messageId"], "unsent", 1)])
-        self.cli("relay", "--codex", "--for", ".6")
+        self.cli("relay", "--codex", "--queue", "--for", ".6")
         replay = json.loads(self.calls()[1][4][len(PREFIX):])["messages"]
         self.assertEqual([r["deliveryAttempt"] for r in replay],
                          ["relay:" + second["messageId"] + ":4", "relay:" + later["messageId"] + ":2"])
 
     def test_queue_outcomes_and_restart(self):
-        args = ["relay", "--codex-thread", self.thread.upper(), "--scope", "ours", "--for", ".8"]
+        args = ["relay", "--codex-thread", self.thread.upper(), "--queue", "--scope", "ours", "--for", ".8"]
         for mode in ("missing", "missing-stdout", "error", "timeout", "absent"):
             with self.subTest(mode=mode):
                 m = self.publish("ours")
@@ -494,7 +554,7 @@ print('no rollout found for thread ' + sys.argv[3] + ' ' * 600 + 'might occur if
 sys.exit(1)
 """)
         m = self.publish("ours")
-        self.cli("relay", "--codex", "--for", ".5")
+        self.cli("relay", "--codex", "--queue", "--for", ".5")
         row, = self.data("status")["undelivered"]
         self.assertEqual((row["messageId"], row["state"], row["statusVersion"]), (m["messageId"], "unknown", 2))
 
@@ -513,8 +573,8 @@ sys.exit(1)
 """)
         for reverse in ("", "1"):
             receipt = self.publish("ours")
-            self.cli("relay", "--codex", "--scope", "ours", "--for", ".4", REVERSE=reverse)
-            self.cli("relay", "--codex", "--scope", "ours", "--for", ".1")
+            self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".4", REVERSE=reverse)
+            self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".1")
             received = (self.root / "accepted").read_text().splitlines()
             accepted = [json.loads(line[len(PREFIX):])["messages"][0]["messageId"] for line in received]
             self.assertEqual(accepted.count(receipt["messageId"]), 1)
@@ -539,7 +599,7 @@ sys.exit(1)
         for proc in runners:
             output = proc.communicate(timeout=8)
             self.assertEqual(proc.returncode, 0, output)
-        self.cli("relay", "--codex", "--scope", scope, "--for", ".1")
+        self.cli("relay", "--codex", "--queue", "--scope", scope, "--for", ".1")
         batches = [cmd[4] for cmd in self.calls()]
         sizes = [len(text.encode()) + 1 for text in batches]
         groups = [json.loads(text[len(PREFIX):])["messages"] for text in batches]
@@ -566,7 +626,7 @@ sys.exit(1)
         large = self.data("done", "--report", "task", "--attempt", d["attempt"], WFC_DISPATCH=d["dispatch"])
         last = self.publish("ours")
         other = self.publish("theirs")
-        diagnostic = self.cli("relay", "--codex", "--scope", "ours", "--for", ".7")
+        diagnostic = self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".7")
         self.assertEqual(diagnostic.count(large["messageId"]), 1)
         cmd, = self.calls()
         messages = json.loads(cmd[4][len(PREFIX):])["messages"]
@@ -590,10 +650,10 @@ assert list((Path(os.environ['CODEX_HOME']) / 'sessions').rglob('*-' + sys.argv[
 """)
         for home in ("~/.codex", str(self.root / ".codex")):
             m = self.publish("ours")
-            self.cli("relay", "--codex", "--for", ".5", CODEX_HOME=home)
+            self.cli("relay", "--codex", "--queue", "--for", ".5", CODEX_HOME=home)
             self.assertEqual(self.data("ack", m["messageId"])["state"], "processed")
         self.meta(self.thread, {"subagent": {}})
-        self.cli("relay", "--codex", "--for", ".1", CODEX_HOME="~/.codex", code=1)
+        self.cli("relay", "--codex", "--queue", "--for", ".1", CODEX_HOME="~/.codex", code=1)
 
     def test_queue_group_cleanup_preserves_detached_host(self):
         # Hold all three identities live until their pidfds are open. The host
@@ -655,7 +715,7 @@ while not Path('release').exists():
                 pids_path.unlink()
                 if outcome == "supervisor-killed":
                     (self.root / "release").touch()
-                    self.cli("relay", "--codex", "--scope", "ours", "--for", ".3")
+                    self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".3")
                     self.assertFalse(pids_path.exists())
                 (self.root / "release").unlink(missing_ok=True)
 
@@ -669,7 +729,7 @@ while not Path('release').exists():
             return receipt, path
 
         def deliver(scope):
-            self.cli("relay", "--codex", "--scope", scope, "--for", "1.5")
+            self.cli("relay", "--codex", "--queue", "--scope", scope, "--for", "1.5")
 
         def confirm(receipt):
             ack = self.data("ack", receipt["messageId"])
@@ -698,8 +758,8 @@ while not Path('release').exists():
         row["controllerOwner"] = {"owner": "fixture", "generation": 1}
         owner_path.write_text(json.dumps(row))
         second = self.publish("ready")
-        self.cli("relay", "--codex", "--for", ".1", code=1)
-        self.cli("relay", "--codex", "--scope", "owned", "--for", ".1", code=1)
+        self.cli("relay", "--codex", "--queue", "--for", ".1", code=1)
+        self.cli("relay", "--codex", "--queue", "--scope", "owned", "--for", ".1", code=1)
         deliver("ready")
         torn_ack = confirm(second)
         deliver("ready")
@@ -727,12 +787,12 @@ while not Path('release').exists():
         pending = path.with_suffix(".pending")
         reservation["controllerOwner"] = {"owner": "fixture"}
         pending.write_text(json.dumps(reservation))
-        self.cli("relay", "--codex", "--scope", "ours", "--for", ".2", code=1)
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".2", code=1)
         self.assertEqual(self.calls(), [])
         reservation.pop("controllerOwner")
         reservation["attempt"] = "a-000000000001"
         pending.write_text(json.dumps(reservation))
-        self.cli("relay", "--codex", "--scope", "ours", "--for", "1.5")
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", "1.5")
         self.assertEqual(self.data("ack", ready["messageId"])["state"], "processed")
         self.cli("ack", original["messageId"], code=1)
         call, = self.calls()
@@ -756,7 +816,7 @@ while not Path('release').exists():
         else:
             generation.symlink_to(saved)
 
-        self.cli("relay", "--codex", "--scope", "ready", "--for", "1.5")
+        self.cli("relay", "--codex", "--queue", "--scope", "ready", "--for", "1.5")
         rows = {row["messageId"]: row for row in json.loads(ledger.read_bytes())}
         self.assertEqual(rows[good["messageId"]]["state"], "received")
         ack = self.data("ack", good["messageId"])
@@ -839,7 +899,7 @@ while not Path('release').exists():
             self.assertIn("controller owner authorization required for relay", stderr)
         self.assertEqual(len(self.calls()), 1)
 
-        self.cli("relay", "--scope", "theirs", "--codex", "--for", ".2")
+        self.cli("relay", "--scope", "theirs", "--codex", "--queue", "--for", ".2")
         second = self.calls()[1]
         neighbor, = json.loads(second[4][len(PREFIX):])["messages"]
         self.assertEqual(neighbor["messageId"], other["messageId"])
@@ -889,7 +949,7 @@ while not Path('release').exists():
             updates = writer.result(timeout=2)
         self.assertGreater(updates, 1)
 
-        self.cli("relay", "--scope", "ours", "--codex", "--for", ".5")
+        self.cli("relay", "--scope", "ours", "--codex", "--queue", "--for", ".5")
         call, = self.calls()
         message, = json.loads(call[4][len(PREFIX):])["messages"]
         self.assertEqual((message["id"], message["messageId"]), (target["message"], target["messageId"]))
@@ -901,7 +961,7 @@ while not Path('release').exists():
                           "neighborUnsent": neighbor["messageId"]}), flush=True)
 
     def test_thread_and_owner_preflight(self):
-        args = ["relay", "--codex-thread", self.thread, "--scope", "ours", "--detach", "--for", ".1"]
+        args = ["relay", "--codex-thread", self.thread, "--queue", "--scope", "ours", "--detach", "--for", ".1"]
         self.publish("ours")
         self.cli(*args, CODEX_THREAD_ID=str(uuid.uuid4()), code=1)
         self.meta(str(uuid.uuid4()))
@@ -917,7 +977,7 @@ while not Path('release').exists():
         record["controllerOwner"] = {"owner": "another controller", "generation": 1}
         file.write_text(json.dumps(record))
         self.cli(*args, code=1)
-        self.cli("relay", "--codex", "--detach", "--for", ".1", code=1)
+        self.cli("relay", "--codex", "--queue", "--detach", "--for", ".1", code=1)
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.root / "state/relay.log").exists())
         self.assertEqual(self.data("status")["waiters"], [])
@@ -933,19 +993,19 @@ while not Path('release').exists():
         stale = self.root / "state/relays/stale.json"
         os.mkfifo(stale)
         self.assertEqual(self.data("status")["waiters"], [])
-        self.cli("relay", "--codex", "--scope", "ours", "--for", ".15")
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".15")
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.data("status")["undelivered"][0]["state"], "unknown")
 
     def test_deadline_bounds_locked_inbox_and_slow_queue(self):
-        self.cli("relay", "--codex", "--for", "1e-12")
+        self.cli("relay", "--codex", "--queue", "--for", "1e-12")
         self.publish("ours")
         with (self.root / "state/messages.lock").open("r") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.cli("relay", "--codex", "--scope", "ours", "--for", ".2")
+            self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", ".2")
         self.assertEqual(self.calls(), [])
         (self.root / "gate").touch()
-        self.cli("relay", "--codex", "--scope", "ours", "--for", "1", WFC_QUEUE_TIMEOUT="30")
+        self.cli("relay", "--codex", "--queue", "--scope", "ours", "--for", "1", WFC_QUEUE_TIMEOUT="30")
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.data("status")["waiters"], [])
         self.assertEqual(self.data("status")["undelivered"][0]["state"], "unknown")

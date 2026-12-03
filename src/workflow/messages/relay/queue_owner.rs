@@ -19,7 +19,7 @@ use uuid::Uuid;
 // Install a sibling in the queue's new process group before exec. Its own group
 // membership pins the target even if the supervisor and queue leader both die.
 // The supervisor is a subreaper, so codex does not inherit a child to manage.
-fn guard_group(cmd: &mut Command) -> io::Result<io::PipeWriter> {
+pub(super) fn guard_group(cmd: &mut Command) -> io::Result<io::PipeWriter> {
     let (reader, writer) = io::pipe()?;
     let fd_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
     if fd_limit < 0 {
@@ -121,7 +121,7 @@ fn completed(pid: libc::pid_t) -> io::Result<bool> {
     }
 }
 
-fn stop_group(child: &mut Child) -> io::Result<ExitStatus> {
+pub(super) fn stop_group(child: &mut Child) -> io::Result<ExitStatus> {
     let group = -(child.id() as libc::pid_t);
     // SAFETY: the unreaped queue leader pins this process group. The supervisor
     // runs in a separate session from the relay, and outside the queue group.

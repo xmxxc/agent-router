@@ -2,6 +2,7 @@
 //! still-outstanding claim can be settled when the transport returns.
 mod codex;
 mod codex_backoff;
+mod codex_direct;
 #[cfg(target_os = "linux")]
 mod opencode;
 #[cfg(target_os = "linux")]
@@ -35,13 +36,15 @@ use std::{
 use {super::recovery::Scan, crate::workflow::worker_owner, std::os::unix::fs::OpenOptionsExt};
 
 #[cfg(target_os = "linux")]
-pub const USAGE: &str = "wfc relay (--codex | --codex-thread UUID | --opencode-url URL --opencode-session ID) [--scope NAME] [--for SECONDS] [--detach] [--stall-after SECONDS] [--owner-token TOKEN]";
+pub const USAGE: &str = "wfc relay (--codex | --codex-thread UUID | --opencode-url URL --opencode-session ID) [--queue | --codex-socket PATH] [--scope NAME] [--for SECONDS] [--detach] [--stall-after SECONDS] [--owner-token TOKEN]\nCodex delivery defaults to direct delivery to the live thread. Use --queue for the Codex queue.";
 #[cfg(windows)]
-pub const USAGE: &str = "wfc relay (--codex | --codex-thread UUID) [--scope NAME] [--for SECONDS] [--detach] [--owner-token TOKEN]";
+pub const USAGE: &str = "wfc relay (--codex | --codex-thread UUID) [--queue | --codex-socket PATH] [--scope NAME] [--for SECONDS] [--detach] [--owner-token TOKEN]\nCodex delivery defaults to direct delivery to the live thread. Use --queue for the Codex queue.";
 
 pub struct Relay<'a> {
     scope: Option<&'a str>,
     target: Target<'a, Option<&'a str>>,
+    queue: bool,
+    codex_socket: Option<&'a Path>,
     detach: bool,
     lifetime: Option<Duration>,
     #[cfg(target_os = "linux")]
@@ -64,7 +67,7 @@ enum CodexTarget<Thread> {
 type Target<'a, Thread> = CodexTarget<Thread>;
 
 impl<'a> Target<'a, Option<&'a str>> {
-    fn resolve(self) -> Result<Target<'a, String>> {
+    fn resolve(self) -> Result<Target<'a, codex::Controller>> {
         Ok(match self {
             Target::Codex(thread) => {
                 let current = env::var("CODEX_THREAD_ID").ok();
@@ -96,6 +99,7 @@ fn seconds(value: &str) -> Result<Duration> {
 impl<'a> Relay<'a> {
     pub fn parse(args: &'a [OsString]) -> Result<Self> {
         let mut codex = false;
+        let mut queue = false;
         let mut detach = false;
         let mut opts = std::collections::BTreeMap::new();
         let mut args = args.iter();
@@ -103,9 +107,10 @@ impl<'a> Relay<'a> {
             let flag = arg.to_str().context("invalid relay option")?;
             match flag {
                 "--codex" if !codex => codex = true,
+                "--queue" if !queue => queue = true,
                 "--detach" if !detach => detach = true,
                 "--codex-thread" | "--opencode-url" | "--opencode-session" | "--scope"
-                | "--for" | "--stall-after" | "--owner-token" => {
+                | "--for" | "--stall-after" | "--owner-token" | "--codex-socket" => {
                     #[cfg(windows)]
                     ensure!(
                         !matches!(
@@ -135,9 +140,19 @@ impl<'a> Relay<'a> {
             (false, None, Some(url), Some(session)) => Target::OpenCode(opencode::Target::parse(url, session)?),
             _ => bail!("give exactly one controller: --codex, --codex-thread, or --opencode-url with --opencode-session"),
         };
+        let codex_socket = opts.get("--codex-socket").map(|p| Path::new(*p));
+        ensure!(!queue || matches!(&target, Target::Codex(_)), "--queue requires a Codex target");
+        if let Some(socket) = codex_socket {
+            ensure!(
+                !queue && matches!(&target, Target::Codex(_)) && socket.is_absolute(),
+                "--codex-socket requires a direct Codex target and an absolute socket path"
+            );
+        }
         Ok(Self {
             scope: opts.get("--scope").copied(),
             target,
+            queue,
+            codex_socket,
             detach,
             #[cfg(target_os = "linux")]
             stall: opts.get("--stall-after").map(|v| seconds(v)).transpose()?,
@@ -167,7 +182,7 @@ impl<'a> Relay<'a> {
         preflight()?;
         let target = self.target.resolve()?;
         let destination = match &target {
-            Target::Codex(thread) => ("thread", thread.as_str()),
+            Target::Codex(target) => ("thread", target.thread.as_str()),
             #[cfg(target_os = "linux")]
             Target::OpenCode(target) => ("session", target.session),
         };
@@ -192,7 +207,7 @@ impl<'a> Relay<'a> {
             #[cfg(windows)]
             cmd.arg("--windows-detached-relay");
             match &target {
-                Target::Codex(thread) => cmd.args(["--codex-thread", thread]),
+                Target::Codex(target) => cmd.args(["--codex-thread", &target.thread]),
                 #[cfg(target_os = "linux")]
                 Target::OpenCode(target) => cmd.args([
                     "--opencode-url",
@@ -201,6 +216,12 @@ impl<'a> Relay<'a> {
                     target.session,
                 ]),
             };
+            if self.queue {
+                cmd.arg("--queue");
+            }
+            if let Some(socket) = self.codex_socket {
+                cmd.arg("--codex-socket").arg(socket);
+            }
             if let Some(scope) = self.scope {
                 cmd.args(["--scope", scope]);
             }
@@ -246,6 +267,7 @@ impl<'a> Relay<'a> {
                 .map_or(Duration::MAX, |d| d.saturating_sub(start.elapsed()))
         };
         let mut budget = match &target {
+            Target::Codex(_) if !self.queue => 128 * 1024,
             #[cfg(target_os = "linux")]
             Target::Codex(_) => {
                 let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -260,7 +282,7 @@ impl<'a> Relay<'a> {
         };
         let mut diagnosed = HashSet::new();
         let backoff = match &target {
-            Target::Codex(thread) => Some(codex_backoff::Backoff::new(&state, thread)?),
+            Target::Codex(target) => Some(codex_backoff::Backoff::new(&state, &target.thread)?),
             #[cfg(target_os = "linux")]
             Target::OpenCode(_) => None,
         };
@@ -303,7 +325,7 @@ impl<'a> Relay<'a> {
             }
             let order = transport_lock(&state, self.scope)?;
             let target_lock = match (&backoff, &order) {
-                (Some(backoff), Some(_)) => backoff.try_ready()?,
+                (Some(backoff), Some(_)) => backoff.try_ready(self.queue)?,
                 _ => None,
             };
             let batch = match &order {
@@ -347,19 +369,32 @@ impl<'a> Relay<'a> {
             if let Some((batch, text)) = batch {
                 ensure_state_writable(&state)?;
                 let limit = remaining().min(timeout);
+                let mut direct_error = None;
                 let outcome = match &target {
-                    Target::Codex(thread) => {
+                    Target::Codex(target) if self.queue => {
                         let scope_lock = order
                             .as_ref()
                             .and_then(|(_, scope_lock)| scope_lock.as_ref());
                         codex::queue(
-                            thread,
+                            &target.thread,
                             &batch,
                             &text,
                             limit,
                             scope_lock,
                             target_lock.as_ref().expect("Codex claim holds target lock"),
                         )?
+                    }
+                    Target::Codex(target) => {
+                        let (outcome, diagnostic) = codex_direct::deliver(
+                            target,
+                            self.codex_socket,
+                            &batch,
+                            &text,
+                            limit,
+                            preflight,
+                        );
+                        direct_error = diagnostic;
+                        outcome
                     }
                     #[cfg(target_os = "linux")]
                     Target::OpenCode(target) => target.deliver(&text, limit),
@@ -374,13 +409,16 @@ impl<'a> Relay<'a> {
                         }
                         ensure!(
                             !remaining().is_zero(),
-                            "timeout settling queue result; claim remains unknown"
+                            "timeout settling relay result; claim remains unknown"
                         );
                         std::thread::sleep(remaining().min(Duration::from_millis(10)));
                     }
                 }
+                if let Some(err) = direct_error {
+                    return Err(err);
+                }
                 if let Some(thread) = match &target {
-                    Target::Codex(thread) => Some(thread),
+                    Target::Codex(target) => Some(&target.thread),
                     #[cfg(target_os = "linux")]
                     Target::OpenCode(_) => None,
                 } {
@@ -579,7 +617,7 @@ fn claim_batch(
         let size = argument_size(PREFIX) + argument_size(&envelope) + argument_size(SUFFIX) + 1;
         if size > budget {
             if diagnosed.insert(m.id) {
-                let message = format!("router relay: message {} ({}) needs {size} queue argument bytes, limit {budget}; available to wait", m.id, m.message_id);
+                let message = format!("router relay: message {} ({}) needs {size} bytes, limit {budget}; available to wait", m.id, m.message_id);
                 #[cfg(windows)]
                 if detached {
                     // Detached stdout belongs to the staging pipe. Stderr is relay.log.

@@ -31,7 +31,12 @@ pub(super) fn codex_home() -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn controller(thread: &str) -> Result<String> {
+pub(super) struct Controller {
+    pub(super) thread: String,
+    pub(super) rollout: PathBuf,
+}
+
+pub(super) fn controller(thread: &str) -> Result<Controller> {
     let thread = Uuid::parse_str(thread)
         .context("Codex controller thread must be a session UUID")?
         .to_string();
@@ -81,7 +86,10 @@ pub(super) fn controller(thread: &str) -> Result<String> {
                 meta["payload"]["source"].get("subagent").is_none(),
                 "Codex thread {thread} is a sub-agent"
             );
-            return Ok(thread);
+            return Ok(Controller {
+                thread,
+                rollout: entry.path(),
+            });
         }
     }
     bail!(

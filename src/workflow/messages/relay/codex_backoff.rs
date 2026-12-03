@@ -29,7 +29,7 @@ impl Backoff {
         ))))
     }
 
-    pub(super) fn try_ready(&self) -> Result<Option<File>> {
+    pub(super) fn try_ready(&self, queue: bool) -> Result<Option<File>> {
         // The stable lock is independent of the atomically replaced cooldown.
         let lock = super::super::open_relay_file(private_file().create(true))
             .open(self.0.with_extension("lock"))?;
@@ -42,7 +42,7 @@ impl Backoff {
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        if let Some(cooldown) = self.read()? {
+        if let Some(cooldown) = if queue { self.read()? } else { None } {
             let (boot_id, now_ms) = boot_clock()?;
             if cooldown.boot_id == boot_id
                 && now_ms

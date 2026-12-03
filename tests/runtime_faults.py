@@ -338,7 +338,7 @@ class RuntimeFaults(unittest.TestCase):
         env = {**self.env, "PATH": str(bin_dir), "CODEX_HOME": str(controller_home)}
         self.finish("usage_limit_exceeded")
         for _ in range(2):
-            self.cli("relay", "--codex-thread", controller, "--scope", self.scope, "--for", ".8", env=env)
+            self.cli("relay", "--codex-thread", controller, "--queue", "--scope", self.scope, "--for", ".8", env=env)
         prefix = '[router] Messages for the controller: '
         envelope, = (self.root / "queue-calls").read_text().splitlines()
         receipt, = json.loads(envelope.removeprefix(prefix))["messages"]
