@@ -19,6 +19,8 @@ pub(super) fn destination(
     queue: bool,
 ) -> Result<RelayDestination> {
     let home = std::path::absolute(codex::codex_home()?)?;
+    #[cfg(windows)]
+    let socket_explicit = socket.is_some();
     let socket = socket.map(Path::to_owned).unwrap_or_else(|| {
         home.join("app-server-control")
             .join("app-server-control.sock")
@@ -33,6 +35,8 @@ pub(super) fn destination(
         codex_home: Some(fs::canonicalize(home)?),
         rollout: Some(fs::canonicalize(&target.rollout)?),
         socket: Some(socket),
+        #[cfg(windows)]
+        socket_explicit,
         opencode_url: None,
     })
 }
@@ -235,7 +239,12 @@ impl Client {
             .as_deref()
             .context("missing original Codex control socket")?;
         let mut client = Self {
-            socket: Connection::connect(socket, deadline.min(end_at(RPC_TIMEOUT)))?,
+            socket: Connection::connect(
+                socket,
+                deadline.min(end_at(RPC_TIMEOUT)),
+                #[cfg(windows)]
+                destination.socket_explicit,
+            )?,
             id: 0,
             pinned_refusals: false,
             legacy_history: false,

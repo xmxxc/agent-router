@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 import secrets
 import socket
+import sys
 import threading
+
+if sys.platform == "win32":
+    from . import windows_unix
 
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ACTIVE = "9f539f67-15dc-4ded-8186-ef54f13c66dd"
@@ -74,6 +78,7 @@ class Codex:
         self.turns = []
         if mode in ("busy", "race", "race-twice") or mode.startswith("query-race"):
             self.turns = [{"id": ACTIVE, "status": "inProgress", "items": []}]
+        self.connections = 0
         self.attempts = []
         self.reads = []
         self.submitted = []
@@ -82,13 +87,17 @@ class Codex:
         self.rollout, = self.home.glob(f"sessions/**/rollout-*-{self.thread}.jsonl")
         self.late = None
         self.error = None
-        self.listener = socket.socket(socket.AF_UNIX)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stop = threading.Event()
+        if sys.platform == "win32":
+            self.listener = windows_unix.Listener(self.path)
+        else:
+            self.listener = socket.socket(socket.AF_UNIX)
         try:
-            self.listener.bind(str(self.path))
-            self.listener.listen()
-            self.listener.settimeout(.1)
+            if sys.platform != "win32":
+                self.listener.bind(str(self.path))
+                self.listener.listen()
+                self.listener.settimeout(.1)
             self.worker = threading.Thread(target=self.serve, daemon=True)
             self.worker.start()
         except BaseException:
@@ -111,6 +120,7 @@ class Codex:
                     connection, _ = self.listener.accept()
                 except TimeoutError:
                     continue
+                self.connections += 1
                 with connection, connection.makefile("rb") as stream:
                     connection.settimeout(5)
                     try:

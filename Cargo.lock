@@ -996,9 +996,10 @@ dependencies = [
  "socket2",
  "tungstenite",
  "uuid",
- "winapi",
  "wfc-herdr",
  "wfc-legacy-state",
+ "winapi",
+ "windows-sys",
 ]
 
 [[package]]

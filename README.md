@@ -266,6 +266,8 @@ wfc status
 
 Linux 和 Windows 默认通过本地控制套接字上的 WebSocket 连接已持有原线程的共享 Codex app-server。默认连接 `CODEX_HOME/app-server-control/app-server-control.sock`。若聊天通过 `codex --remote unix://PATH` 连接专用 app-server，请传入同一绝对路径 `--codex-socket PATH`。接入默认共享服务的聊天可以使用 `codex --remote unix://`。relay 核对 Codex home、线程 UUID、会话记录路径及加载状态。Codex 0.172.0 的私有进程内宿主没有外部控制入口。原线程必须由可访问的共享服务持有，直投才可使用。初次连接失败或目标未加载时，原号保持可由 `wait` 领取。
 
+Windows 直投要求套接字目录由当前账户拥有，且目录的受保护访问控制列表只授权该账户。relay 在握手前通过 Winsock 查询连接对端的进程并核对账户和提权状态。默认路径要求两端均未提权。显式路径要求两端属于同一账户并具有相同提权状态。如果系统无法证明端点归属，直投将拒绝提交，尚未发送的原号仍可由 `wait` 领取。
+
 正在运行的线程使用 `turn/steer` 向当前轮交付，空闲时用 `turn/start` 在原线程开启一轮。Codex 在该轮允许接收输入时将消息写入历史。relay 记录接口接受和原线程读回，读回之后回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后才变为 `processed`。收到「等待读回」的 ACK 诊断时，可在账本显示 `received` 后重试同一个原号。可确认的未提交使原号恢复为 `unsent`。忙转闲或换轮导致原生接口拒绝时，relay 会重新核对目标和 owner，最多再提交一次。
 
 无法确认的投递保留为 `unknown`。账本保留原 scope、目标、通道、批次和认领版本。同一 scope 向同一 Codex 线程发送前须先核对原目标，重启、换 owner 和换用 `--queue` 都遵循这一顺序。不同 scope 或目标的直投可独立推进。仅观察到原线程历史中的完整原文，或观察到显式队列中的同一提交，才可自动确认。需要人工处置时，依据原目标证据使用 `resolve`。确认未提交时，在原 relay 停止后用 `wfc resolve MESSAGE --outcome unsent --claim-version VERSION`，并提供原正文哈希和证据。VERSION 取自核对时未知回执的 `statusVersion`。再次认领会保留 `messageId` 并分配新版本，需要为新版本单独核对证据。早期账本的未知回执可能缺少目标记录，该 scope 需人工核对。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者设置期限。

@@ -1,23 +1,31 @@
 //! The Codex local control endpoint uses WebSocket framing over AF_UNIX.
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(target_os = "linux")]
+use anyhow::ensure;
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use socket2::{Domain, SockAddr, Socket, Type};
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 use std::{
-    fs,
     io::{self, Read, Write},
     path::Path,
     time::{Duration, Instant},
 };
 use tungstenite::{client::client_with_config, protocol::WebSocketConfig, Message, WebSocket};
 
+#[cfg(windows)]
+mod windows;
+
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 
 pub(super) struct Connection(WebSocket<BoundedSocket>);
 
 impl Connection {
-    pub(super) fn connect(path: &Path, deadline: Instant) -> Result<Self> {
+    pub(super) fn connect(
+        path: &Path,
+        deadline: Instant,
+        #[cfg(windows)] socket_explicit: bool,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let endpoint = linux_socket_path(path, || {
             let temporary_root = fs::canonicalize("/tmp")?;
@@ -25,21 +33,16 @@ impl Connection {
             Ok(temporary_root.join(format!("codex-daemon-{uid}")))
         })?;
         #[cfg(windows)]
-        let endpoint = {
-            let file = fs::symlink_metadata(path)
-                .with_context(|| format!("open Codex control socket {}", path.display()))?;
-            ensure!(
-                !file.file_type().is_symlink(),
-                "Codex control socket is a symlink"
-            );
-            path.to_owned()
-        };
-        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        let (endpoint, _directory) = windows::validate_path(path)?;
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
+            .context("open native AF_UNIX socket for Codex")?;
         socket
             .connect_timeout(&SockAddr::unix(endpoint)?, time_left(deadline)?)
             .with_context(|| format!("connect Codex control socket {}", path.display()))?;
         #[cfg(target_os = "linux")]
         verify_peer(&socket)?;
+        #[cfg(windows)]
+        windows::verify_peer(&socket, socket_explicit)?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE))
