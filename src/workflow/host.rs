@@ -547,7 +547,11 @@ impl Options<'_> {
         }
         #[cfg(any(target_os = "linux", windows))]
         if self.name == "codex" && matches!(self.backend, "tmux" | "herdr" | "bundled") {
-            match codex_home(&cwd, &launch.env) {
+            #[cfg(target_os = "linux")]
+            let scoped_home = workstation.as_ref().map(|grant| grant.runtime().join("codex"));
+            #[cfg(windows)]
+            let scoped_home: Option<PathBuf> = None;
+            match scoped_home.map_or_else(|| codex_home(&cwd, &launch.env), Ok) {
                 Ok(home) => {
                     record["codexHome"] = json!(home);
                     if resume || matches!(self.backend, "herdr" | "bundled") {

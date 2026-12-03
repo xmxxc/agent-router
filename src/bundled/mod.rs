@@ -226,6 +226,9 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
     if user_start.is_some() {
         ticket["startupProtocol"] = json!(1);
     }
+    if req["workstation"].is_object() {
+        ticket["workstationProtocol"] = json!(1);
+    }
     let run = unit_path.join(&generation);
     store::private_dir(&run)?;
     publish(&run.join("key.json"), &json!(token))?;
@@ -275,14 +278,18 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
     drop(guard);
     let end = Instant::now() + TIMEOUT + TIMEOUT;
     loop {
-        if let Ok(identity) = store.signed("ready") {
-            return Ok(json!({"result":"accepted","ticket":ticket,"identity":identity}));
+        if let Some(answer) = workstation::launch_result(&store) {
+            return Ok(answer);
         }
         if let Ok(info) = store.signed("unstarted") {
             return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
         }
         if child.try_wait()?.is_some() || Instant::now() >= end {
-            return Ok(json!({"result":"uncertain","ticket":ticket}));
+            let mut answer = json!({"result":"uncertain","ticket":ticket});
+            if ticket["workstationProtocol"] == 1 && store.signed("ready").is_ok() {
+                answer["startup"] = json!("authorized");
+            }
+            return Ok(answer);
         }
         thread::sleep(TICK);
     }
@@ -412,6 +419,33 @@ fn open_unit(state: &Path, name: &str) -> Result<(PathBuf, File)> {
     Ok((unit, guard))
 }
 
+pub(crate) fn recover_workstation_create(state: &Path, dispatch: &str, attempt: &Value) -> Result<Option<Value>> {
+    let (unit, guard) = unit_lock_file(state, dispatch)?;
+    guard.try_lock_shared()?;
+    let Some((_, store)) = store::current(&unit)? else { return Ok(None) };
+    ensure!(store.ticket["workstationProtocol"] == 1 && store.ticket["attempt"] == *attempt
+        && store::ordered(&unit, &store)?, "workstation launch evidence names another attempt");
+    if let Some(answer) = workstation::launch_result(&store) {
+        return Ok(Some(answer));
+    }
+    Ok(store.signed("unstarted").ok().map(|info| json!({"result":"definitely-not-sent",
+        "ticket":store.ticket,"unstarted":info,"startup":"unstarted","diagnostic":info["reason"]})))
+}
+
+pub(crate) fn workstation_unstarted_and_clean(state: &Path, ticket: &Value) -> Result<bool> {
+    let (unit, guard) = unit_lock_file(state, field(ticket, "unit")?)?;
+    guard.try_lock_shared()?;
+    let store = current_store(&unit, ticket)?;
+    if ticket["workstationProtocol"] != 1 {
+        return Ok(false);
+    }
+    if store.authorizes_unstarted().unwrap_or(false) {
+        return Ok(true);
+    }
+    Ok(workstation::launch_result(&store).is_some_and(|launch| launch["result"] == "definitely-not-sent")
+        && store.proof().is_ok())
+}
+
 fn open_write_unit(state: &Path, name: &str) -> Result<(PathBuf, File)> {
     let (unit, guard) = unit_lock_file(state, name)?;
     Ok((unit, lock_for_write(state, guard)?))
@@ -468,12 +502,22 @@ pub(crate) enum RuntimeState {
 pub(crate) struct RuntimeBinding {
     token: String,
     pub worker: Value,
+    pub codex_process: Value,
     service: Value,
     kernel: Value,
     pub state: RuntimeState,
 }
 
 impl RuntimeBinding {
+    pub fn rollout_pid(&self, scoped: bool) -> Option<u64> {
+        let writer = if scoped { &self.codex_process } else { &self.worker };
+        if store::process_state(writer) == "alive" {
+            writer["pid"].as_u64()
+        } else {
+            None
+        }
+    }
+
     pub fn sign_cursor(&self, bytes: &[u8]) -> String {
         store::sign(&self.token, bytes)
     }
@@ -515,6 +559,8 @@ pub(crate) fn runtime_binding(state: &Path, ticket: &Value) -> Result<Option<Run
     let mut binding = RuntimeBinding {
         token: target.token.clone(),
         worker: ready["worker"].clone(),
+        codex_process: target.signed("codex-entered").ok()
+            .map(|entered| entered["process"].clone()).unwrap_or(Value::Null),
         service: ready["service"].clone(),
         kernel: ready["kernel"].clone(),
         state: RuntimeState::Exited,
@@ -691,6 +737,21 @@ pub(crate) fn assignment_operation(state: &Path, ticket: &Value, op: &str) -> (V
         let legacy = ticket.get("version").is_none();
         let exact =
             ordered && !legacy && current.as_ref().is_some_and(|(_, s)| s.ticket == *ticket);
+        if op == "inspect" && exact && ticket["workstationProtocol"] == 1 {
+            let proof = target.proof().ok();
+            if let Some(mut answer) = workstation::launch_result(&target)
+                .filter(|answer| answer["result"] == "definitely-not-sent")
+            {
+                if proof.is_some() {
+                    answer["cleanup"] = json!("confirmed");
+                }
+                return Ok(answer);
+            }
+            if target.signed("ready").is_ok() && workstation::launch_result(&target).is_none() {
+                return Ok(json!({"result":"uncertain","startup":"authorized",
+                    "cleanup":if proof.is_some() {"confirmed"} else {"unknown"}}));
+            }
+        }
         if let Ok(proof) = target.proof() {
             if ordered && (!legacy || target.current_proof().is_ok()) {
                 return Ok(terminal_reply(&target, proof, op));
@@ -750,12 +811,17 @@ fn unsent_close(op: &str, exact: bool, sent: bool, answer: &Value) -> bool {
 }
 
 fn terminal_reply(store: &Store, proof: Value, op: &str) -> Value {
-    if matches!(op, "input" | "resize") {
+    let mut answer = if matches!(op, "input" | "resize") {
         json!({"result":"definitely-not-sent", "delivery":"definitely-not-sent",
                "cleanup":"confirmed", "proof":proof, "ticket":store.ticket})
     } else {
         json!({"result":"completed", "proof":proof, "ticket":store.ticket})
+    };
+    if store.ticket["workstationProtocol"] == 1 && store.signed("workstation-revoked").is_ok() {
+        answer["category"] = json!("workstation_revoked");
+        answer["diagnostic"] = json!("workstation owner or policy is no longer active");
     }
+    answer
 }
 
 // A directed operation addresses the authenticated runtime of this exact ticket.
@@ -970,6 +1036,7 @@ pub(crate) fn assignment_ready(state: &Path, unit: &str, row: &Value) -> Result<
             .all(|ticket| ticket.is_null() || ticket == &store.ticket)
         && store::ordered(&path, &store)?
         && store.signed("ready").is_ok()
+        && (store.ticket["workstationProtocol"] != 1 || store.signed("codex-entered").is_ok())
         // Do not accept evidence from a generation replaced during the read.
         && store::current(&path)?
             .is_some_and(|(_, selected)| selected.ticket == store.ticket))

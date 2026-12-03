@@ -167,7 +167,19 @@ fn run() -> anyhow::Result<ExitCode> {
             )?));
         }
         #[cfg(target_os = "linux")]
-        Some("--workstation-stage") => bundled::workstation::stage(&args)?,
+        Some("--workstation-stage") => return bundled::workstation::stage(&args),
+        #[cfg(target_os = "linux")]
+        Some("--workstation-isolate") => bundled::workstation::isolate(&args)?,
+        #[cfg(target_os = "linux")]
+        Some("--workstation-candidate-hash") if args.len() == 1 => {
+            println!("{}", workflow::workstation::candidate::hash(Path::new(&args[0]))?);
+        }
+        #[cfg(target_os = "linux")]
+        Some("--workstation-callback") if args.is_empty() => {
+            let bytes = bundled::workstation::read_callback_payload()?;
+            let request: workflow::messages::ScopedCallback<std::path::PathBuf, String> = serde_json::from_slice(&bytes)?;
+            println!("{}", request.run()?);
+        }
         Some("--kernel") if args.is_empty() => kernel::run()?,
         #[cfg(windows)]
         Some("--windows-bundled") if args.is_empty() => workflow::backend::windows::runtime()?,
@@ -376,7 +388,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 }
             };
             #[cfg(target_os = "linux")]
-            if let Some(receipt) = bundled::workstation::forward("done", &args)? {
+            if let Some(receipt) = bundled::workstation::forward(&workflow::messages::ScopedCallback::Done(request))? {
                 println!("{receipt}");
                 return Ok(ExitCode::SUCCESS);
             }
@@ -395,7 +407,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 }
             };
             #[cfg(target_os = "linux")]
-            if let Some(receipt) = bundled::workstation::forward("ask", &args)? {
+            if let Some(receipt) = bundled::workstation::forward(&workflow::messages::ScopedCallback::Ask(request))? {
                 println!("{receipt}");
                 return Ok(ExitCode::SUCCESS);
             }

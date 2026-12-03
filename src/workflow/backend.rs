@@ -550,7 +550,9 @@ pub(super) fn require_callback_start(_state: &Path, _row: &Value) -> Result<()> 
         );
     }
     #[cfg(target_os = "linux")]
-    if _row["backend"] == "bundled" && _row["bundledStartupCommit"] == true {
+    if _row["backend"] == "bundled"
+        && (_row["bundledStartupCommit"] == true || _row["workstation"].is_object())
+    {
         let id = _row["dispatch"].as_str().context("missing bundled dispatch ID")?;
         let execution = execution_row(_row)?;
         ensure!(

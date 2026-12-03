@@ -121,6 +121,7 @@ pub fn guard(
         Ok(match status.code() {
             Some(0) => "closed",
             Some(10) => "exited",
+            Some(11) => "closed",
             _ => "faulted",
         })
     })();
@@ -309,26 +310,34 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
     }
     let mut scoped_spec = None;
     let mut callback = None;
+    let mut scope_grant = None;
     let store = std::sync::Arc::new(store);
     if let Some(binding) = spec["request"].get("workstation") {
         let grant: crate::workflow::workstation::Grant = serde_json::from_value(binding.clone())?;
         let mut scoped = spec.clone();
         let request = &mut scoped["request"];
-        let (socket, listener) = workstation::Callback::start(state, store.clone(), request, grant.clone())?;
-        let task = PathBuf::from(field(&request["env"], "WFC_TASK")?);
-        let mut argv = workstation::sandbox(&grant, &task, Some(&socket))?;
-        argv.extend(
-            request["argv"].as_array().context("missing Codex arguments")?.iter().skip(1)
-                .map(|arg| arg.as_str().context("invalid Codex argument").map(std::ffi::OsString::from))
-                .collect::<Result<Vec<_>>>()?,
-        );
-        let argv = argv.into_iter().map(|arg| {
-            arg.into_string().map_err(|_| anyhow::anyhow!("workstation argument must be UTF-8"))
-        }).collect::<Result<Vec<_>>>()?;
+        request["env"][workstation::STAGE_SECRET] = json!(fresh());
+        let (socket, listener) = match workstation::Callback::start(state, store.clone(), request, grant.clone()) {
+            Ok(binding) => binding,
+            Err(error) => {
+                store.save_signed("codex-unstarted", json!({"phase":"callback_unavailable"}))?;
+                return Err(error);
+            }
+        };
+        let mut argv = vec![
+            std::env::current_exe()?.into_os_string().into_string().map_err(|_| anyhow::anyhow!("invalid WFC binary path"))?,
+            "--workstation-isolate".to_owned(), serde_json::to_string(&grant)?,
+            serde_json::to_string(&request["workstationTask"])?,
+            socket.into_os_string().into_string().map_err(|_| anyhow::anyhow!("invalid callback socket path"))?,
+        ];
+        for arg in request["argv"].as_array().context("missing Codex arguments")?.iter().skip(1) {
+            argv.push(arg.as_str().context("invalid Codex argument")?.to_owned());
+        }
         request["argv"] = json!(argv);
         workstation::scoped_environment(request["env"].as_object_mut().context("missing scoped environment")?);
         scoped_spec = Some(scoped);
         callback = Some(listener);
+        scope_grant = Some(grant);
     }
     let spec = scoped_spec.as_ref().unwrap_or(spec);
     let mut kernel = Kernel::start(spec)?;
@@ -345,14 +354,24 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     if let Some(callback) = &callback {
-        callback.wait_for_stage()?;
+        callback.wait_for_stage(&store)?;
     }
     let details = json!({"kernel":store::identity(kernel.child.id())?,"kernel_generation":kernel.generation,
         "worker":store::identity(pid)?, "endpoint":listener.local_addr()?.port()});
     writeln!(io::stdout().lock(), "{details}")?;
     let mut next_poll = Instant::now();
+    let mut next_authorization = Instant::now();
     let mut last_input = 0u64;
     loop {
+        if let Some(grant) = &scope_grant {
+            if Instant::now() >= next_authorization {
+                if grant.check_live_owner(state).is_err() {
+                    store.save_signed("workstation-revoked", json!({"reason":"authorization_no_longer_current"}))?;
+                    return Ok(11);
+                }
+                next_authorization = Instant::now() + Duration::from_millis(500);
+            }
+        }
         if Instant::now() >= next_poll {
             let view = kernel.call("read", json!({}))?;
             ensure!(
@@ -396,6 +415,10 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
                 "input" | "read" | "inspect" | "resize" => {
                     let (kernel_op, data) = match op {
                         "input" => {
+                            if scope_grant.as_ref().is_some_and(|grant| grant.check_live_owner(state).is_err()) {
+                                store.save_signed("workstation-revoked", json!({"reason":"authorization_no_longer_current"}))?;
+                                return Ok(11);
+                            }
                             // Reserve before touching the PTY. A lost acknowledgement never replays bytes.
                             last_input += 1;
                             ("input", json!({"text":req["text"]}))

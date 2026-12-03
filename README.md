@@ -108,30 +108,37 @@ bundled 回复适用于当前 Codex 会话中可识别的输入框。先在原�
 
 #### Linux 受管工位
 
-已授权的 Linux 总控可用 `WFC_WORKSTATION_CONFIG` 指定一份绝对路径的 JSON 配置，再用原来的 `wfc dispatch --host codex --backend bundled --scope S --role R --task FILE --cwd DIR --report FILE` 派工。先用现有 owner 流程管理 scope，派工时使用该 scope 的当前凭据。由总控私有保存配置，并预先为每个工位分配独占目录。实施工位用 `implement`，独审工位用 `review`，其 `cwd` 指向总控已冻结的候选目录。
+已授权的总控可将 `WFC_WORKSTATION_CONFIG` 指向分配根目录下的 `.wfc-policy.json`，再用 `wfc dispatch --host codex --backend bundled --scope S --role R --task FILE --cwd DIR --report FILE` 派工。分配根首次使用时写入控制域绑定，后续使用同一个控制器状态目录。先按现有 owner 流程管理 scope，再使用当前凭据派工。
 
 ```json
-[
-  {
-    "id": "ticket-77-review",
-    "scope": "project",
-    "role": "review",
-    "access": "review",
-    "cwd": "/srv/project-workers/77/candidate",
-    "tasks": "/srv/project-workers/77/review-tasks",
-    "reports": "/srv/project-workers/77/review-reports",
-    "runtime": "/srv/project-workers/77/review-runtime",
-    "codex": "/srv/worker-tools/codex",
-    "expiresAt": 1800000000
-  }
-]
+{
+  "controllerState": "/srv/project-router/state",
+  "allocationRoot": "/srv/project-workers",
+  "seats": [
+    {
+      "id": "ticket-77-review",
+      "scope": "project",
+      "role": "review",
+      "access": "review",
+      "cwd": "/srv/project-workers/ticket-77-review/candidate",
+      "tasks": "/srv/project-workers/ticket-77-review/tasks",
+      "reports": "/srv/project-workers/ticket-77-review/reports",
+      "runtime": "/srv/project-workers/ticket-77-review/runtime",
+      "codex": "/srv/worker-tools/codex",
+      "candidateSha256": "REPLACE_WITH_FROZEN_CANDIDATE_SHA256",
+      "expiresAt": 1800000000
+    }
+  ]
+}
 ```
 
-`expiresAt` 是 Unix 秒。工位目录使用真实绝对路径，由当前用户拥有且其他用户不可写。任务与报告文件分别直接放在 `tasks` 和 `reports` 下。每个工位的目录独立，工位 ID 由该 dispatch 持有。续派及恢复会重新核对原授权、scope 的 owner 代次和目录身份。若工位过期、撤回或被替换，总控应分配新的工位。已有不确定启动仍可按原 dispatch 查证。
+`expiresAt` 是 Unix 秒。由总控创建控制状态、分配根及各工位目录，使用真实绝对路径，禁止其他用户写入。四个工位目录须直接位于该工位 ID 的子目录下。任务与报告文件分别直接放在 `tasks` 和 `reports` 下。把已冻结的独审候选复制到 `cwd`，用 `wfc --workstation-candidate-hash DIR` 生成内容校验值。实施工位用 `implement`，省略 `candidateSha256`。链接工作树可配置同项目共享 Git 元数据目录 `gitRead`，该目录和工作树的 Git 指针均只读。代码提交及工作树创建由已获授权的外层入口执行。
 
-工位启动需要现成的 `/usr/bin/bwrap`、可创建隔离命名空间的 Linux，以及可用的用户 systemd 服务和 cgroup v2 委派，或显式提供的已委派 cgroup。启动前会在实际挂载边界里测试写入，并在服务内验证 `Delegate=yes` 和子 cgroup。Codex 使用配置中的原生可执行文件和工位自己的 `runtime/codex`，应由有权的宿主入口预先配置该工位独立的模型认证。作用域内可写的宿主目录为报告、私有运行目录，以及实施工位的工作树。独审候选和任务目录使用只读挂载。链接工作树可配置可选的 `gitRead`，指向同一项目的共享 Git 目录并以只读方式挂载。提交和分支更新由已有授权的外层入口执行。工位支持默认 Codex 沙箱选项。
+受管工位需要支持描述符挂载的 `/usr/bin/bwrap`、Linux 用户、PID、IPC 和网络命名空间，以及现成的用户 systemd 服务和实际 cgroup v2 委派，或显式提供的已委派 cgroup。工位的 `modelAccess` 为 `isolated-no-egress`，宿主网络与宿主本地服务不进入工位。当前 CLI 支持无出口的工位。原生在线模型会话需要已获授权的独立出口接入与工位私有认证，属于待验的部署能力。工位的私有 Codex 配置位于 `runtime/codex`。
 
-在沙箱内仍使用 `"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"`。专用回调把完成回报送给原总控，由现有收件箱生成数字回执。使用原编号 ACK。总控状态目录和已有启动配置留在外层。已确认的前置失败在原派工记录中显示 `definitely-not-sent` 和具体原因。启动后缺少足以判断的证据时，状态保留为 `uncertain`。
+原始派工参数重复提交时沿用原派工号。后端启动意图前的中断可按原号恢复。启动意图已经登记时，读取原票据的签名证据。启动阶段标明挂载就绪、总控授权、实际进入 Codex 或已证实未执行，缺证据则保持 `uncertain`。续派、恢复和输入提交重新核对原工位。已运行的工位若到期、被撤回或 owner 换代，会由原执行组清理。已证实未执行且已确认清理时，可按原号 `close` 并记录工位释放。
+
+工位内用 `"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"` 回报。原收件箱生成可重放的数字回执。在 `wait` 和 `status` 的回执中，`reportSnapshot` 提供受控报告副本、SHA-256 和大小，读取报告时使用该副本。它也属于 scoped 回执的 canonical 正文。ACK 沿用原数值或稳定消息号，正文沿用排序、分隔符保留空格的 UTF-8 JSON。
 
 回执包含 dispatch、round、attempt、host、backend、scope、role、label 和报告绝对路径。省略 scope 会分配新值。默认 role 来自报告目录名最后一个连字符后的部分。Codex 的 git/network 开关作用于宿主参数，OpenCode 和 Claude 的回执会说明这些开关的处理结果。
 

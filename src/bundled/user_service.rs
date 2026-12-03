@@ -437,11 +437,19 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
     if let Some(error) = &failure {
         let _ = cancel_unconsumed(state, store, spec, &format!("{error:#}"));
     }
-    if let Ok(identity) = store.signed("ready").and_then(|identity| {
-        File::open(&store.run)?.sync_all()?;
-        Ok(identity)
-    }) {
-        return Ok(json!({"result":"accepted","ticket":ticket,"identity":identity}));
+    let deadline = Instant::now() + startup_time_remaining(context).unwrap_or_default();
+    loop {
+        if let Some(answer) = workstation::launch_result(store) {
+            if File::open(&store.run).and_then(|dir| dir.sync_all()).is_ok() {
+                return Ok(answer);
+            }
+        }
+        if ticket["workstationProtocol"] != 1 || store.signed("ready").is_err()
+            || Instant::now() >= deadline || store.proof().is_ok()
+        {
+            break;
+        }
+        thread::sleep(TICK);
     }
     if let Ok(info) = store.signed("unstarted") {
         return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
@@ -457,6 +465,9 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
     let mut answer = json!({"result":"uncertain","ticket":ticket,
         "diagnostic":failure.map_or_else(|| "bundled user service exited before ready; inspect the original dispatch".to_owned(),
             |error| format!("bundled user service did not confirm startup: {error:#}"))});
+    if ticket["workstationProtocol"] == 1 && store.signed("ready").is_ok() {
+        answer["startup"] = json!("authorized");
+    }
     if let Ok(prepared) = store.signed("prepared") {
         if store.startup_decision(&prepared).ok().flatten() == Some(StartupDecision::Aborted) {
             answer["startup"] = json!("aborted");

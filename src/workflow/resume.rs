@@ -158,8 +158,7 @@ impl<'a> Resume<'a> {
         }
         super::workstation::recheck_row(&state, &row, &generation)?;
         if let Some(grant) = super::workstation::on_row(&row)? {
-            let task = Path::new(row["task"].as_str().context("missing original task")?);
-            crate::bundled::workstation::preflight(&grant, task)?;
+            crate::bundled::workstation::preflight(&grant, &row["workstationTask"])?;
             crate::bundled::require_delegation()?;
         }
         if herdr {
@@ -753,11 +752,15 @@ fn conversation(old: &Value, next: &Value) -> Result<Uuid> {
         )?)
     };
     let home = Path::new(next["codexHome"].as_str().context("missing Codex home")?);
+    let cwd = old["cwd"].as_str().context("missing original cwd")?;
+    if let Some(grant) = super::workstation::on_row(old)? {
+        ensure!(home == grant.runtime().join("codex"), "wrong workstation Codex home");
+        return scoped_conversation(&grant.sessions()?, known, cwd, &original_hash);
+    }
     ensure!(
         home.canonicalize()?.as_path() == home && home.is_dir(),
         "configured Codex home is not a verified directory"
     );
-    let cwd = old["cwd"].as_str().context("missing original cwd")?;
     let root = home.join("sessions");
     let mut dirs = vec![root];
     let mut files = Vec::new();
@@ -803,4 +806,39 @@ fn matches_rollout(path: &Path, id: Uuid, cwd: &str, brief_hash: &str) -> Result
         .open(path)?;
     ensure!(file.metadata()?.is_file(), "invalid rollout file");
     Ok(super::codex_rollout::opening_matches(&file, 4 * 1024 * 1024, id, cwd, Some(brief_hash), true)?)
+}
+
+fn scoped_conversation(root: &fs::File, known: Option<Uuid>, cwd: &str, brief: &str) -> Result<Uuid> {
+    use super::workstation::paths;
+    let mut stack = vec![(root.try_clone()?, 0)];
+    let mut entries = 0;
+    let mut candidates = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut seen = std::collections::HashSet::new();
+    let mut found = None;
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in paths::entries(&dir)? {
+            entries += 1;
+            ensure!(entries <= 4096 && std::time::Instant::now() < deadline, "Codex session search exceeded its budget");
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = Path::new(&name);
+            if entry.file_type()?.is_dir() {
+                ensure!(depth < 8, "Codex session directories are too deeply nested");
+                stack.push((paths::child(&dir, name)?, depth + 1));
+            } else if let Some(id) = super::codex_rollout::id(name) {
+                if known.is_some_and(|known| known != id) {
+                    continue;
+                }
+                ensure!(seen.insert(id), "duplicate Codex session identity");
+                candidates += 1;
+                ensure!(candidates <= 32, "too many possible Codex rollout files");
+                let candidate = paths::regular(&paths::child(&dir, name)?)?;
+                if super::codex_rollout::opening_matches(&candidate, 4 * 1024 * 1024, id, cwd, Some(brief), true)? {
+                    ensure!(found.replace(id).is_none(), "multiple Codex rollouts match the original assignment");
+                }
+            }
+        }
+    }
+    found.context("no rollout matches the original assignment")
 }

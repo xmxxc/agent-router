@@ -199,7 +199,13 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
     }
     let _scope_lock = controller::lock_scope(&state, scope)?;
     authorize()?;
-    close_locked(&state, &record)
+    let mut result = close_locked(&state, &record)?;
+    if record["workstation"].is_object()
+        && super::workstation::release_unstarted(&state, &record)?
+    {
+        result["workstationReleased"] = json!(true);
+    }
+    Ok(result)
 }
 
 pub(super) fn validate_close(record: &Value) -> Result<()> {

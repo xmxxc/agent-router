@@ -486,7 +486,7 @@ impl Store {
         Ok(body["data"].clone())
     }
 
-    fn authorizes_unstarted(&self) -> Result<bool> {
+    pub(super) fn authorizes_unstarted(&self) -> Result<bool> {
         let info = self.signed("unstarted")?;
         ensure!(self.ready_body()?.is_none(), "execution reached ready");
         if self.run.join("starting.json").try_exists()? {

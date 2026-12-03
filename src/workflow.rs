@@ -177,13 +177,22 @@ impl<'a> Dispatch<'a> {
     }
 
     pub fn run(self) -> Result<Value> {
+        #[cfg(target_os = "linux")]
+        let policy = workstation::configured();
+        #[cfg(not(target_os = "linux"))]
+        let policy: Option<PathBuf> = None;
         let cwd = self
             .cwd
             .canonicalize()
             .context("resolve worker directory")?;
         ensure!(cwd.is_dir(), "--cwd must name a directory");
-        let task = self.task.canonicalize().context("resolve task file")?;
-        ensure!(task.is_file(), "--task must name a file");
+        let task = if policy.is_some() {
+            std::path::absolute(self.task)?
+        } else {
+            let task = self.task.canonicalize().context("resolve task file")?;
+            ensure!(task.is_file(), "--task must name a file");
+            task
+        };
 
         let state = writable_state_dir()?;
         let records = state.join("dispatches");
@@ -210,10 +219,6 @@ impl<'a> Dispatch<'a> {
         );
         let default_report = cwd.join(format!("report-{dispatch}.md"));
         let report = self.report.unwrap_or(&default_report);
-        #[cfg(target_os = "linux")]
-        let policy = workstation::configured();
-        #[cfg(not(target_os = "linux"))]
-        let policy: Option<PathBuf> = None;
         #[cfg(not(target_os = "linux"))]
         ensure!(env::var_os("WFC_WORKSTATION_CONFIG").is_none(), "workstation policy requires Linux");
         let report = if policy.is_some() {
@@ -242,6 +247,63 @@ impl<'a> Dispatch<'a> {
         } else {
             self.role.unwrap().to_owned()
         };
+        #[cfg(target_os = "linux")]
+        let request = policy.as_ref().zip(self.host.as_ref()).map(|(policy, host)| {
+            messages::body_hash(&json!([policy, &scope, &role, &cwd, &task, &report, host.name,
+                host.backend, host.config, host.model, host.effort, host.label, host.git, host.network]).to_string())
+        });
+        #[cfg(target_os = "linux")]
+        let (dispatch, attempt) = request.as_ref().map_or((dispatch.clone(), attempt.clone()), |key| {
+            let (dispatch, attempt) = key.split_at(32);
+            (format!("d-{dispatch}"), format!("a-{attempt}"))
+        });
+        #[cfg(target_os = "linux")]
+        let _request_lock = request.as_ref()
+            .map(|key| controller::lock_scope(&state, &format!("\0workstation:{key}"))).transpose()?;
+        #[cfg(target_os = "linux")]
+        let intent = records.join(format!("{dispatch}.workstation-intent"));
+        #[cfg(target_os = "linux")]
+        let previous = if request.is_some() {
+            authorize()?;
+            let previous = assignment::public_record(&records, &dispatch)?;
+            if let Some(prior) = previous.as_ref() {
+                ensure!(prior["workstationRequest"] == json!(request) && prior["publicationDiagnostic"].is_null(),
+                    "cannot verify original workstation request {dispatch}");
+                if prior["create"]["result"] == "accepted" {
+                    return Ok(workstation::initial_replay(prior.clone()));
+                }
+                if intent.try_exists()? {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let saved: Value = serde_json::from_reader(OpenOptions::new().read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&intent)?)?;
+                    ensure!(saved == json!({"request":request,"dispatch":dispatch,
+                        "attempt":prior["attempt"],"scope":scope}), "unverified workstation launch intent");
+                    if prior["create"]["result"] == "definitely-not-sent" {
+                        return Ok(workstation::initial_replay(prior.clone()));
+                    }
+                    if let Ok(Some(receipt)) = crate::bundled::recover_workstation_create(&state, &dispatch, &prior["attempt"]) {
+                        let _ledger = messages::lock_for_publish(&state)?;
+                        authorize()?;
+                        ensure!(assignment::public_record(&records, &dispatch)?.as_ref() == Some(prior),
+                            "workstation request changed during startup recovery");
+                        let mut recovered = prior.clone();
+                        recovered.as_object_mut().context("invalid workstation request")?.remove("createPending");
+                        workstation::bind_create(&mut recovered, receipt);
+                        write_json(&records.join(format!("{dispatch}.json")), &recovered, None)?;
+                        messages::sync_directory(&records)?;
+                        assignment::finish_publication(&records.join(format!("{dispatch}.pending")))?;
+                        return Ok(workstation::initial_replay(recovered));
+                    }
+                    return Ok(json!({"dispatch":dispatch,"attempt":prior["attempt"],
+                        "result":"uncertain","diagnostic":"original workstation launch awaits signed evidence"}));
+                }
+            } else {
+                ensure!(!intent.try_exists()?, "workstation launch intent has no recoverable dispatch {dispatch}");
+            }
+            previous
+        } else {
+            None
+        };
         let mut record = json!({
             "dispatch": dispatch, "round": round, "attempt": attempt, "role": role,
             "report": report.to_str().context("report path must be UTF-8")?, "scope": scope,
@@ -253,6 +315,21 @@ impl<'a> Dispatch<'a> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64());
         #[cfg(target_os = "linux")]
+        if let Some(request) = &request {
+            record["workstationRequest"] = json!(request);
+            if let Some(prior) = &previous {
+                record["created"] = prior["created"].clone();
+                let mut history = prior["workstationPreflightHistory"].as_array().cloned().unwrap_or_default();
+                if prior["create"]["result"] == "definitely-not-sent" {
+                    history.push(prior["create"].clone());
+                    if history.len() > 16 {
+                        history.remove(0);
+                    }
+                }
+                record["workstationPreflightHistory"] = json!(history);
+            }
+        }
+        #[cfg(target_os = "linux")]
         let record_preflight = |record: &mut Value, failure: &workstation::Preflight| -> Result<()> {
             fs::create_dir_all(&records).context("create dispatch state directory")?;
             record["create"] = json!({"result":"definitely-not-sent","category":failure.category,
@@ -260,7 +337,12 @@ impl<'a> Dispatch<'a> {
                 "scope":scope});
             record["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
             write_json(&records.join(format!("{dispatch}.json")), record, None)?;
-            messages::sync_directory(&records)
+            messages::sync_directory(&records)?;
+            #[cfg(target_os = "linux")]
+            if request.is_some() {
+                assignment::finish_publication(&records.join(format!("{dispatch}.pending")))?;
+            }
+            Ok(())
         };
         #[cfg(target_os = "linux")]
         let publish_preflight = |record: &mut Value, failure: &workstation::Preflight| -> Result<()> {
@@ -272,6 +354,8 @@ impl<'a> Dispatch<'a> {
         if policy.is_some() && self.host.is_none() {
             anyhow::bail!("workstation policy requires Linux bundled Codex dispatch");
         }
+        #[cfg(target_os = "linux")]
+        let mut _workstation_seat_lock = None;
         let mut launch = if let Some(host) = &self.host {
             let label = host::clean(host.label.unwrap_or(""));
             record["label"] = json!(if label.is_empty() {
@@ -299,14 +383,19 @@ impl<'a> Dispatch<'a> {
                             return Err(workstation::failure("workstation_unsupported",
                                 "workstations require bundled Codex with the scoped executable and default sandbox options"));
                         }
-                        let _ledger = messages::lock_for_publish(&state)?;
                         authorize()?;
                         let generation = controller::Owners::read(&state)?.public(&scope)?
                             .unwrap_or(Value::Null)["generation"].clone();
                         let grant = workstation::issue(policy, &state, &report, &record, generation)?;
+                        _workstation_seat_lock = Some(grant.lock_seat(&state)?);
+                        if let Some(prior) = previous.as_ref().filter(|row| row["createPending"] == true) {
+                            ensure!(prior["workstation"] == json!(grant), "cannot change an already reserved workstation grant");
+                        }
                         record["workstation"] = json!(grant);
+                        record["modelAccess"] = json!("isolated-no-egress");
+                        record["workstationTask"] = grant.task_binding(&task)?;
                         grant.check_available(&state)?;
-                        crate::bundled::workstation::preflight(&grant, &task)?;
+                        crate::bundled::workstation::preflight(&grant, &record["workstationTask"])?;
                     }
                     Ok(())
                 };
@@ -436,6 +525,26 @@ impl<'a> Dispatch<'a> {
             // including dispatching their own workers.
             let callback = (managed || launch.is_some())
                 .then(|| bind_worker_callback(&mut record, launch.as_mut()));
+            #[cfg(target_os = "linux")]
+            let pending = if request.is_some() {
+                let pending = records.join(format!("{dispatch}.pending"));
+                // The per-request lock excludes writers. Without a durable
+                // intent, no backend effect could follow this reservation.
+                ensure!(!intent.try_exists()?, "workstation launch already attempted");
+                write_json(&pending, &record, None)?;
+                messages::sync_directory(&records)?;
+                if previous.is_some() {
+                    match fs::remove_file(records.join(format!("{dispatch}.json"))) {
+                        Ok(()) => messages::sync_directory(&records)?,
+                        Err(error) if error.kind() == ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                pending
+            } else {
+                assignment::reserve(&records, &dispatch, &record)?
+            };
+            #[cfg(not(target_os = "linux"))]
             let pending = assignment::reserve(&records, &dispatch, &record)?;
             #[cfg(target_os = "linux")]
             let claim = || -> Result<()> {
@@ -444,6 +553,7 @@ impl<'a> Dispatch<'a> {
                 let generation = controller::Owners::read(&state)?.public(&scope)?
                     .unwrap_or(Value::Null)["generation"].clone();
                 grant.recheck(&state, &generation)?;
+                ensure!(grant.task_binding(&task)? == record["workstationTask"], "workstation task was replaced");
                 grant.check_available(&state)?;
                 grant.check_claim(&state, true)
             };
@@ -469,6 +579,11 @@ impl<'a> Dispatch<'a> {
                 if record["backend"] == "bundled" {
                     // A backend error may happen after a guardian saw the request.
                     preserve_binding = true;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(request) = &request {
+                    write_json(&intent, &json!({"request":request,"dispatch":dispatch,"attempt":attempt,"scope":scope}), None)?;
+                    messages::sync_directory(&records)?;
                 }
                 let answer = backend::create(&state, &record, launch, token.as_deref());
                 #[cfg(target_os = "linux")]

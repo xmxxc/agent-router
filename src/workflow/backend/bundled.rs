@@ -64,7 +64,7 @@ pub(super) fn create(
 fn launch_request(row: &Value, mut launch: Launch) -> Result<Value> {
     if let Some(grant) = workstation::on_row(row)? {
         return Ok(json!({"op":"create","unit":row["dispatch"],"attempt":row["attempt"],
-            "cwd":row["cwd"],"argv":launch.argv,"env":launch.env,"workstation":grant}));
+            "cwd":row["cwd"],"argv":launch.argv,"env":launch.env,"workstation":grant,"workstationTask":row["workstationTask"]}));
     }
     for (name, value) in env::vars_os() {
         let name = name
