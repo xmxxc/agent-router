@@ -204,6 +204,11 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
     let mut record = super::assignment::workstation_record(&dir, id)?.context("dispatch disappeared")?;
     ensure!(record_scope(&record) == Some(scope), "dispatch scope changed before close");
     if record["workstationRequest"].is_string() {
+        if let Some(recovered) = super::resume::recover_unstarted_workstation_resume(
+            &state, &record, || authorize().map(|_| ()),
+        )? {
+            record = recovered;
+        }
         require_resolved_resume(&record)?;
     }
     let initial = super::workstation::is_initial_attempt(&record);

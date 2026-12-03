@@ -3,6 +3,8 @@ use anyhow::{bail, ensure, Context, Result};
 pub(crate) mod candidate;
 pub(crate) mod mounts;
 pub(crate) mod paths;
+#[cfg(test)]
+mod tests;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -58,6 +60,14 @@ struct Policy {
 }
 
 type FileStamp = (u64, u64, i64, i64, u64);
+type MountRoots<'a> = [(fs::File, &'a Path, bool); 4];
+type LaunchTools = [(fs::File, PathBuf); 3];
+
+struct VerifiedPaths<'a> {
+    roots: MountRoots<'a>,
+    tools: LaunchTools,
+}
+
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +127,11 @@ pub(super) fn is_preflight(category: &str) -> bool {
     )
 }
 
+fn missing_path(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == ErrorKind::NotFound)
+}
+
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -145,6 +160,11 @@ fn regular(path: &Path) -> Result<fs::Metadata> {
     let metadata = paths::absolute(path)
         .with_context(|| format!("inspect {}", path.display()))?
         .metadata()?;
+    check_regular(path, &metadata)?;
+    Ok(metadata)
+}
+
+fn check_regular(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
             && metadata.is_file()
@@ -152,11 +172,12 @@ fn regular(path: &Path) -> Result<fs::Metadata> {
         "expected a canonical unaliased regular file at {}",
         path.display()
     );
-    Ok(metadata)
+    Ok(())
 }
 
-fn executable(path: &Path) -> Result<FileStamp> {
-    let metadata = regular(path)?;
+fn executable(path: &Path, file: &fs::File) -> Result<FileStamp> {
+    let metadata = file.metadata()?;
+    check_regular(path, &metadata)?;
     ensure!(
         matches!(metadata.uid(), 0) || metadata.uid() == unsafe { libc::geteuid() },
         "scoped executable has an untrusted owner"
@@ -208,7 +229,7 @@ fn read_policy(path: &Path) -> Result<Policy> {
 }
 
 fn check_policy_layout(policy: &Policy, policy_path: &Path, mounts: &mounts::Snapshot) -> Result<()> {
-    let (allocation, _) = mounts.allocation(&policy.allocation_root, &policy.controller_state)?;
+    let (allocation, _, _) = mounts.allocation(&policy.allocation_root, &policy.controller_state)?;
     let mut roots = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -306,7 +327,7 @@ pub(super) fn issue(
             controller_state: definition.controller_state,
             allocation_root: definition.allocation_root,
             authority,
-            executable: executable(&seat.codex)?,
+            executable: executable(&seat.codex, &paths::absolute(&seat.codex)?)?,
             git_marker: git_entry(&seat.cwd)?
                 .as_ref()
                 .map(|file| file.metadata().map(|meta| paths::stamp(&meta)))
@@ -391,7 +412,9 @@ pub(crate) fn on_row(row: &Value) -> Result<Option<Grant>> {
 }
 
 impl Grant {
-    pub(crate) fn host_mount_sources(&self) -> Result<Vec<(fs::File, PathBuf, bool)>> {
+    pub(crate) fn host_mount_sources(
+        &self, wfc_destination: &Path, codex_destination: &Path,
+    ) -> Result<(fs::File, Vec<(fs::File, PathBuf, bool)>)> {
         let mounts = mounts::Snapshot::read()?;
         let mut sources: Vec<_> = mounts
             .system_sources(&[&self.controller_state, &self.allocation_root])?
@@ -404,7 +427,47 @@ impl Grant {
         if let Some(path) = self.git_read() {
             sources.push((self.checked_git_read(path, &mounts)?, path.to_owned(), false));
         }
-        Ok(sources)
+        let [(launcher, _), (wfc, _), (codex, _)] = self.checked_tools(&mounts)?;
+        sources.push((wfc, wfc_destination.to_owned(), false));
+        sources.push((codex, codex_destination.to_owned(), false));
+        Ok((launcher, sources))
+    }
+
+    fn checked_tools(&self, mounts: &mounts::Snapshot) -> Result<LaunchTools> {
+        let launcher_path = PathBuf::from(mounts::BWRAP);
+        let launcher = paths::absolute(&launcher_path).map_err(|error| {
+            if missing_path(&error) {
+                failure("workstation_unsupported", "missing workstation isolation launcher /usr/bin/bwrap")
+            } else {
+                error
+            }
+        })?;
+        let wfc_path = env::current_exe()?;
+        let wfc = fs::File::open("/proc/self/exe")?;
+        let installed = launcher.metadata()?;
+        let bin_dir = paths::root(Path::new("/usr/bin"))?.metadata()?;
+        ensure!(
+            installed.is_file() && installed.mode() & 0o111 != 0
+                && (installed.mode() | bin_dir.mode()) & 0o022 == 0
+                && installed.uid() == bin_dir.uid(),
+            "untrusted workstation launcher at {}", launcher_path.display()
+        );
+        // WFC is the already-verified running controller executable. Its
+        // descriptor also has to lie outside every writable grant.
+        let running = wfc.metadata()?;
+        ensure!(
+            running.is_file() && running.mode() & 0o111 != 0 && running.mode() & 0o002 == 0,
+            "untrusted running WFC executable at {}", wfc_path.display()
+        );
+        let codex = paths::absolute(self.codex())?;
+        ensure!(
+            executable(self.codex(), &codex)? == self.executable,
+            "scoped executable was replaced"
+        );
+        let private = [self.controller_state.as_path(), self.allocation_root.as_path()];
+        let tools = [(launcher, launcher_path), (wfc, wfc_path), (codex, self.codex().to_owned())];
+        mounts.check_tool_sources(&tools, &private)?;
+        Ok(tools)
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -464,7 +527,7 @@ impl Grant {
     // silently authorize replacement paths for an existing dispatch.
     fn recheck(
         &self, state: &Path, generation: &Value, mounts: &mounts::Snapshot,
-    ) -> Result<[(fs::File, &Path, bool); 4]> {
+    ) -> Result<VerifiedPaths<'_>> {
         self.check_expiry()?;
         let current = || -> Result<_> {
             ensure!(
@@ -480,9 +543,9 @@ impl Grant {
                 },
                 "workstation permission was withdrawn or changed"
             );
-            let roots = self.check_paths(state, mounts)?;
+            let paths = self.check_paths(state, mounts)?;
             self.check_domain(false)?;
-            Ok(roots)
+            Ok(paths)
         };
         current().map_err(|error| failure("workstation_stale", format!("{error:#}")))
     }
@@ -559,35 +622,48 @@ impl Grant {
         Ok(())
     }
 
-    /// The same checked file descriptors are passed to bwrap as mount sources.
-    fn mount_roots(&self, mounts: &mounts::Snapshot) -> Result<[(fs::File, &Path, bool); 4]> {
-        let (allocation, controller) = mounts.allocation(&self.allocation_root, &self.controller_state)?;
+    fn checked_allocation<'a>(
+        &self, mounts: &'a mounts::Snapshot,
+    ) -> Result<(fs::File, mounts::Backing<'a>)> {
+        let (allocation, controller, backing) =
+            mounts.allocation(&self.allocation_root, &self.controller_state)?;
         ensure!(
             self.authority == [
-                    paths::identity(&controller.metadata()?),
-                    paths::identity(&allocation.metadata()?),
-                ],
+                paths::identity(&controller.metadata()?),
+                paths::identity(&allocation.metadata()?),
+            ],
             "workstation controller or allocation root changed"
         );
-        let open = |path: &Path, index: usize| -> Result<fs::File> {
-            let file = paths::child(&allocation, path.strip_prefix(&self.allocation_root)?)?;
-            let meta = file.metadata()?;
-            check_directory(path, &meta)?;
-            ensure!(paths::identity(&meta) == self.directories[index],
-                "workstation directory was replaced at {}", path.display());
-            Ok(file)
-        };
+        Ok((allocation, backing))
+    }
+
+    fn open_root(&self, allocation: &fs::File, path: &Path, index: usize) -> Result<fs::File> {
+        let relative = path.strip_prefix(&self.allocation_root)?;
+        let file = paths::child(allocation, relative)?;
+        let meta = file.metadata()?;
+        check_directory(path, &meta)?;
+        ensure!(
+            paths::identity(&meta) == self.directories[index],
+            "workstation directory was replaced at {}",
+            path.display()
+        );
+        Ok(file)
+    }
+
+    /// The same checked file descriptors are passed to bwrap as mount sources.
+    fn mount_roots(&self, mounts: &mounts::Snapshot) -> Result<MountRoots<'_>> {
+        let (allocation, _) = self.checked_allocation(mounts)?;
         Ok([
-            (open(self.cwd(), 0)?, self.cwd(), self.writes_cwd()),
-            (open(self.reports(), 1)?, self.reports(), true),
-            (open(self.runtime(), 2)?, self.runtime(), true),
-            (open(self.tasks(), 3)?, self.tasks(), false),
+            (self.open_root(&allocation, self.cwd(), 0)?, self.cwd(), self.writes_cwd()),
+            (self.open_root(&allocation, self.reports(), 1)?, self.reports(), true),
+            (self.open_root(&allocation, self.runtime(), 2)?, self.runtime(), true),
+            (self.open_root(&allocation, self.tasks(), 3)?, self.tasks(), false),
         ])
     }
 
     fn check_paths(
         &self, state: &Path, mounts: &mounts::Snapshot,
-    ) -> Result<[(fs::File, &Path, bool); 4]> {
+    ) -> Result<VerifiedPaths<'_>> {
         ensure!(state == self.controller_state, "workstation controller state changed");
         let roots = self.mount_roots(mounts)?;
         directory(&self.allocation_root.join(&self.seat.id))?;
@@ -612,14 +688,7 @@ impl Grant {
                 root.display()
             );
         }
-        ensure!(
-            sensitive.iter().all(|path| !overlaps(self.codex(), path)),
-            "workstation Codex binary overlaps controller state or policy"
-        );
-        ensure!(
-            executable(self.codex())? == self.executable,
-            "scoped executable was replaced"
-        );
+        let tools = self.checked_tools(mounts)?;
         if let Some(git) = self.git_read() {
             ensure!(
                 !protected_mount(git) && sensitive.iter().all(|path| !overlaps(git, path)),
@@ -656,7 +725,7 @@ impl Grant {
                 root.display()
             );
         }
-        Ok(roots)
+        Ok(VerifiedPaths { roots, tools })
     }
 
     fn checked_git_read(&self, path: &Path, mounts: &mounts::Snapshot) -> Result<fs::File> {
@@ -667,7 +736,8 @@ impl Grant {
             Some(paths::identity(&metadata)) == self.git_identity,
             "workstation Git directory was replaced"
         );
-        mounts.check_git_source(path, &file, &[&self.controller_state, &self.allocation_root])?;
+        mounts.check_source(path, &file, &[&self.controller_state, &self.allocation_root])
+            .context("verify shared Git mount backing")?;
         Ok(file)
     }
 
@@ -862,14 +932,6 @@ impl Grant {
         }
         Ok(marker)
     }
-    pub(crate) fn check_binary_path(&self, path: &Path) -> Result<()> {
-        ensure!(
-            self.seat.roots().iter().all(|root| !overlaps(root, path)),
-            "worker isolation cannot launch WFC from a workstation root"
-        );
-        Ok(())
-    }
-
     fn claim_path(&self, state: &Path) -> PathBuf {
         state.join("workstations").join(format!(
             "{}.json",
@@ -880,24 +942,30 @@ impl Grant {
     pub(super) fn check_available(&self, state: &Path) -> Result<()> {
         let mounts = mounts::Snapshot::read()?;
         let roots = self.mount_roots(&mounts)?;
-        self.check_claims(state, &mounts, &roots)
+        let tools = self.checked_tools(&mounts)?;
+        self.check_claims(state, &mounts, &roots, &tools)
     }
 
     pub(super) fn recheck_available(&self, state: &Path, generation: &Value) -> Result<()> {
         let mounts = mounts::Snapshot::read()?;
-        let roots = self.recheck(state, generation, &mounts)?;
-        self.check_claims(state, &mounts, &roots)
+        let paths = self.recheck(state, generation, &mounts)?;
+        self.check_claims(state, &mounts, &paths.roots, &paths.tools)
     }
 
     fn check_claims(
-        &self, state: &Path, mounts: &mounts::Snapshot, roots: &[(fs::File, &Path, bool); 4],
+        &self, state: &Path, mounts: &mounts::Snapshot,
+        roots: &MountRoots<'_>, tools: &[(fs::File, PathBuf)],
     ) -> Result<()> {
         let claims = match fs::read_dir(state.join("workstations")) {
             Ok(claims) => claims,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("check workstation assignments"),
         };
+        let (allocation, backing) = self.checked_allocation(mounts)?;
         let proposed = mounts.grant_backings(roots)?;
+        let tools = tools.iter()
+            .map(|(file, path)| mounts.backing(path, file))
+            .collect::<Result<Vec<_>>>()?;
         for claim in claims {
             let claim = claim?;
             if claim.path().extension() != Some("json".as_ref()) {
@@ -908,29 +976,97 @@ impl Grant {
                 continue;
             }
             if old.seat.id == self.seat.id
-                || old
-                    .directories
-                    .iter()
-                    .any(|id| self.directories.contains(id))
-                || old
-                    .seat
-                    .paths()
-                    .any(|old| self.seat.paths().any(|path| overlaps(old, path)))
+                || old.seat.paths().any(|old| self.seat.paths().any(|path| overlaps(old, path)))
             {
                 return Err(failure(
                     "workstation_stale",
                     "workstation overlaps an existing dispatch grant",
                 ));
             }
-            match old.mount_roots(mounts) {
-                Ok(roots) if !mounts::grants_overlap(&proposed, &mounts.grant_backings(&roots)?) => (),
-                Ok(_) => return Err(failure(
-                    "workstation_stale", "workstation backing overlaps an existing dispatch grant",
-                )),
-                Err(_) if old.execution_clean(state).unwrap_or(false) => (),
-                Err(error) => return Err(failure(
-                    "workstation_stale", format!("cannot verify active workstation backing: {error:#}"),
-                )),
+            let distinct;
+            let (old_root, old_backing) = if old.allocation_root == self.allocation_root
+                && old.controller_state == self.controller_state && old.authority == self.authority
+            {
+                (&allocation, &backing)
+            } else {
+                distinct = match old.checked_allocation(mounts) {
+                    Ok(bound) => bound,
+                    Err(error) if missing_path(&error)
+                        && old.controller_state == state
+                        && paths::identity(&directory(state)?) == old.authority[0]
+                        && old.execution_clean(state).unwrap_or(false) => {
+                        // Allocation roots are ordinary directories. Resolve
+                        // the former location through the surviving parent.
+                        let parent = old.allocation_root.parent().context("missing allocation parent")?;
+                        let name = old.allocation_root.file_name().context("missing allocation directory name")?;
+                        let (device, parent_backing) = mounts.backing(parent, &paths::root(parent)?)?;
+                        let former = [(device, parent_backing.join(name))];
+                        ensure!(
+                            !mounts::grants_overlap(&proposed, &former)
+                                && !mounts::grants_overlap(&tools, &former),
+                            "workstation overlaps the backing of an existing allocation"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error.context("inspect existing workstation allocation")),
+                };
+                (&distinct.0, &distinct.1)
+            };
+
+            if mounts::grants_overlap(&tools, std::slice::from_ref(old_backing)) {
+                return Err(failure(
+                    "workstation_stale", "trusted workstation tool overlaps an existing allocation",
+                ));
+            }
+            let mut missing = false;
+            if old.codex() != self.codex() {
+                match paths::absolute(old.codex()) {
+                    Ok(file) => {
+                        let source = mounts.backing(old.codex(), &file)?;
+                        if mounts::grants_overlap(&[source], std::slice::from_ref(&backing)) {
+                            return Err(failure(
+                                "workstation_stale", "workstation allocation overlaps an existing trusted tool",
+                            ));
+                        }
+                    }
+                    Err(error) if missing_path(&error) => missing = true,
+                    Err(error) => return Err(error.context("inspect existing workstation tool")),
+                }
+            }
+            for (index, path) in old.seat.paths().enumerate() {
+                // Existing grant roots cannot cross a mount. Compare the
+                // backing location even when the original directory is gone.
+                let relative = path.strip_prefix(&old.allocation_root)?;
+                let occupied = (old_backing.0, old_backing.1.join(relative));
+                if mounts::grants_overlap(&proposed, &[occupied]) {
+                    return Err(failure(
+                        "workstation_stale", "workstation backing overlaps an existing dispatch grant",
+                    ));
+                }
+                ensure!(
+                    !mounts.points().any(|point| point.starts_with(path)),
+                    "existing workstation directory is or contains another mount at {}",
+                    path.display()
+                );
+                match old.open_root(old_root, path, index) {
+                    Ok(_) if self.directories.contains(&old.directories[index]) => {
+                        return Err(failure(
+                            "workstation_stale", "workstation shares an existing grant directory",
+                        ));
+                    }
+                    Ok(_) => (),
+                    Err(error) if missing_path(&error) => missing = true,
+                    Err(error) => {
+                        return Err(failure(
+                            "workstation_stale", format!("cannot verify active workstation backing: {error:#}"),
+                        ));
+                    }
+                }
+            }
+            if missing && !old.execution_clean(state).unwrap_or(false) {
+                return Err(failure(
+                    "workstation_stale", "missing workstation root or tool lacks verified execution cleanup",
+                ));
             }
         }
         Ok(())
@@ -995,8 +1131,12 @@ pub(super) fn bind_create(row: &mut Value, mut receipt: Value) {
         receipt[key] = row[key].clone();
     }
     row["backendHandle"] = receipt["ticket"].clone();
-    if receipt["result"] == "definitely-not-sent" {
-        row["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+    match receipt["result"].as_str() {
+        Some("definitely-not-sent") => {
+            row["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+        }
+        Some("uncertain") => row["worker"] = json!({"state":"unknown"}),
+        _ => (),
     }
     row["create"] = receipt;
     if matches!(
@@ -1079,6 +1219,9 @@ pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
         .as_str()
         .unwrap_or("uncertain")
         .to_owned();
+    if result == "uncertain" {
+        row["worker"] = json!({"state":"unknown"});
+    }
     let diagnostic = row["create"]["diagnostic"]
         .as_str()
         .unwrap_or(if result == "uncertain" {

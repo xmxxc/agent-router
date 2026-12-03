@@ -361,6 +361,10 @@ pub(super) fn observe(state: &Path, row: &Value) -> Result<(Value, Value)> {
         && answer["data"]["exit"].is_null()
         && answer["data"]["read_error"].is_null();
     let worker = prior_worker
+        .or_else(|| {
+            (answer["result"] == "definitely-not-sent" && answer["startup"] == "unstarted")
+                .then(|| json!({"state":"not_started","exit_code":null,"signal":null}))
+        })
         .or_else(|| terminal_worker(&answer))
         .unwrap_or_else(|| {
             json!({"state": if live {"running"} else if answer["startup"] == "unstarted" {

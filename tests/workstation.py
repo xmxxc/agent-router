@@ -353,6 +353,34 @@ class Workstation(unittest.TestCase):
         self.task.symlink_to(self.sibling / "secret")
         self.refused("workstation_denied")
 
+    @LOCAL_MOUNTS
+    def test_codex_tool_bind_source_must_be_outside_writable_allocation(self):
+        inside = self.cwd / "tool"
+        outside = self.sibling / "tool"
+        for path in (inside, outside):
+            shutil.copy2(self.codex, path)
+
+        def preflight(source):
+            result = subprocess.run(
+                ["/usr/bin/bwrap", "--unshare-user", "--ro-bind", "/", "/",
+                 "--bind", self.root, self.root, "--ro-bind", source, self.codex,
+                 "--chdir", self.root, BINARY, "dispatch", "--host", "codex",
+                 "--task", self.task, "--cwd", self.cwd, "--report", self.report,
+                 "--scope", "scope", "--role", "worker"],
+                env=self.env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+            return json.loads(result.stdout)
+
+        rejected = preflight(inside)
+        self.assertEqual(rejected["create"]["category"], "workstation_denied")
+        self.assertIn("verify trusted workstation tool source", rejected["diagnostic"])
+        self.assertIn("mount would expose controller or allocation state", rejected["diagnostic"])
+        allowed = preflight(outside)
+        self.assertIn(allowed["create"]["category"], ("workstation_unsupported", "bundled_delegation_unavailable"))
+        self.assertNotIn("trusted workstation tool source", allowed["diagnostic"])
+        self.assertFalse((self.state / "bundled").exists())
+
     def test_program_must_have_a_trusted_writer(self):
         self.codex.chmod(0o722)
         self.refused("workstation_denied")
@@ -481,6 +509,7 @@ class Workstation(unittest.TestCase):
         result = self.dispatch(code=1)
         self.assertTrue(result["duplicate"])
         self.assertEqual((result["dispatch"], result["result"]), (dispatch, "uncertain"))
+        self.assertEqual(result["worker"]["state"], "unknown")
         self.assertFalse((self.state / "bundled").exists())
 
     def test_close_archives_unused_grant_before_releasing_its_claim(self):

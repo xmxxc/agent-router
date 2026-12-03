@@ -15,7 +15,6 @@ use std::sync::{
     Arc,
 };
 
-const BWRAP: &str = "/usr/bin/bwrap";
 const WFC: &str = "/run/wfc/wfc";
 const CODEX: &str = "/run/wfc/codex";
 const CALLBACK: &str = "/run/wfc/callback.sock";
@@ -27,6 +26,7 @@ const STAGE_ABORTED: u8 = 2;
 pub(super) const MOUNT_TIMEOUT: Duration = TIMEOUT;
 pub(super) const BOOT_TIMEOUT: Duration = Duration::from_secs(8);
 struct Sandbox {
+    launcher: File,
     args: Vec<OsString>,
     sources: Vec<File>,
 }
@@ -52,11 +52,13 @@ impl Sandbox {
     }
 
     fn command(self) -> Command {
-        let mut command = Command::new(&self.args[0]);
-        command.args(&self.args[1..]);
+        let mut command = Command::new(workstation::paths::name(&self.launcher));
+        command.args(&self.args);
         // The descriptor options consume these explicitly named sources.
         unsafe {
             command.pre_exec(move || {
+                // Retain the checked launcher until exec resolves its descriptor.
+                let _launcher = &self.launcher;
                 for source in &self.sources {
                     if libc::fcntl(source.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
@@ -70,8 +72,8 @@ impl Sandbox {
 }
 
 fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandbox> {
+    let (launcher, sources) = grant.host_mount_sources(Path::new(WFC), Path::new(CODEX))?;
     let args = [
-        BWRAP,
         "--unshare-user",
         "--unshare-pid",
         "--unshare-ipc",
@@ -91,10 +93,11 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
     .map(OsString::from)
     .collect::<Vec<_>>();
     let mut sandbox = Sandbox {
+        launcher,
         args,
         sources: Vec::new(),
     };
-    for (source, destination, writable) in grant.host_mount_sources()? {
+    for (source, destination, writable) in sources {
         sandbox.mount_file(source, &destination, writable);
     }
     if let Some(git) = grant.git_source()?.filter(|_| grant.writes_cwd()) {
@@ -104,12 +107,6 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
         grant.task_binding(Path::new(field(task, "path")?))? == *task,
         "workstation task changed"
     );
-    let exe = std::env::current_exe()?;
-    grant.check_binary_path(&exe)?;
-    // This procfs file names the running binary, even when its installed
-    // pathname is replaced or removed during the launch.
-    sandbox.mount_file(File::open("/proc/self/exe")?, Path::new(WFC), false);
-    sandbox.mount(grant.codex(), Path::new(CODEX), false)?;
     if let Some(socket) = callback {
         sandbox.mount(socket, Path::new(CALLBACK), false)?;
         sandbox

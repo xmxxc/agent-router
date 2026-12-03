@@ -451,6 +451,42 @@ pub(crate) fn recover_workstation_create(state: &Path, dispatch: &str, attempt: 
 
 }
 
+/// Verify that the current replacement descends directly from the original
+/// audited execution and has signed proof that Codex never started.
+pub(crate) fn workstation_resume_unstarted(
+    state: &Path, dispatch: &str, attempt: &Value, previous: &Value,
+) -> Result<Option<Value>> {
+    let (unit, guard) = unit_lock_file(state, dispatch)?;
+    guard.try_lock_shared()?;
+    let Some((_, current)) = store::current(&unit)? else { return Ok(None) };
+    if previous["unit"] != dispatch || previous["workstationProtocol"] != 1
+        || previous["attempt"] == *attempt
+    {
+        return Ok(None);
+    }
+    let store = if current.ticket == *previous {
+        let Some(store) = store::detached_workstation_replacement(&unit, attempt, &current)? else {
+            return Ok(None);
+        };
+        store
+    } else {
+        if current.ticket["workstationProtocol"] != 1 || current.ticket["attempt"] != *attempt
+            || !store::ordered(&unit, &current)?
+        {
+            return Ok(None);
+        }
+        let prior = Store::open(&unit, previous)?;
+        if prior.signed("superseded")?["generation"] != current.ticket["generation"] {
+            return Ok(None);
+        }
+        prior.resume_proof()?;
+        current
+    };
+    Ok(workstation::launch_result(&store).filter(|receipt| {
+        receipt["result"] == "definitely-not-sent" && receipt["cleanup"] == "confirmed"
+    }))
+}
+
 pub(crate) fn workstation_execution_clean(state: &Path, ticket: &Value) -> Result<bool> {
     if ticket["workstationProtocol"] != 1 {
         return Ok(false);
@@ -460,22 +496,37 @@ pub(crate) fn workstation_execution_clean(state: &Path, ticket: &Value) -> Resul
     Ok(current_store(&unit, ticket)?.proof().is_ok())
 }
 
+fn detached_workstation_failure(
+    unit: &Path, ticket: &Value, current: Option<&Store>,
+) -> Result<Option<Value>> {
+    let detached = match current {
+        Some(prior) => store::detached_workstation_replacement(unit, &ticket["attempt"], prior)?,
+        None => store::unpublished_workstation(unit, &ticket["attempt"])?,
+    };
+    Ok(detached.filter(|store| store.ticket == *ticket)
+        .and_then(|store| workstation::launch_result(&store))
+        .filter(|answer| answer["result"] == "definitely-not-sent" && answer["cleanup"] == "confirmed"))
+}
+
 pub(crate) fn workstation_unstarted_and_clean(state: &Path, ticket: &Value) -> Result<bool> {
     let (unit, guard) = unit_lock_file(state, field(ticket, "unit")?)?;
     guard.try_lock_shared()?;
     if ticket["workstationProtocol"] != 1 {
         return Ok(false);
     }
-    let store = match current_store(&unit, ticket) {
-        Ok(store) => store,
-        Err(error) => match store::unpublished_workstation(&unit, &ticket["attempt"])? {
-            Some(store) if store.ticket == *ticket => store,
-            _ => return Err(error),
-        },
-    };
-    Ok(workstation::launch_result(&store).is_some_and(|launch| {
-        launch["result"] == "definitely-not-sent" && launch["cleanup"] == "confirmed"
-    }))
+    match current_store(&unit, ticket) {
+        Ok(store) => Ok(workstation::launch_result(&store).is_some_and(|launch| {
+            launch["result"] == "definitely-not-sent" && launch["cleanup"] == "confirmed"
+        })),
+        Err(error) => {
+            let current = store::current(&unit).ok().flatten();
+            if detached_workstation_failure(&unit, ticket, current.as_ref().map(|(_, store)| store))?.is_some() {
+                Ok(true)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 fn open_write_unit(state: &Path, name: &str) -> Result<(PathBuf, File)> {
@@ -758,6 +809,13 @@ pub(crate) fn assignment_operation(state: &Path, ticket: &Value, op: &str) -> (V
         let ordered = current
             .as_ref()
             .is_some_and(|(_, selected)| store::ordered(&unit, selected).unwrap_or(false));
+        if op == "inspect" && ticket["workstationProtocol"] == 1 && !ordered {
+            if let Ok(Some(answer)) = detached_workstation_failure(
+                &unit, ticket, current.as_ref().map(|(_, store)| store),
+            ) {
+                return Ok(answer);
+            }
+        }
         if ordered
             && current
                 .as_ref()
@@ -1150,6 +1208,7 @@ pub(crate) enum ResumeFixture {
     Closed,
     ReadyFault,
     StartupFault,
+    IndexFault,
 }
 
 #[cfg(test)]
@@ -1160,6 +1219,13 @@ pub(crate) fn resume_ticket_fixture(
     phase: ResumeFixture,
     managed: bool,
 ) -> Result<(Value, PathBuf, Value)> {
+    resume_ticket_fixture_with_workstation(state, unit, attempt, phase, managed, false)
+}
+
+#[cfg(test)]
+pub(crate) fn resume_ticket_fixture_with_workstation(
+    state: &Path, unit: &str, attempt: &str, phase: ResumeFixture, managed: bool, workstation: bool,
+) -> Result<(Value, PathBuf, Value)> {
     let unit_path = unit_dir(state, unit)?;
     let _guard = lock_for_write(state, create_lock_file(&unit_path)?)?;
     let previous = store::current(&unit_path)?;
@@ -1169,6 +1235,9 @@ pub(crate) fn resume_ticket_fixture(
         "nonce":fresh(),"capabilityHash":store::digest(token.as_bytes())});
     if managed {
         ticket["startupProtocol"] = json!(1);
+    }
+    if workstation {
+        ticket["workstationProtocol"] = json!(1);
     }
     let run = unit_path.join(generation);
     store::private_dir(&run)?;
@@ -1183,6 +1252,11 @@ pub(crate) fn resume_ticket_fixture(
             "fixture requires applied cleanup"
         );
         prior.save_signed("superseded", json!({"generation":ticket["generation"]}))?;
+    }
+    if matches!(phase, ResumeFixture::IndexFault) {
+        store.save_signed("unstarted",
+            json!({"reason":"index publication failed","group_cleanup":"not-created"}))?;
+        return Ok((ticket, run.join("unstarted.json"), Value::Null));
     }
     store::publish_current(&unit_path.join("current.json"), index, &store)?;
     let ready = json!({"guardian":process,"service":process,"kernel":process,"worker":process,
@@ -1204,7 +1278,7 @@ pub(crate) fn resume_ticket_fixture(
     let terminal = match phase {
         ResumeFixture::Closed => Some("closed"),
         ResumeFixture::ReadyFault => Some("faulted"),
-        ResumeFixture::StartupFault | ResumeFixture::Ready => None,
+        ResumeFixture::StartupFault | ResumeFixture::IndexFault | ResumeFixture::Ready => None,
     };
     if let Some(terminal) = terminal {
         store.save_signed(

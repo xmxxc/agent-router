@@ -113,6 +113,12 @@ impl<'a> Resume<'a> {
                         "launchResult":"accepted","duplicate":true}),
                     );
                 }
+                let recovered = recover_unstarted_workstation_resume(
+                    &state, &row, || authorize().map(|_| ()),
+                )?;
+                if let Some(reply) = replay_unstarted(recovered.as_ref().unwrap_or(&row)) {
+                    return Ok(reply);
+                }
                 return Ok(reconcile(
                     &row,
                     event["id"].clone(),
@@ -547,7 +553,14 @@ impl<'a> Resume<'a> {
                 json!({"result":"definitely-not-sent","diagnostic":format!("could not call tmux backend: {e}")})
             })
         };
+        let mut verified_unstarted = false;
         if bundled {
+            if answer["result"] != "accepted" {
+                if let Some(receipt) = verified_unstarted_replacement(&state, &next, &answer["ticket"]) {
+                    answer = receipt;
+                    verified_unstarted = true;
+                }
+            }
             let ticket = &answer["ticket"];
             let matching_ticket = ticket["version"] == 2
                 && ticket["unit"] == next["dispatch"]
@@ -584,7 +597,7 @@ impl<'a> Resume<'a> {
             _ => "uncertain",
         };
         answer["launchResult"] = json!(launch_result);
-        if bundled && answer["result"] != "accepted" {
+        if bundled && answer["result"] != "accepted" && !verified_unstarted {
             answer["result"] = json!("uncertain");
             answer["error"] = json!("lifecycle_reconcile_required");
         }
@@ -614,7 +627,7 @@ impl<'a> Resume<'a> {
                 Ok(ledger) => ledger,
                 Err(error)
                     if bundled
-                        && answer["result"] == "uncertain"
+                        && answer["result"] != "accepted"
                         && answer["ticket"].is_object() =>
                 {
                     ensure!(
@@ -696,7 +709,9 @@ impl<'a> Resume<'a> {
                 }
             }
             audit["settledAt"] = json!(chrono::Utc::now().to_rfc3339());
-            if answer["result"] == "accepted" {
+            if verified_unstarted {
+                mark_replacement_not_started(&mut next);
+            } else if answer["result"] == "accepted" {
                 next["rounds"].as_array_mut().unwrap().last_mut().unwrap()["state"] =
                     json!("running");
                 if bundled {
@@ -721,6 +736,96 @@ impl<'a> Resume<'a> {
         }
         Ok(answer)
     }
+}
+
+fn verified_unstarted_replacement(state: &Path, row: &Value, reported_ticket: &Value) -> Option<Value> {
+    let event = assignment::unresolved_resume(row)?;
+    let dispatch = row["dispatch"].as_str().filter(|id| super::valid_id(id))?;
+    let previous = &event["priorBackendHandle"];
+    if super::workstation::on_row(row).ok()?.is_none()
+        || row["backend"] != "bundled" || row["executionId"] != row["attempt"]
+        || super::workstation::is_initial_attempt(row)
+        || event["dispatch"] != dispatch || event["toAttempt"] != row["attempt"]
+        || !previous.is_object() || event["priorCreate"]["ticket"] != *previous
+        || event["priorCreate"]["result"] != "accepted" || event["fromAttempt"] != previous["attempt"]
+        || (!row["create"].is_null() && row["create"]["result"] != "uncertain")
+    {
+        return None;
+    }
+    let mut receipt = crate::bundled::workstation_resume_unstarted(
+        state, dispatch, &row["attempt"], previous,
+    ).ok()??;
+    let ticket = &receipt["ticket"];
+    if (!reported_ticket.is_null() && *reported_ticket != *ticket)
+        || (!row["backendHandle"].is_null() && row["backendHandle"] != *ticket)
+        || (ticket["startupProtocol"] == 1) != (row["bundledStartupCommit"] == true)
+    {
+        return None;
+    }
+    for key in ["dispatch", "round", "attempt", "scope"] {
+        receipt[key] = row[key].clone();
+    }
+    receipt["launchResult"] = json!("definitely-not-sent");
+    Some(receipt)
+}
+
+fn mark_replacement_not_started(row: &mut Value) {
+    row["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+    if let Some(round) = row["rounds"].as_array_mut().and_then(|rounds| rounds.last_mut()) {
+        round["state"] = json!("not_started");
+    }
+}
+
+fn replay_unstarted(row: &Value) -> Option<Value> {
+    let event = assignment::resume_audit(row)?;
+    if !row["workstation"].is_object() || event["result"] != "definitely-not-sent"
+        || row["create"]["result"] != "definitely-not-sent" || row["create"]["cleanup"] != "confirmed"
+    {
+        return None;
+    }
+    let mut reply = row["create"].clone();
+    reply["operation"] = json!("resume");
+    reply["backend"] = json!("bundled");
+    reply["audit"] = event["id"].clone();
+    reply["session"] = event["session"].clone();
+    reply["duplicate"] = json!(true);
+    Some(reply)
+}
+
+/// The caller holds the scope lock. An inconclusive observation leaves the
+/// replacement pending, including its old credentials and startup evidence.
+pub(super) fn recover_unstarted_workstation_resume(
+    state: &Path, row: &Value, authorize: impl FnOnce() -> Result<()>,
+) -> Result<Option<Value>> {
+    let Some(receipt) = verified_unstarted_replacement(state, row, &row["create"]["ticket"]) else {
+        return Ok(None);
+    };
+    let dir = state.join("dispatches");
+    let dispatch = row["dispatch"].as_str().filter(|id| super::valid_id(id))
+        .context("missing workstation resume dispatch")?;
+    let _ledger = messages::lock_for_publish(state)?;
+    authorize()?;
+    ensure!(
+        messages::read_callback_record(&dir, dispatch)? == *row,
+        "assignment changed while recovering workstation resume"
+    );
+    let mut recovered = row.clone();
+    let event = recovered["audit"].as_array_mut()
+        .and_then(|audit| audit.iter_mut().rev().find(|event| {
+            event["operation"] == "resume" && event["attempt"] == row["attempt"]
+                && event["round"] == row["round"]
+        }))
+        .context("missing workstation resume audit")?;
+    for key in ["result", "launchResult", "diagnostic", "category"] {
+        event[key] = receipt[key].clone();
+    }
+    event["settledAt"] = json!(chrono::Utc::now().to_rfc3339());
+    recovered["backendHandle"] = receipt["ticket"].clone();
+    recovered["create"] = receipt;
+    mark_replacement_not_started(&mut recovered);
+    super::write_json(&dir.join(format!("{dispatch}.json")), &recovered, None)?;
+    messages::sync_directory(&dir)?;
+    Ok(Some(recovered))
 }
 
 fn reconcile(row: &Value, audit: Value, diagnostic: &str) -> Value {
