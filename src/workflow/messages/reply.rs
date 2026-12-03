@@ -113,6 +113,7 @@ impl<'a> Reply<'a> {
                 input_result: InputResult::Pending,
                 diagnostic: Some("reply reserved, submission has not started".into()),
                 category: None,
+                viewport_restore: None,
             });
             let worker = original.worker.clone();
             let uid = claim.message_id.clone();
@@ -181,6 +182,7 @@ impl<'a> Reply<'a> {
                     InputResult::Uncertain,
                     Some("submission started; no confirmation stored".into()),
                     Some("input_uncertain".into()),
+                    None,
                 )?;
                 started = true;
             }
@@ -196,6 +198,7 @@ impl<'a> Reply<'a> {
             &text,
             begin,
         );
+        let viewport_restore = result.as_ref().ok().and_then(|value| value.get("viewportRestore")).cloned();
         let mut authorization_error = None;
         let (outcome, diagnostic, category) = match result {
             Ok(result) => {
@@ -208,7 +211,11 @@ impl<'a> Reply<'a> {
                     _ => InputResult::Uncertain,
                 };
                 let diagnostic = result["diagnostic"].as_str().map(str::to_owned);
-                let category = result["category"].as_str().map(str::to_owned);
+                let category = if result["result"] == backend::BUNDLED_ENTER_NOT_SENT {
+                    Some(backend::BUNDLED_ENTER_NOT_SENT.to_owned())
+                } else {
+                    result["category"].as_str().map(str::to_owned)
+                };
                 (outcome, diagnostic, category)
             }
             Err(error) if started && !error.is::<controller::ControllerError>() => (
@@ -236,21 +243,37 @@ impl<'a> Reply<'a> {
             InputResult::DefinitelyNotSent => Some("input_not_delivered".into()),
             _ => None,
         });
+        let enter_not_sent = category.as_deref() == Some(backend::BUNDLED_ENTER_NOT_SENT);
         let mut inbox = Inbox::open(&state)?;
-        update(&mut inbox, &uid, outcome, diagnostic.clone(), category)
+        update(&mut inbox, &uid, outcome, diagnostic.clone(), category, viewport_restore.clone())
             .context("save answer outcome")?;
         if let Some(error) = authorization_error {
             return Err(error);
         }
         if outcome != InputResult::Accepted {
-            let label = json!(outcome);
+            let label = if enter_not_sent {
+                json!(backend::BUNDLED_ENTER_NOT_SENT)
+            } else {
+                json!(outcome)
+            };
+            let mut failure = diagnostic.unwrap_or_default();
+            if let Some(restore) = &viewport_restore {
+                if let Some(diagnostic) = restore["diagnostic"].as_str() {
+                    failure.push_str(". ");
+                    failure.push_str(diagnostic);
+                }
+            }
             bail!(
                 "answer to question {question} failed with {}: {}",
                 label.as_str().unwrap(),
-                diagnostic.unwrap_or_default()
+                failure
             );
         }
-        Ok(json!({"replied":question, "dispatch":worker.dispatch}))
+        let mut answer = json!({"replied":question, "dispatch":worker.dispatch});
+        if let Some(restore) = viewport_restore {
+            answer["viewportRestore"] = restore;
+        }
+        Ok(answer)
     }
 }
 
@@ -347,6 +370,7 @@ fn update(
     result: InputResult,
     diagnostic: Option<String>,
     category: Option<String>,
+    viewport_restore: Option<Value>,
 ) -> Result<()> {
     let claim = inbox
         .messages
@@ -361,6 +385,7 @@ fn update(
     reply.input_result = result;
     reply.diagnostic = diagnostic;
     reply.category = category;
+    reply.viewport_restore = viewport_restore;
     claim.advance_delivery(match result {
         InputResult::Accepted => State::Received,
         InputResult::Uncertain => State::Unknown,

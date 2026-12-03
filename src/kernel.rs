@@ -5,8 +5,10 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair,
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use uuid::Uuid;
 
@@ -23,22 +25,40 @@ enum Event {
 const EVENT_CAPACITY: usize = 64;
 const WRITE_CAPACITY: usize = 32;
 const INPUT_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_VIEWPORT_DIMENSION: u16 = 1000;
 
 struct WriteRequest {
     bytes: Vec<u8>,
     response: Option<Value>,
+    viewport: Option<ViewportRevision>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+struct ViewportRevision {
+    output: u64,
+    resize: u64,
 }
 
 #[derive(Clone)]
 struct Writer {
     tx: mpsc::SyncSender<WriteRequest>,
     overflow: Arc<AtomicBool>,
+    viewport: Arc<Mutex<ViewportRevision>>,
 }
 
 impl Writer {
-    fn enqueue(&self, bytes: Vec<u8>, response: Option<Value>) -> Result<()> {
+    fn enqueue(
+        &self,
+        bytes: Vec<u8>,
+        response: Option<Value>,
+        viewport: Option<ViewportRevision>,
+    ) -> Result<()> {
         self.tx
-            .try_send(WriteRequest { bytes, response })
+            .try_send(WriteRequest {
+                bytes,
+                response,
+                viewport,
+            })
             .map_err(|_| anyhow::anyhow!("pty_writer_queue_full_or_closed"))
     }
 }
@@ -51,6 +71,7 @@ struct Unit {
     terminal: Terminal,
     cols: u16,
     rows: u16,
+    rendered_output: u64,
     exit: Option<portable_pty::ExitStatus>,
     eof: bool,
     read_error: Option<String>,
@@ -114,7 +135,8 @@ fn size(v: &Value) -> Result<(u16, u16)> {
     let cols = u16::try_from(v["cols"].as_u64().context("missing cols")?)?;
     let rows = u16::try_from(v["rows"].as_u64().context("missing rows")?)?;
     ensure!(
-        (1..=1000).contains(&cols) && (1..=1000).contains(&rows),
+        (1..=MAX_VIEWPORT_DIMENSION).contains(&cols)
+            && (1..=MAX_VIEWPORT_DIMENSION).contains(&rows),
         "invalid size"
     );
     Ok((cols, rows))
@@ -126,6 +148,74 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
         rows,
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pty_events(fd: RawFd, events: libc::c_short, timeout: libc::c_int) -> io::Result<libc::c_short> {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        if unsafe { libc::poll(&mut descriptor, 1, timeout) } >= 0 {
+            return Ok(descriptor.revents);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_nonblocking_pty(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_pty(writer: &mut dyn Write, fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let events = pty_events(fd, libc::POLLOUT, -1)?;
+                if events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_guarded_enter(
+    fd: RawFd,
+    viewport: &Mutex<ViewportRevision>,
+    expected: ViewportRevision,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    let revision = viewport.lock().unwrap();
+    // The application may have emitted a redraw that the reader has not yet
+    // obtained. Check the nonblocking master before writing the one Enter byte.
+    if *revision != expected
+        || pty_events(fd, libc::POLLIN | libc::POLLOUT, 0).ok() != Some(libc::POLLOUT)
+    {
+        return Ok(false);
+    }
+    match write() {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -160,24 +250,70 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     };
     let mut reader = pair.master.try_clone_reader()?;
     let mut pty_writer = pair.master.take_writer()?;
+    #[cfg(target_os = "linux")]
+    let readiness = {
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .context("PTY master descriptor unavailable")?;
+        set_nonblocking_pty(fd)?;
+        // The master is still owned by `pair`. Each thread keeps the duplicate
+        // alive even when the unit is being removed from the event loop.
+        Arc::new(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?)
+    };
     let (write_tx, write_rx) = mpsc::sync_channel::<WriteRequest>(WRITE_CAPACITY);
     let writer = Writer {
         tx: write_tx,
         overflow: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportRevision::default())),
     };
     let write_events = tx.clone();
+    #[cfg(target_os = "linux")]
+    let write_viewport = writer.viewport.clone();
+    #[cfg(target_os = "linux")]
+    let write_readiness = readiness.clone();
     thread::spawn(move || {
         while let Ok(request) = write_rx.recv() {
             // Only this thread writes the PTY. Each input/paste and terminal
             // query response is one FIFO item; their bytes cannot interleave.
-            let success = pty_writer
-                .write_all(&request.bytes)
-                .and_then(|_| pty_writer.flush())
-                .is_ok();
+            let written = match request.viewport {
+                #[cfg(target_os = "linux")]
+                Some(expected) => write_guarded_enter(
+                    write_readiness.as_raw_fd(),
+                    &write_viewport,
+                    expected,
+                    || pty_writer.write_all(&request.bytes),
+                ),
+                #[cfg(not(target_os = "linux"))]
+                Some(_) => Ok(false),
+                #[cfg(target_os = "linux")]
+                None => write_pty(
+                    &mut *pty_writer,
+                    write_readiness.as_raw_fd(),
+                    &request.bytes,
+                )
+                .map(|()| true),
+                #[cfg(not(target_os = "linux"))]
+                None => pty_writer.write_all(&request.bytes).map(|()| true),
+            }
+            .and_then(|written| {
+                if written {
+                    pty_writer.flush().map(|()| true)
+                } else {
+                    Ok(false)
+                }
+            });
+            let changed = written.as_ref().is_ok_and(|written| !written);
+            let success = written.is_ok();
             let response = request.response.map(|mut response| {
                 response["ok"] = json!(success);
-                if success {
+                if changed {
+                    response["result"] = json!({"written":false,"viewport_changed":true});
+                } else if success {
                     response["result"] = json!({"written": true});
+                    if let Some(revision) = request.viewport {
+                        response["result"]["viewportRevision"] = json!(revision);
+                    }
                 } else {
                     response["error"] = json!("pty_write_failed");
                 }
@@ -197,7 +333,7 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     terminal.set_write_pty_callback(move |bytes| {
         // Parsing never waits for PTY input capacity. Saturation is an explicit
         // kernel failure, observed/contained by the owning runtime.
-        if reply_writer.enqueue(bytes.to_vec(), None).is_err() {
+        if reply_writer.enqueue(bytes.to_vec(), None, None).is_err() {
             reply_writer.overflow.store(true, Ordering::Release);
         }
     })?;
@@ -206,12 +342,43 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     let nonce = Uuid::new_v4().to_string();
     let unit = string(v, "unit")?.to_string();
     let output_nonce = nonce.clone();
+    let read_viewport = writer.viewport.clone();
     thread::spawn(move || {
         let mut buffer = [0; 8192];
         let error = loop {
-            match reader.read(&mut buffer) {
+            #[cfg(target_os = "linux")]
+            let result = {
+                let fd = readiness.as_raw_fd();
+                pty_events(fd, libc::POLLIN, -1).and_then(|events| {
+                    let mut revision = read_viewport.lock().unwrap();
+                    let result = match reader.read(&mut buffer) {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && events & libc::POLLHUP != 0 =>
+                        {
+                            Ok(0)
+                        }
+                        result => result,
+                    };
+                    if !result
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        // Invalidate before publishing the bytes to the event loop.
+                        revision.output += 1;
+                    }
+                    result
+                })
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = reader.read(&mut buffer);
+            match result {
                 Ok(0) => break None,
                 Ok(n) => {
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        read_viewport.lock().unwrap().output += 1;
+                    }
                     if tx
                         .send(Event::Output(
                             unit.clone(),
@@ -226,9 +393,12 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
                 // Linux PTY EIO after slave closure is EOF, not lost terminal data.
                 #[cfg(target_os = "linux")]
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => break None,
+                #[cfg(target_os = "linux")]
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => break Some(e.to_string()),
             }
         };
+        read_viewport.lock().unwrap().output += 1;
         let _ = tx.send(Event::End(unit, output_nonce, error));
     });
     Ok(Unit {
@@ -239,6 +409,7 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
         terminal,
         cols,
         rows,
+        rendered_output: 0,
         exit: None,
         eof: false,
         read_error: None,
@@ -309,6 +480,10 @@ fn handle(
             });
             if v["styled"] == true {
                 snapshot["styled"] = json!(unit.terminal.read_styled_viewport(end)?);
+                snapshot["viewportRevision"] = json!(ViewportRevision {
+                    output: unit.rendered_output,
+                    resize: unit.writer.viewport.lock().unwrap().resize,
+                });
             }
             Ok(Some(snapshot))
         }
@@ -316,11 +491,22 @@ fn handle(
             ensure!(unit.exit.is_none(), "unit_exited");
             let text = string(v, "text")?;
             ensure!(text.len() <= INPUT_LIMIT, "input_too_large");
+            let viewport = if v["ifViewport"].is_null() {
+                None
+            } else {
+                ensure!(
+                    cfg!(target_os = "linux") && text == "\r",
+                    "guarded_input_requires_linux_enter"
+                );
+                ensure!(!unit.eof && unit.read_error.is_none(), "viewport_closed");
+                Some(serde_json::from_value(v["ifViewport"].clone())?)
+            };
             unit.writer.enqueue(
                 text.as_bytes().to_vec(),
                 Some(json!({
                     "id": v["id"], "generation": generation
                 })),
+                viewport,
             )?;
             // Completion arrives as an event. The parser keeps consuming output
             // while input is blocked, so bounded output backpressure cannot deadlock it.
@@ -330,6 +516,8 @@ fn handle(
         "resize" => {
             ensure!(unit.exit.is_none(), "unit_exited");
             let (cols, rows) = size(v)?;
+            let mut viewport = unit.writer.viewport.lock().unwrap();
+            viewport.resize += 1;
             unit.master.resize(pty_size(cols, rows))?;
             unit.terminal.resize(cols, rows, 1, 1)?;
             unit.cols = cols;
@@ -387,6 +575,7 @@ pub(super) fn run() -> Result<()> {
             Event::Output(name, nonce, bytes) => {
                 if let Some(unit) = units.get_mut(&name).filter(|u| u.nonce == nonce) {
                     unit.terminal.write(&bytes);
+                    unit.rendered_output += 1;
                     ensure!(
                         !unit.writer.overflow.load(Ordering::Acquire),
                         "PTY query reply queue saturated"
@@ -436,4 +625,86 @@ pub(super) fn run() -> Result<()> {
     // Dropping units closes only processes launched by this server instance.
     drop(units);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    fn test_pty() -> Result<(File, File)> {
+        let (mut master, mut slave) = (-1, -1);
+        let status = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        ensure!(status == 0, "open test PTY: {}", io::Error::last_os_error());
+        let master = File::from(unsafe { OwnedFd::from_raw_fd(master) });
+        let slave = File::from(unsafe { OwnedFd::from_raw_fd(slave) });
+        set_nonblocking_pty(master.as_raw_fd())?;
+        Ok((master, slave))
+    }
+
+    #[test]
+    fn guarded_writer_refuses_queued_and_unread_redraws() -> Result<()> {
+        // Keep the slave open and write an application redraw without running
+        // the kernel reader, so pending output cannot be hidden by scheduling.
+        let (mut master, mut slave) = test_pty()?;
+        let original = ViewportRevision::default();
+        let revision = Mutex::new(original);
+        assert!(write_guarded_enter(
+            master.as_raw_fd(),
+            &revision,
+            original,
+            || Ok(())
+        )?);
+        slave.write_all(b"new draft")?;
+        pty_events(master.as_raw_fd(), libc::POLLIN, 1000)?;
+        assert!(!write_guarded_enter(
+            master.as_raw_fd(),
+            &revision,
+            original,
+            || panic!("unread redraw")
+        )?);
+        // Once the reader takes the bytes off the master, its new revision
+        // continues to fence an Enter that had already been queued.
+        let mut redraw = [0; 9];
+        master.read_exact(&mut redraw)?;
+        assert_eq!(&redraw, b"new draft");
+        revision.lock().unwrap().output += 1;
+        assert!(!write_guarded_enter(
+            master.as_raw_fd(),
+            &revision,
+            original,
+            || panic!("queued redraw")
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_pty_writer_stops_after_hangup() -> Result<()> {
+        struct FullWriter;
+
+        impl Write for FullWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (master, slave) = test_pty()?;
+        drop(slave);
+        let error = write_pty(&mut FullWriter, master.as_raw_fd(), b"input").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        Ok(())
+    }
 }

@@ -217,6 +217,7 @@ fn matching_styles(
 pub enum ReplyBox {
     Empty,
     Draft(Option<String>),
+    WrappedDraft(Vec<String>),
     Unproven(&'static str),
 }
 
@@ -254,7 +255,9 @@ fn observe_codex(
     let prompt = first + start - offset;
     let rows = &styled[prompt..];
     let body = &tail[..end];
-    let draft = visible_draft(body);
+    // Codex paints composer clipping indicators as dim arrows in the right
+    // margin of the first/last input row. A literal arrow in the draft is text.
+    let clipped = rows[0].dim_arrow == Some('↑') || rows[end - 1].dim_arrow == Some('↓');
     let bare = matches!(body, ["›"] | ["»"]);
     // Codex paints its editable rectangle separately from the footer. If
     // a footer-shaped row could be the draft, require that distinction.
@@ -285,15 +288,19 @@ fn observe_codex(
     {
         Ok(ReplyBox::Empty)
     } else {
-        // Reflow and hard newlines cannot be distinguished in pane.read.
-        let exact = match body {
-            [line] if draft.is_some() => line
-                .strip_prefix(['›', '»'])
-                .and_then(|body| body.strip_prefix(' '))
-                .map(str::to_owned),
-            _ => None,
-        };
-        Ok(ReplyBox::Draft(exact))
+        // Keep the row boundaries for callers that can bind the display to a
+        // single-line paste on the same input sequence.
+        Ok(match body {
+            [line] if !clipped => ReplyBox::Draft(
+                line.strip_prefix(['›', '»'])
+                    .and_then(|body| body.strip_prefix(' '))
+                    .map(str::to_owned),
+            ),
+            _ if !clipped && tail.get(end) == Some(&"") => {
+                ReplyBox::WrappedDraft(body.iter().map(|line| (*line).into()).collect())
+            }
+            _ => ReplyBox::Draft(None),
+        })
     }
 }
 
@@ -409,8 +416,36 @@ fn observe_reply_box(
 
 /// Classify a single styled terminal capture and return its visible text.
 pub fn classify_reply_capture(host: &str, capture: &str) -> Option<(String, ReplyBox)> {
-    let rows = ansi::rows(capture)?;
+    let mut rows = ansi::rows(capture)?;
     let plain = visible_text(&rows);
+    let end = rows
+        .iter()
+        .rposition(|row| !row.text.trim_end_matches(' ').is_empty());
+    if let Some(end) = end.filter(|_| host == "codex") {
+        // The running composer can put the styled Tab hint below its status
+        // line. Require both rows and the blank separator before the footer.
+        if let [.., separator, status, hint] = &rows[..=end] {
+            if hint.codex_queue_hint
+                && codex_footer(status.text.trim_end_matches(' '))
+                && !status.has_nondefault_background
+                && separator.text.trim_end_matches(' ').is_empty()
+            {
+                rows.truncate(end);
+                let text = visible_text(&rows);
+                let observation = observe_codex(&text, || Ok(Some(rows))).ok()?;
+                // Codex emits this hint only for a nonempty composer.
+                return Some((
+                    plain,
+                    match observation {
+                        ReplyBox::Empty => {
+                            ReplyBox::Unproven("Codex queue hint has no visible draft")
+                        }
+                        draft => draft,
+                    },
+                ));
+            }
+        }
+    }
     let observation = observe_reply_box(host, &plain, || Ok(Some(rows))).ok()?;
     Some((plain, observation))
 }
@@ -426,7 +461,9 @@ fn observe_herdr_reply_box(handle: &Handle, screen: &Screen, host: &str) -> Resu
 pub(super) fn require_empty_reply_box(handle: &Handle, screen: &Screen, host: &str) -> Result<()> {
     match observe_herdr_reply_box(handle, screen, host)? {
         ReplyBox::Empty => Ok(()),
-        ReplyBox::Draft(_) => Err(Failure::unsent("chat composer already contains a draft")),
+        ReplyBox::Draft(_) | ReplyBox::WrappedDraft(_) => {
+            Err(Failure::unsent("chat composer already contains a draft"))
+        }
         ReplyBox::Unproven(diagnostic) => Err(Failure::unsent(diagnostic)),
     }
 }
@@ -724,6 +761,28 @@ mod tests {
     }
 
     #[test]
+    fn bundled_codex_queue_hint_requires_its_own_styled_footer_row() {
+        let prompt = "\x1b[1m›\x1b[0m café ｶﾞﾞ ｶﾞﾞ\n  中文  text";
+        let status = "  GPT-6.2-Sol high · ~/work · C…";
+        let hint = "  \x1b[1mtab\x1b[0m to queue message";
+        let capture = format!("{prompt}\n \n{status}\n{hint}");
+        let (visible, draft) = super::classify_reply_capture("codex", &capture).unwrap();
+        assert!(visible.ends_with("  tab to queue message"));
+        assert!(matches!(draft, ReplyBox::WrappedDraft(rows)
+            if rows == ["› café ｶﾞﾞ ｶﾞﾞ", "  中文  text"]));
+
+        for capture in [
+            format!("{prompt}\n{status}\n{hint}"),
+            format!("{prompt}\n\n{status}\n  tab to queue message"),
+            format!("{prompt}\n\n{status}\n{hint} extra"),
+            format!("\x1b[1m›\x1b[0m\n\n{status}\n{hint}"),
+        ] {
+            let (_, box_state) = super::classify_reply_capture("codex", &capture).unwrap();
+            assert!(matches!(box_state, ReplyBox::Unproven(_)), "{capture:?}");
+        }
+    }
+
+    #[test]
     fn reply_text_proof_preserves_whitespace_and_requires_a_single_line() {
         assert!(super::super::matches_single_line_draft("a b", "a b"));
         assert!(!super::super::matches_single_line_draft("ab", "a b"));
@@ -734,8 +793,35 @@ mod tests {
         let styled = "\x1b[1m›\x1b[0m reply: a\n  b\n\n  model · dir";
         assert!(matches!(
             observe_codex(&view(folded), || Ok(view(styled))).unwrap(),
-            ReplyBox::Draft(None)
+            ReplyBox::WrappedDraft(rows) if rows == ["› reply: a", "  b"]
         ));
+        for arrow in ["↑", "↓"] {
+            let folded = format!("› reply: a{arrow}\n  b\n\n  model · dir");
+            let styled = folded.replacen('›', "\x1b[1m›\x1b[0m", 1);
+            assert!(matches!(
+                observe_codex(&view(&folded), || Ok(view(&styled))).unwrap(),
+                ReplyBox::WrappedDraft(rows) if rows[0].ends_with(arrow)
+            ));
+        }
+        for (folded, styled) in [
+            (
+                "› reply: a   ↑\n  b\n\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a   \x1b[2m↑\x1b[0m\n  b\n\n  model · dir",
+            ),
+            (
+                "› reply: a\n  b   ↓\n\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a\n  b   \x1b[2m↓\x1b[0m\n\n  model · dir",
+            ),
+            (
+                "› reply: a\n  b\n  model · dir",
+                "\x1b[1m›\x1b[0m reply: a\n  b\n  model · dir",
+            ),
+        ] {
+            assert!(matches!(
+                observe_codex(&view(folded), || Ok(view(styled))).unwrap(),
+                ReplyBox::Draft(None)
+            ));
+        }
     }
 
     #[test]

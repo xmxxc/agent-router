@@ -52,7 +52,7 @@ jobs:
           git log -1 --format='Rust HEAD %H tree %T' | tee "$EVIDENCE/sources.log"
           test "$(git rev-parse HEAD)" = "$WFC_BUILD_ID"
           test "$(git -C ../native-input rev-parse HEAD)" = "$NATIVE_INPUT_SHA"
-          sha256sum vendor/INPUTS.sha256 tests/owner.py tests/relay.py tests/receipts.py tests/herdr_public.py tests/legacy_tmux_archive.py tests/legacy_public.py | tee "$EVIDENCE/inputs.log"
+          sha256sum vendor/INPUTS.sha256 tests/owner.py tests/relay.py tests/receipts.py tests/herdr_public.py tests/legacy_tmux_archive.py tests/legacy_public.py tests/bundled_composer.py | tee "$EVIDENCE/inputs.log"
           sha256sum -c vendor/INPUTS.sha256 2>&1 | tee -a "$EVIDENCE/inputs.log"
           rustup toolchain install 1.96.1 --profile minimal 2>&1 | tee "$EVIDENCE/toolchain.log"
           { rustc -vV; cargo --version; zig version; python --version; } | tee -a "$EVIDENCE/toolchain.log"
@@ -79,6 +79,12 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: product
         run: cargo test --workspace --release --locked 2>&1 | tee "$EVIDENCE/workspace-tests.log"
+      - name: Verify bundled Codex composer input and receipts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: product
+        run: |
+          sudo systemctl start "user@$(id -u).service"
+          python -Bu tests/bundled_composer.py target/release/wfc 2>&1 | tee "$EVIDENCE/bundled-composer.log"
       - name: Verify the read-only archive and current controller receipts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: product

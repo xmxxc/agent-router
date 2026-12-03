@@ -593,6 +593,7 @@ impl InputSession {
     }
 
     pub(crate) fn read(&self) -> Result<Value> {
+        ensure!(store::process_state(&self.ready["worker"]) == "alive", "bundled worker identity is no longer live");
         let (answer, _) = rpc(
             &self.store,
             &self.ready,
@@ -610,11 +611,39 @@ impl InputSession {
         Ok(answer)
     }
 
+    /// The second field indicates that the resize request may have left the client.
+    pub(crate) fn resize(
+        &self,
+        cols: u64,
+        rows: u64,
+        check_write: impl FnOnce() -> Result<()>,
+    ) -> (Result<()>, bool) {
+        let mut authorization = Ok(());
+        let (answer, sent) = rpc_before_send(
+            &self.store,
+            &self.ready,
+            &json!({"op":"resize","ticket":self.store.ticket,"cols":cols,"rows":rows}),
+            || {
+                authorization = check_write();
+                authorization.is_ok()
+            },
+        );
+        let outcome = authorization.and_then(|()| {
+            ensure!(
+                answer["result"] == "accepted" && answer["data"]["cols"] == cols && answer["data"]["rows"] == rows,
+                "bundled runtime did not confirm the viewport resize"
+            );
+            Ok(())
+        });
+        (outcome, sent)
+    }
+
     /// The second field says whether the operation frame may have left the client.
     pub(crate) fn input(
         &self,
         prior: u64,
         text: &str,
+        viewport: Option<&Value>,
         check_write: impl FnOnce() -> Result<()>,
     ) -> (Result<Value>, bool) {
         let Some(seq) = prior.checked_add(1) else {
@@ -637,7 +666,7 @@ impl InputSession {
         let (reply, sent) = rpc_before_send(
             &self.store,
             &self.ready,
-            &json!({"op":"input","ticket":self.store.ticket,"seq":seq,"text":text}),
+            &json!({"op":"input","ticket":self.store.ticket,"seq":seq,"text":text,"ifViewport":viewport}),
             || {
                 authorization = check_write();
                 authorization.is_ok()
@@ -651,8 +680,19 @@ impl InputSession {
         } else if reply["result"] == "accepted"
             && reply["last_input"] == seq
             && reply["data"]["written"] == true
+            && viewport.is_none_or(|revision| &reply["data"]["viewportRevision"] == revision)
         {
             reply
+        } else if reply["result"] == "refused" && reply["category"] == "viewport_changed" {
+            // The authenticated runtime emits this category only after the
+            // kernel refused without writing. Keep the proof only if the
+            // runtime still reports the exact sequence before this Enter.
+            if viewport.is_some() && text == "\r" && reply["last_input"] == prior {
+                json!({"result":"refused","category":"viewport_changed","last_input":prior,
+                       "diagnostic":"bundled viewport changed before the PTY write"})
+            } else {
+                json!({"result":"uncertain","diagnostic":"bundled viewport refusal did not match the input sequence"})
+            }
         } else if reply["result"] == "refused" {
             json!({"result":"refused","diagnostic":"bundled runtime refused the input sequence"})
         } else {
