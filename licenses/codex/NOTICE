@@ -1,0 +1,5 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+WFC adapts the Windows socket directory and peer identity checks from OpenAI
+Codex 0.172.0. The adapted portions are licensed under Apache-2.0.

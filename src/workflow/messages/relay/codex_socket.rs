@@ -1,5 +1,5 @@
 //! The Codex local control endpoint uses WebSocket framing over AF_UNIX.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, test))]
 use anyhow::ensure;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -39,22 +39,14 @@ impl Connection {
         socket
             .connect_timeout(&SockAddr::unix(endpoint)?, time_left(deadline)?)
             .with_context(|| format!("connect Codex control socket {}", path.display()))?;
-        #[cfg(target_os = "linux")]
-        verify_peer(&socket)?;
-        #[cfg(windows)]
-        windows::verify_peer(&socket, socket_explicit)?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_MESSAGE))
-            .max_frame_size(Some(MAX_MESSAGE))
-            .max_write_buffer_size(MAX_MESSAGE);
         let socket = BoundedSocket { socket, deadline };
-        let (websocket, _) = client_with_config("ws://localhost/", socket, Some(config))
-            .map_err(|error| match error {
-                tungstenite::HandshakeError::Failure(error) => transport_error(error),
-                _ => anyhow::anyhow!("Codex control socket handshake incomplete"),
-            })
-            .context("upgrade Codex control socket to WebSocket")?;
-        Ok(Self(websocket))
+        authenticate_and_upgrade(socket, |io| {
+            #[cfg(target_os = "linux")]
+            return verify_peer(&io.socket);
+            #[cfg(windows)]
+            return windows::peer_identity(&io.socket)?.verify(socket_explicit);
+        })
+        .map(Self)
     }
 
     pub(super) fn deadline(&mut self, deadline: Instant) {
@@ -81,6 +73,51 @@ impl Connection {
                 _ => bail!("unexpected WebSocket frame from Codex control socket"),
             }
         }
+    }
+}
+
+pub(super) fn authenticate_and_upgrade<S: Read + Write>(
+    io: S,
+    authenticate: impl FnOnce(&S) -> Result<()>,
+) -> Result<WebSocket<S>> {
+    // The HTTP upgrade is the first write to the peer.
+    authenticate(&io)?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_write_buffer_size(MAX_MESSAGE);
+    let (websocket, _) = client_with_config("ws://localhost/", io, Some(config))
+        .map_err(|error| match error {
+            tungstenite::HandshakeError::Failure(error) => transport_error(error),
+            _ => anyhow::anyhow!("Codex control socket handshake incomplete"),
+        })
+        .context("upgrade Codex control socket to WebSocket")?;
+    Ok(websocket)
+}
+
+#[cfg(any(windows, test))]
+pub(super) struct WindowsPeer {
+    pub same_user: bool,
+    pub current_elevated: bool,
+    pub peer_elevated: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsPeer {
+    pub(super) fn verify(self, socket_explicit: bool) -> Result<()> {
+        ensure!(
+            self.same_user,
+            "Windows Codex socket peer belongs to another user"
+        );
+        ensure!(
+            self.current_elevated == self.peer_elevated,
+            "Windows Codex socket peer has a different elevation level"
+        );
+        ensure!(
+            socket_explicit || !self.peer_elevated,
+            "the default Windows Codex socket requires a non-elevated current-user peer"
+        );
+        Ok(())
     }
 }
 

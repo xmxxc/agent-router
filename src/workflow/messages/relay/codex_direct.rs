@@ -48,6 +48,17 @@ pub(super) fn deliver(
     limit: Duration,
     authorize: impl Fn() -> Result<()>,
 ) -> (Outcome, Option<anyhow::Error>) {
+    deliver_with_connect(claim, messages, text, limit, authorize, Client::connect)
+}
+
+fn deliver_with_connect(
+    claim: &RelayClaim,
+    messages: &[Value],
+    text: &str,
+    limit: Duration,
+    authorize: impl Fn() -> Result<()>,
+    connect: impl Fn(&RelayDestination, Instant) -> Result<Client>,
+) -> (Outcome, Option<anyhow::Error>) {
     let ids: Vec<_> = messages
         .iter()
         .map(|m| m["messageId"].as_str().unwrap())
@@ -56,7 +67,7 @@ pub(super) fn deliver(
     let deadline = end_at(limit);
     let mut crossed_boundary = false;
     let outcome = (|| -> Result<()> {
-        let mut client = Client::connect(&claim.destination, deadline)?;
+        let mut client = connect(&claim.destination, deadline)?;
         let mut turn_id = None;
         let mut reconnected = false;
         for attempt in 0..2 {
@@ -97,7 +108,7 @@ pub(super) fn deliver(
                     // A partially written WebSocket frame can remain buffered.
                     // Drop it before issuing any read-only requests.
                     drop(client);
-                    client = Client::connect(&claim.destination, deadline)?;
+                    client = connect(&claim.destination, deadline)?;
                     client.verify(&claim.destination, deadline)?;
                     reconnected = true;
                     break;
@@ -118,7 +129,7 @@ pub(super) fn deliver(
                 Err(error) if !reconnected && Instant::now() < deadline => {
                     eprintln!("router relay: Codex readback interrupted for {ids:?}: {error:#}; reconnecting for history");
                     reconnected = true;
-                    client = Client::connect(&claim.destination, deadline)?;
+                    client = connect(&claim.destination, deadline)?;
                     client.verify(&claim.destination, deadline)?;
                     client.watch(thread, turn_id.as_deref());
                 }
@@ -586,4 +597,122 @@ fn matches_text(items: &Value, expected_hash: &str) -> bool {
         && item["text"]
             .as_str()
             .is_some_and(|text| body_hash(text) == expected_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::messages::relay::{
+        claim_batch,
+        codex_socket::{authenticate_and_upgrade, WindowsPeer},
+        scope_assignments, settle, Inbox, State,
+    };
+    use std::{
+        cell::Cell,
+        collections::HashSet,
+        io::{self, Read, Write},
+    };
+
+    struct WriteSpy<'a>(&'a Cell<usize>);
+
+    impl Read for WriteSpy<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("unexpected socket read"))
+        }
+    }
+
+    impl Write for WriteSpy<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.set(self.0.get() + bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn windows_peer_refusals_leave_the_original_message_waiting_without_writes() -> Result<()> {
+        let state = std::env::temp_dir().join(format!("wfc-relay-peer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&state)?;
+        let result = (|| -> Result<()> {
+            let ledger = state.join("messages.json");
+            fs::write(
+                &ledger,
+                serde_json::to_vec(&[json!({
+                    "dispatch": "d-00000031", "round": 1, "attempt": "a-000000000031",
+                    "role": "fixture", "scope": "fixture", "id": 1, "messageId": "m-original",
+                    "state": "unsent", "statusVersion": 1, "report": "fixture report",
+                })])?,
+            )?;
+            let destination = RelayDestination {
+                mode: RelayMode::Direct,
+                target: "fixture-thread".into(),
+                codex_home: Some(state.clone()),
+                rollout: Some(state.join("rollout.jsonl")),
+                socket: Some(state.join("control.sock")),
+                #[cfg(windows)]
+                socket_explicit: false,
+                opencode_url: None,
+            };
+            let assignments = scope_assignments(&state, Some("fixture"), None, || false)?
+                .context("missing scope proof")?;
+            let mut inbox = Inbox::open(&state)?;
+            for (tokens, explicit, diagnostic) in [
+                (Some((false, false, false)), true, "belongs to another user"),
+                (Some((true, false, true)), true, "different elevation level"),
+                (Some((true, true, true)), false, "requires a non-elevated"),
+                (None, false, "SIO_AF_UNIX_GETPEERPID unavailable"),
+            ] {
+                let (batch, text, claim) = claim_batch(
+                    &mut inbox,
+                    Some("fixture"),
+                    &assignments,
+                    &destination,
+                    &HashSet::new(),
+                    16_384,
+                    &mut HashSet::new(),
+                    #[cfg(windows)]
+                    false,
+                )?
+                .context("original receipt could not be claimed again")?;
+                assert_eq!(batch[0]["messageId"], "m-original");
+                let writes = Cell::new(0);
+                let (outcome, error) = deliver_with_connect(
+                    &claim,
+                    &batch,
+                    &text,
+                    Duration::from_secs(1),
+                    || bail!("unexpected submission preflight"),
+                    |_, _| {
+                        authenticate_and_upgrade(WriteSpy(&writes), |_| {
+                            let (same_user, current_elevated, peer_elevated) =
+                                tokens.context("SIO_AF_UNIX_GETPEERPID unavailable")?;
+                            WindowsPeer {
+                                same_user,
+                                current_elevated,
+                                peer_elevated,
+                            }
+                            .verify(explicit)
+                        })?;
+                        bail!("unexpected successful WebSocket upgrade")
+                    },
+                );
+                assert!(outcome == Outcome::Failed);
+                assert_eq!(writes.get(), 0);
+                let error = error.context("missing peer refusal")?;
+                assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+                settle(&mut inbox, &batch, outcome)?;
+                let rows: Vec<Value> = serde_json::from_slice(&fs::read(&ledger)?)?;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["messageId"], "m-original");
+                assert_eq!(rows[0]["state"], "unsent");
+                assert!(inbox.messages[0].delivery.state == State::Unsent);
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(state);
+        result
+    }
 }
