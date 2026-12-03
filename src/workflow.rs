@@ -568,9 +568,8 @@ impl<'a> Dispatch<'a> {
                 messages::sync_directory(&records)?;
                 let generation = controller::Owners::read(&state)?.public(&scope)?
                     .unwrap_or(Value::Null)["generation"].clone();
-                grant.recheck(&state, &generation)?;
+                grant.recheck_available(&state, &generation)?;
                 ensure!(grant.task_binding(&task)? == record["workstationTask"], "workstation task was replaced");
-                grant.check_available(&state)?;
                 grant.check_claim(&state, true)
             };
             #[cfg(target_os = "linux")]

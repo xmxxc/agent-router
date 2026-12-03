@@ -76,6 +76,12 @@ pub(crate) struct Grant {
     directories: [(u64, u64); 4],
 }
 
+fn read_claim_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = paths::absolute(path)?;
+    let contents = paths::read_regular(&file, 1024 * 1024)?;
+    Ok(serde_json::from_slice(&contents)?)
+}
+
 #[derive(Debug)]
 pub(crate) struct Preflight {
     pub category: &'static str,
@@ -119,14 +125,20 @@ fn directory(path: &Path) -> Result<fs::Metadata> {
     let metadata = paths::root(path)
         .with_context(|| format!("inspect {}", path.display()))?
         .metadata()?;
+    check_directory(path, &metadata)?;
+    Ok(metadata)
+}
+
+fn check_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+            && metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o022 == 0,
         "expected a canonical directory owned by the current user at {}",
         path.display()
     );
-    Ok(metadata)
+    Ok(())
 }
 
 fn regular(path: &Path) -> Result<fs::Metadata> {
@@ -195,8 +207,8 @@ fn read_policy(path: &Path) -> Result<Policy> {
     Ok(policy)
 }
 
-fn check_policy_layout(policy: &Policy, policy_path: &Path) -> Result<()> {
-    let (allocation, _) = mounts::allocation(&policy.allocation_root, &policy.controller_state)?;
+fn check_policy_layout(policy: &Policy, policy_path: &Path, mounts: &mounts::Snapshot) -> Result<()> {
+    let (allocation, _) = mounts.allocation(&policy.allocation_root, &policy.controller_state)?;
     let mut roots = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -271,7 +283,8 @@ pub(super) fn issue(
         );
         let cwd = Path::new(row["cwd"].as_str().context("missing workstation cwd")?);
         let definition = read_policy(policy)?;
-        check_policy_layout(&definition, policy)?;
+        let mounts = mounts::Snapshot::read()?;
+        check_policy_layout(&definition, policy, &mounts)?;
         ensure!(
             state == definition.controller_state,
             "policy belongs to a different controller state"
@@ -313,8 +326,8 @@ pub(super) fn issue(
         };
         grant.check_expiry()?;
         grant.check_report(report)?;
-        grant.check_paths(state)?;
-        grant.system_sources()?;
+        grant.check_paths(state, &mounts)?;
+        mounts.system_sources(&[state, &grant.allocation_root])?;
         grant.check_task(Path::new(row["task"].as_str().context("missing task")?))?;
         grant.check_domain(true)?;
         Ok(grant)
@@ -378,8 +391,20 @@ pub(crate) fn on_row(row: &Value) -> Result<Option<Grant>> {
 }
 
 impl Grant {
-    pub(crate) fn system_sources(&self) -> Result<Vec<(fs::File, PathBuf)>> {
-        mounts::system_sources(&[&self.controller_state, &self.allocation_root])
+    pub(crate) fn host_mount_sources(&self) -> Result<Vec<(fs::File, PathBuf, bool)>> {
+        let mounts = mounts::Snapshot::read()?;
+        let mut sources: Vec<_> = mounts
+            .system_sources(&[&self.controller_state, &self.allocation_root])?
+            .into_iter()
+            .map(|(file, path)| (file, path, false))
+            .collect();
+        sources.extend(self.mount_roots(&mounts)?.map(|(file, path, writable)| {
+            (file, path.to_owned(), writable)
+        }));
+        if let Some(path) = self.git_read() {
+            sources.push((self.checked_git_read(path, &mounts)?, path.to_owned(), false));
+        }
+        Ok(sources)
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -437,9 +462,11 @@ impl Grant {
 
     // The persisted grant is reused. A changed policy, lease, or inode cannot
     // silently authorize replacement paths for an existing dispatch.
-    pub(crate) fn recheck(&self, state: &Path, generation: &Value) -> Result<()> {
+    fn recheck(
+        &self, state: &Path, generation: &Value, mounts: &mounts::Snapshot,
+    ) -> Result<[(fs::File, &Path, bool); 4]> {
         self.check_expiry()?;
-        let current = || -> Result<()> {
+        let current = || -> Result<_> {
             ensure!(
                 generation == &self.owner_generation,
                 "workstation belongs to a different scope owner generation"
@@ -453,12 +480,9 @@ impl Grant {
                 },
                 "workstation permission was withdrawn or changed"
             );
-            ensure!(
-                identities(&self.seat)? == self.directories,
-                "workstation directories were replaced"
-            );
-            self.check_paths(state)?;
-            self.check_domain(false)
+            let roots = self.check_paths(state, mounts)?;
+            self.check_domain(false)?;
+            Ok(roots)
         };
         current().map_err(|error| failure("workstation_stale", format!("{error:#}")))
     }
@@ -471,7 +495,7 @@ impl Grant {
             owner["active"] == true,
             "workstation scope owner's lease expired"
         );
-        self.recheck(state, &owner["generation"])?;
+        self.recheck(state, &owner["generation"], &mounts::Snapshot::read()?)?;
         self.check_claim(state, false)
     }
 
@@ -536,8 +560,8 @@ impl Grant {
     }
 
     /// The same checked file descriptors are passed to bwrap as mount sources.
-    pub(crate) fn mount_roots(&self) -> Result<[(fs::File, &Path, bool); 4]> {
-        let (allocation, controller) = mounts::allocation(&self.allocation_root, &self.controller_state)?;
+    fn mount_roots(&self, mounts: &mounts::Snapshot) -> Result<[(fs::File, &Path, bool); 4]> {
+        let (allocation, controller) = mounts.allocation(&self.allocation_root, &self.controller_state)?;
         ensure!(
             self.authority == [
                     paths::identity(&controller.metadata()?),
@@ -548,7 +572,8 @@ impl Grant {
         let open = |path: &Path, index: usize| -> Result<fs::File> {
             let file = paths::child(&allocation, path.strip_prefix(&self.allocation_root)?)?;
             let meta = file.metadata()?;
-            ensure!(meta.is_dir() && paths::identity(&meta) == self.directories[index],
+            check_directory(path, &meta)?;
+            ensure!(paths::identity(&meta) == self.directories[index],
                 "workstation directory was replaced at {}", path.display());
             Ok(file)
         };
@@ -560,9 +585,11 @@ impl Grant {
         ])
     }
 
-    fn check_paths(&self, state: &Path) -> Result<()> {
+    fn check_paths(
+        &self, state: &Path, mounts: &mounts::Snapshot,
+    ) -> Result<[(fs::File, &Path, bool); 4]> {
         ensure!(state == self.controller_state, "workstation controller state changed");
-        self.mount_roots()?;
+        let roots = self.mount_roots(mounts)?;
         directory(&self.allocation_root.join(&self.seat.id))?;
         let sensitive = [state, self.policy.as_path()];
         ensure!(
@@ -598,11 +625,7 @@ impl Grant {
                 !protected_mount(git) && sensitive.iter().all(|path| !overlaps(git, path)),
                 "workstation Git directory overlaps protected state"
             );
-            ensure!(
-                Some(paths::identity(&directory(git)?)) == self.git_identity,
-                "workstation Git directory was replaced"
-            );
-            mounts::check_git_source(git, &[state, &self.allocation_root])?;
+            self.checked_git_read(git, mounts)?;
             let marker = self
                 .git_source()?
                 .context("linked worktree is missing its Git pointer")?;
@@ -615,11 +638,9 @@ impl Grant {
                     .all(|path| !overlaps(&self.seat.tasks, path)),
             "workstation task directory overlaps protected state"
         );
-        directory(&self.seat.tasks)?;
-        let mounts = mounts::points()?;
+        let seat = self.allocation_root.join(&self.seat.id);
         ensure!(
-            !mounts.contains(&self.allocation_root)
-                && !mounts.contains(&self.allocation_root.join(&self.seat.id)),
+            !mounts.points().any(|point| point == self.allocation_root || point == seat),
             "workstation allocation is a separate mount"
         );
         for root in self
@@ -630,12 +651,24 @@ impl Grant {
             .chain(self.git_read())
         {
             ensure!(
-                !mounts.iter().any(|point| point.starts_with(root)),
+                !mounts.points().any(|point| point.starts_with(root)),
                 "workstation directory is or contains another mount at {}",
                 root.display()
             );
         }
-        Ok(())
+        Ok(roots)
+    }
+
+    fn checked_git_read(&self, path: &Path, mounts: &mounts::Snapshot) -> Result<fs::File> {
+        let file = paths::root(path)?;
+        let metadata = file.metadata()?;
+        check_directory(path, &metadata)?;
+        ensure!(
+            Some(paths::identity(&metadata)) == self.git_identity,
+            "workstation Git directory was replaced"
+        );
+        mounts.check_git_source(path, &file, &[&self.controller_state, &self.allocation_root])?;
+        Ok(file)
     }
 
     pub(crate) fn git_source(&self) -> Result<Option<fs::File>> {
@@ -845,18 +878,32 @@ impl Grant {
     }
 
     pub(super) fn check_available(&self, state: &Path) -> Result<()> {
+        let mounts = mounts::Snapshot::read()?;
+        let roots = self.mount_roots(&mounts)?;
+        self.check_claims(state, &mounts, &roots)
+    }
+
+    pub(super) fn recheck_available(&self, state: &Path, generation: &Value) -> Result<()> {
+        let mounts = mounts::Snapshot::read()?;
+        let roots = self.recheck(state, generation, &mounts)?;
+        self.check_claims(state, &mounts, &roots)
+    }
+
+    fn check_claims(
+        &self, state: &Path, mounts: &mounts::Snapshot, roots: &[(fs::File, &Path, bool); 4],
+    ) -> Result<()> {
         let claims = match fs::read_dir(state.join("workstations")) {
             Ok(claims) => claims,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("check workstation assignments"),
         };
-        let proposed = self.mount_roots()?;
+        let proposed = mounts.grant_backings(roots)?;
         for claim in claims {
             let claim = claim?;
             if claim.path().extension() != Some("json".as_ref()) {
                 continue;
             }
-            let old: Grant = serde_json::from_reader(fs::File::open(claim.path())?)?;
+            let old: Grant = read_claim_record(&claim.path()).context("read workstation claim")?;
             if old == *self {
                 continue;
             }
@@ -875,8 +922,8 @@ impl Grant {
                     "workstation overlaps an existing dispatch grant",
                 ));
             }
-            match old.mount_roots() {
-                Ok(roots) if !mounts::grants_overlap(&proposed, &roots)? => (),
+            match old.mount_roots(mounts) {
+                Ok(roots) if !mounts::grants_overlap(&proposed, &mounts.grant_backings(&roots)?) => (),
                 Ok(_) => return Err(failure(
                     "workstation_stale", "workstation backing overlaps an existing dispatch grant",
                 )),
@@ -907,14 +954,13 @@ impl Grant {
         let dir = claim
             .parent()
             .context("missing workstation assignment directory")?;
-        match fs::File::open(&claim) {
-            Ok(file) => {
-                ensure!(
-                    serde_json::from_reader::<_, Grant>(file)? == *self,
-                    "workstation already belongs to another dispatch"
-                );
+        match read_claim_record::<Grant>(&claim) {
+            Ok(saved) => {
+                ensure!(saved == *self, "workstation already belongs to another dispatch");
             }
-            Err(error) if error.kind() == ErrorKind::NotFound && establish => {
+            Err(error) if establish && error.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
+            {
                 fs::create_dir_all(dir)?;
                 super::write_json(&claim, &json!(self), None)?;
                 super::messages::sync_directory(dir)?;
@@ -927,8 +973,7 @@ impl Grant {
 
 pub(super) fn recheck_row(state: &Path, row: &Value, owner_generation: &Value) -> Result<()> {
     if let Some(grant) = on_row(row)? {
-        grant.recheck(state, owner_generation)?;
-        grant.check_available(state)?;
+        grant.recheck_available(state, owner_generation)?;
         grant.check_claim(state, false)?;
         ensure!(
             grant.task_binding(Path::new(row["task"].as_str().context("missing task")?))?
@@ -943,6 +988,8 @@ pub(crate) fn check_worker_expiry(grant: &Grant) -> Result<()> {
     grant.check_expiry()
 }
 
+const INITIAL_OPTIONAL_FIELDS: [&str; 4] = ["executionId", "rounds", "audit", "hostSession"];
+
 pub(super) fn bind_create(row: &mut Value, mut receipt: Value) {
     for key in ["dispatch", "attempt", "round", "scope"] {
         receipt[key] = row[key].clone();
@@ -956,22 +1003,33 @@ pub(super) fn bind_create(row: &mut Value, mut receipt: Value) {
         row["create"]["result"].as_str(),
         Some("accepted" | "definitely-not-sent")
     ) {
-        row["workstationInitial"] = json!({
+        let mut initial = json!({
             "attempt":row["attempt"],"round":row["round"],"task":row["task"],"report":row["report"],
             "create":row["create"],"worker":row["worker"],"backendHandle":row["backendHandle"],
-            "workstationTask":row["workstationTask"],"executionId":row["executionId"],
-            "rounds":row["rounds"],"audit":row["audit"],
+            "workstationTask":row["workstationTask"],
         });
+        for name in INITIAL_OPTIONAL_FIELDS {
+            initial[name] = row[name].clone();
+        }
+        row["workstationInitial"] = initial;
     }
+}
+
+fn initial_attempt(row: &Value) -> Option<String> {
+    let request = row["workstationRequest"].as_str()?;
+    let (dispatch, attempt) = request.split_at_checked(32)?;
+    (attempt.len() == 32 && row["dispatch"] == format!("d-{dispatch}"))
+        .then(|| format!("a-{attempt}"))
+}
+
+pub(super) fn is_initial_attempt(row: &Value) -> bool {
+    row["round"] == 1 && initial_attempt(row).is_some_and(|attempt| row["attempt"] == attempt)
 }
 
 pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
     if duplicate {
         let initial = row["workstationInitial"].clone();
-        let expected = row["workstationRequest"]
-            .as_str()
-            .and_then(|request| request.split_at_checked(32))
-            .map(|(_, attempt)| format!("a-{attempt}"));
+        let expected = initial_attempt(&row);
         if expected.as_deref().is_some_and(|attempt| {
             initial["attempt"] == attempt
                 && initial["round"] == 1
@@ -990,7 +1048,7 @@ pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
             ] {
                 row[name] = initial[name].clone();
             }
-            for name in ["executionId", "rounds", "audit"] {
+            for name in INITIAL_OPTIONAL_FIELDS {
                 if initial[name].is_null() {
                     row.as_object_mut().unwrap().remove(name);
                 } else {
@@ -1012,7 +1070,7 @@ pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
             row["create"] = Value::Null;
             row["worker"] = json!({"state":"unknown"});
             row["backendHandle"] = Value::Null;
-            for name in ["executionId", "rounds", "audit"] {
+            for name in INITIAL_OPTIONAL_FIELDS {
                 row.as_object_mut().unwrap().remove(name);
             }
         }
@@ -1105,9 +1163,8 @@ fn archived_release(state: &Path, row: &Value) -> Result<bool> {
         .join("workstations")
         .join("retired")
         .join(format!("{dispatch}.json"));
-    match fs::File::open(path) {
-        Ok(file) => {
-            let release: Value = serde_json::from_reader(file)?;
+    match read_claim_record::<Value>(&path) {
+        Ok(release) => {
             ensure!(
                 release["release"] == "verified-unstarted"
                     && release["grant"] == row["workstation"]
@@ -1116,8 +1173,9 @@ fn archived_release(state: &Path, row: &Value) -> Result<bool> {
             );
             Ok(true)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == ErrorKind::NotFound) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -1205,12 +1263,13 @@ pub(super) fn release_unstarted(state: &Path, row: &Value) -> Result<bool> {
         return Ok(false);
     }
     let claim = grant.claim_path(state);
-    let file = match fs::File::open(&claim) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return archived_release(state, row),
-        Err(error) => return Err(error.into()),
+    let saved: Grant = match read_claim_record(&claim) {
+        Ok(saved) => saved,
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == ErrorKind::NotFound) => return archived_release(state, row),
+        Err(error) => return Err(error),
     };
-    if serde_json::from_reader::<_, Grant>(file)? != grant {
+    if saved != grant {
         return archived_release(state, row);
     }
     let directory = claim.parent().context("missing workstation directory")?;

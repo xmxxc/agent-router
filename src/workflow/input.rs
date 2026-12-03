@@ -399,7 +399,8 @@ impl<'a> Request<'a> {
                     if let Some(grant) = super::workstation::on_row(&next)? {
                         next["workstationTask"] = grant.task_binding(Path::new(&task))?;
                     }
-                    super::workstation::recheck_row(&state, &next, &generation)?;
+                    // The grant was just checked for the current round.
+                    // check_write checks this binding again before delivery.
                     next[controller::CALLBACK_REF_HASH] = json!(messages::body_hash(&reference));
                     event["task"] = json!(task);
                     event["report"] = json!(report);

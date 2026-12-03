@@ -203,7 +203,11 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
     authorize()?;
     let mut record = super::assignment::workstation_record(&dir, id)?.context("dispatch disappeared")?;
     ensure!(record_scope(&record) == Some(scope), "dispatch scope changed before close");
-    if record["workstationRequest"].is_string()
+    if record["workstationRequest"].is_string() {
+        require_resolved_resume(&record)?;
+    }
+    let initial = super::workstation::is_initial_attempt(&record);
+    if initial
         && (record["createPending"] == true
             || (record["create"]["result"] == "definitely-not-sent" && record["create"]["ticket"].is_null()))
     {
@@ -211,8 +215,8 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
             record = retired;
         }
     }
-    if record["workstation"].is_object()
-        && record["workstationRequest"].is_string()
+    if initial
+        && record["workstation"].is_object()
         && (record["createPending"] == true || record["create"]["result"] == "uncertain")
         && super::workstation::has_launch_intent(&dir, id, &record)?
     {

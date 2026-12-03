@@ -204,14 +204,16 @@ class Workstation(unittest.TestCase):
         original["create"]["result"] = "accepted"
         original["worker"] = {"state": "running"}
         original["executionId"] = attempt
+        original["hostSession"] = "11111111-1111-4111-8111-111111111111"
         original["audit"] = [{"operation": "launch", "attempt": attempt}]
         original["rounds"] = [{"attempt": attempt, "round": 1}]
         original["workstationInitial"] = {name: original.get(name) for name in (
             "attempt", "round", "task", "report", "create", "worker", "backendHandle",
-            "executionId", "audit", "rounds",
+            "executionId", "audit", "rounds", "hostSession",
         )}
         updated = {**original, "round": 2, "attempt": "a-" + "b" * 32, "report": str(self.reports / "new.md"),
                    "executionId": "a-" + "b" * 32,
+                   "hostSession": "22222222-2222-4222-8222-222222222222",
                    "audit": [{"operation": "resume", "attempt": "a-" + "b" * 32}],
                    "rounds": [{"attempt": "a-" + "b" * 32, "round": 2}],
                    "create": {"result": "uncertain", "attempt": "a-" + "b" * 32}}
@@ -220,9 +222,57 @@ class Workstation(unittest.TestCase):
         self.assertEqual((replay["dispatch"], replay["attempt"], replay["round"], replay["result"],
                           replay["duplicate"]), (dispatch, attempt, 1, "accepted", True))
         self.assertEqual(replay["report"], str(self.report))
-        for name in ("executionId", "audit", "rounds"):
+        for name in ("executionId", "audit", "rounds", "hostSession"):
             self.assertEqual(replay[name], original[name])
         self.assertEqual(json.loads(path.read_text())["attempt"], updated["attempt"])
+
+        # Prior versions did not record the original session in the snapshot.
+        updated["workstationInitial"].pop("hostSession")
+        path.write_text(json.dumps(updated))
+        legacy_replay = self.dispatch()
+        self.assertNotIn("hostSession", legacy_replay)
+        current, = self.cli("status", "--dispatch", dispatch)["dispatches"]
+        self.assertEqual(current["attempt"], updated["attempt"])
+        self.assertEqual(current["hostSession"], updated["hostSession"])
+
+    def test_close_of_unresolved_resume_uses_its_own_audit(self):
+        _, original, base = self.initial_pending()
+        dispatch = original["dispatch"]
+        intent = base.with_suffix(".workstation-intent")
+        intent.write_text(json.dumps({
+            "dispatch": dispatch, "request": original["workstationRequest"],
+            "attempt": original["attempt"], "scope": original["scope"],
+        }))
+        old_intent = intent.read_bytes()
+        path = base.with_suffix(".json")
+        resumed = json.loads(base.with_suffix(".pending").read_text())
+        base.with_suffix(".pending").unlink()
+        attempt = "a-" + "b" * 32
+        resumed.update(attempt=attempt, executionId=attempt,
+                       create={"result": "uncertain", "attempt": attempt},
+                       audit=[{"id": 8, "operation": "resume", "attempt": attempt,
+                               "round": resumed["round"], "result": "uncertain"}])
+        path.write_text(json.dumps(resumed))
+        before = path.read_bytes()
+
+        self.assertIn("resume audit 8 is unresolved", self.cli("close", dispatch, code=1))
+        self.assertEqual(intent.read_bytes(), old_intent)
+        intent.unlink()
+        self.assertIn("resume audit 8 is unresolved", self.cli("close", dispatch, code=1))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(intent.exists())
+
+        # With no saved audit, the backend must report uncertainty for the
+        # replacement. A still-present round-one intent doesn't belong to it.
+        intent.write_bytes(old_intent)
+        resumed.pop("audit")
+        path.write_text(json.dumps(resumed))
+        before = path.read_bytes()
+        result = self.cli("close", dispatch)
+        self.assertEqual((result["result"], result["attempt"]), ("uncertain", attempt))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(intent.read_bytes(), old_intent)
+        self.assertFalse((self.state / "bundled").exists())
 
     def test_unknown_original_launch_stays_unknown_without_backend_evidence(self):
         row = self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
@@ -361,6 +411,18 @@ class Workstation(unittest.TestCase):
         error = self.dispatch(code=1)
         self.assertIn("expected a regular reservation", error)
         self.assertEqual(published.read_bytes(), before)
+        self.assertFalse((self.state / "bundled").exists())
+
+    def test_claim_scan_refuses_special_or_oversized_records(self):
+        grants = self.state / "workstations"
+        grants.mkdir(mode=0o700)
+        claim = grants / "damaged.json"
+        os.mkfifo(claim)
+        self.assertIn("expected an unaliased regular file", self.dispatch(code=1))
+        claim.unlink()
+        with claim.open("wb") as file:
+            file.truncate(1024 * 1024 + 1)
+        self.assertIn("exceeds its size limit", self.dispatch(code=1))
         self.assertFalse((self.state / "bundled").exists())
 
     def test_pending_request_cannot_replace_original_task_contents(self):

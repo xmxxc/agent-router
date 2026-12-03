@@ -94,17 +94,11 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
         args,
         sources: Vec::new(),
     };
-    for (source, destination) in grant.system_sources()? {
-        sandbox.mount_file(source, &destination, false);
-    }
-    for (source, destination, writable) in grant.mount_roots()? {
-        sandbox.mount_file(source, destination, writable);
+    for (source, destination, writable) in grant.host_mount_sources()? {
+        sandbox.mount_file(source, &destination, writable);
     }
     if let Some(git) = grant.git_source()?.filter(|_| grant.writes_cwd()) {
         sandbox.mount_file(git, &grant.cwd().join(".git"), false);
-    }
-    if let Some(git) = grant.git_read() {
-        sandbox.mount(git, git, false)?;
     }
     ensure!(
         grant.task_binding(Path::new(field(task, "path")?))? == *task,
