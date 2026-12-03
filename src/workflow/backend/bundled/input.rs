@@ -4,12 +4,14 @@ use crate::{bundled::InputSession, workflow::controller::ControllerError};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, thread::sleep, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use wfc_herdr::{classify_reply_capture, matches_single_line_draft, reply_input_paused, ReplyBox};
 
 const CODEX_PASTE_SETTLE: Duration = Duration::from_millis(500);
 const ENTER_ATTEMPTS: u32 = 5;
 const REDRAW_SETTLE: Duration = Duration::from_millis(120);
-// Codex reserves the two-cell prompt prefix and at least one right margin cell.
+// Codex's inline composer reserves two prompt columns and one right inset.
 const CODEX_INPUT_MARGIN: usize = 3;
 // Codex 0.172 replaces larger bracketed pastes with a summary in the editor.
 const CODEX_VISIBLE_PASTE_CHARS: usize = 1000;
@@ -254,13 +256,27 @@ fn enter_not_sent(diagnostic: impl Into<String>) -> Value {
     json!({"result": ENTER_NOT_SENT, "diagnostic": diagnostic.into()})
 }
 
+fn codex_input_width(text: &str) -> usize {
+    // Codex 0.172 measures each grapheme while wrapping the textarea. Its
+    // width helper adds a cell for each halfwidth sound mark.
+    text.graphemes(true)
+        .map(|grapheme| {
+            grapheme.width()
+                + grapheme
+                    .chars()
+                    .filter(|ch| matches!(ch, '\u{ff9e}' | '\u{ff9f}'))
+                    .count()
+        })
+        .sum()
+}
+
 fn verification_columns(text: &str, operation: &str) -> Result<u64> {
     ensure!(
         text.chars().take(CODEX_VISIBLE_PASTE_CHARS + 1).count() <= CODEX_VISIBLE_PASTE_CHARS,
         "bundled {operation} exceeds the Codex paste preview limit ({CODEX_VISIBLE_PASTE_CHARS} characters)"
     );
     let max_cols = usize::from(crate::kernel::MAX_VIEWPORT_DIMENSION);
-    let text_cols = ghostty_vt::display_width(text);
+    let text_cols = codex_input_width(text);
     ensure!(
         text_cols.saturating_add(CODEX_INPUT_MARGIN) <= max_cols,
         "bundled {operation} exceeds the widest verifiable Codex input line ({max_cols} columns with the prompt and margin)"
@@ -757,6 +773,24 @@ mod tests {
                 .to_string()
                 .contains("paste preview limit")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_counts_repeated_halfwidth_voicing_marks() -> anyhow::Result<()> {
+        assert_eq!(super::codex_input_width("ｶﾞﾞ"), 3);
+        assert_eq!(super::codex_input_width("ﾊﾟﾟ"), 3);
+        let prefix = "x".repeat(400);
+        let overflowing = format!("{prefix}{}", "ｶﾞﾞ".repeat(200));
+        assert_eq!(overflowing.chars().count(), 1000);
+        assert!(super::verification_columns(&overflowing, "nudge")
+            .unwrap_err()
+            .to_string()
+            .contains("widest verifiable"));
+
+        let fits = format!("{prefix}{}", "ｶﾞﾞ".repeat(199));
+        assert_eq!(super::codex_input_width(&fits), 997);
+        assert_eq!(super::verification_columns(&fits, "nudge")?, 1000);
         Ok(())
     }
 

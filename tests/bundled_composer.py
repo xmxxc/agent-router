@@ -18,6 +18,8 @@ REMINDER = "请检查 café 和 naïve résumé，再回报。 " * 7 + "结束"
 REMINDER_PREFIX = "[router] Message from the controller: "
 WORD_EDGE = "x" * (62 - len(REMINDER_PREFIX) - len("alpha")) + "alpha"
 ARROW_EDGE = "x" * (62 - len(REMINDER_PREFIX) - 1) + "↑"
+HALFWIDTH_CLUSTER = "ｶﾞﾞ"
+HALFWIDTH_PREFIX = "x" * (400 - len(REMINDER_PREFIX))
 PASTE = b"\x1b[200~"
 END_PASTE = b"\x1b[201~"
 REPLIES = ("reply", "reply-draft", "reply-empty", "reply-one-anchor")
@@ -27,7 +29,8 @@ CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
-         *LATE_REDRAWS, "restore-owner-lost", "too-wide", "near-width-limit", "paste-preview-limit")
+         *LATE_REDRAWS, "restore-owner-lost", "too-wide", "near-width-limit", "paste-preview-limit",
+         "halfwidth-too-wide", "halfwidth-near-width")
 
 
 def reminder(case):
@@ -43,19 +46,25 @@ def reminder(case):
         return "x" * (998 - len(REMINDER_PREFIX))
     if case == "paste-preview-limit":
         return "e\u0301" * 490
+    if case == "halfwidth-too-wide":
+        return HALFWIDTH_PREFIX + HALFWIDTH_CLUSTER * 200
+    if case == "halfwidth-near-width":
+        return HALFWIDTH_PREFIX + HALFWIDTH_CLUSTER * 199
     return REMINDER
 
 
-def wrap(text, width):
+def wrap(text, width, margin=2):
     rows, row, cells = [], "", 0
-    for character in text:
-        size = 2 if unicodedata.east_asian_width(character) in "WF" else 1
-        if cells + size > width - 2:
+    # The synthetic composer keeps this cluster intact and wraps it at three
+    # cells, as Codex does even when the PTY renders it in only two.
+    for part in re.findall(f"{HALFWIDTH_CLUSTER}|.", text, flags=re.DOTALL):
+        size = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in part)
+        if cells + size > width - margin:
             rows.append(row)
             row, cells = "", 0
-            if character == " ":
+            if part == " ":
                 continue
-        row += character
+        row += part
         cells += size
     rows.append(row)
     return ["› " + rows[0], *["  " + line for line in rows[1:]]]
@@ -76,6 +85,7 @@ def waiting_on(ledger):
 
 def worker(case):
     tty.setraw(0)
+    composer_margin = 3 if case == "halfwidth-near-width" else 2
     history = [f"• Prior history item {i:02}" for i in range(70)] + [""]
     old_entry = wrap(REMINDER_PREFIX + REMINDER, 64) + [""]
     anchor_count = 19 - len(old_entry) if case == "old-entry-tail" else 8
@@ -93,7 +103,7 @@ def worker(case):
 
     def render():
         cols, rows = os.get_terminal_size(0)
-        body = wrap(draft, cols) if draft else ["›"]
+        body = wrap(draft, cols, composer_margin) if draft else ["›"]
         composer = ["\x1b[1m›\x1b[0m" + body[0][1:], *body[1:], "", "  model · fixture"]
         if draft and case == "clipped":
             composer[0] += " \x1b[2m↑\x1b[0m"
@@ -297,14 +307,15 @@ def exercise(binary, root, case):
             args = ("nudge", dispatch, "--text", reminder(case), "--message-id", "reminder-1")
             expected = REMINDER_PREFIX + reminder(case)
 
-        if case in ("too-wide", "near-width-limit", "paste-preview-limit"):
+        if case in ("too-wide", "near-width-limit", "paste-preview-limit", "halfwidth-too-wide"):
             expected_error = "paste preview limit" if case == "paste-preview-limit" else "widest verifiable"
             assert expected_error in cli(*args, code=1)
             assert read()["last_input"] == 0 and not (root / "entered.json").exists()
             assert cli("nudge", dispatch, "--text", "short reminder")["result"] == "accepted"
             assert read()["last_input"] == 2
         elif case in ("continue", "continue-redraw", "nudge", "word-wrap", "space-wrap", "literal-arrow",
-                      "restore-reflow", "restore-owner-lost", "reply", "reply-empty", "reply-one-anchor"):
+                      "restore-reflow", "restore-owner-lost", "reply", "reply-empty", "reply-one-anchor",
+                      "halfwidth-near-width"):
             if case in ("continue", "continue-redraw"):
                 with ThreadPoolExecutor(max_workers=2) as clients:
                     answers = list(clients.map(lambda _: cli(*args), range(2)))

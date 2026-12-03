@@ -23,6 +23,9 @@ curl = { version = "0.4.51", features = ["static-curl"] }
 hmac = "0.12.1"
 http = "1"
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+# Match the supported Codex composer's Unicode width and grapheme data.
+unicode-segmentation = "=1.12.0"
+unicode-width = "=0.2.1"
 wfc-herdr = { path = "crates/herdr" }
 wfc-legacy-state = { path = "crates/legacy-state" }
 
