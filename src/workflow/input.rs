@@ -284,10 +284,9 @@ impl<'a> Request<'a> {
                 event["message"] = json!(id);
                 event["inputEvidence"] = evidence;
                 event["result"] = json!("accepted");
-                event
-                    .as_object_mut()
-                    .context("invalid input audit")?
-                    .remove("diagnostic");
+                let event_fields = event.as_object_mut().context("invalid input audit")?;
+                event_fields.remove("diagnostic");
+                event_fields.remove("inputResult");
                 current["audit"][index] = event.clone();
                 current
                     .as_object_mut()
@@ -568,6 +567,11 @@ impl<'a> Request<'a> {
         if let Some(evidence) = answer.get("inputEvidence") {
             event["inputEvidence"] = evidence.clone();
         }
+        // Keep the unresolved claim while the paste may still occupy the PTY.
+        let enter_not_sent = answer["result"] == backend::BUNDLED_ENTER_NOT_SENT;
+        if enter_not_sent {
+            event["inputResult"] = json!(backend::BUNDLED_ENTER_NOT_SENT);
+        }
         if outcome == "accepted" {
             event["message"] = json!(inbox.publish_worker_input(&next, &event)?);
         }
@@ -590,7 +594,12 @@ impl<'a> Request<'a> {
             return Err(error);
         }
         if outcome != "accepted" {
-            bail!("{operation} {outcome}: {}", event["diagnostic"]);
+            let result = if enter_not_sent {
+                backend::BUNDLED_ENTER_NOT_SENT
+            } else {
+                outcome
+            };
+            bail!("{operation} {result}: {}", event["diagnostic"]);
         }
         Ok(input_response(self.dispatch, &event, false))
     }

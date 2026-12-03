@@ -2,7 +2,7 @@
 //! concurrent requests and retries after a lost reply into receipt reads.
 mod input;
 pub(in crate::workflow) use input::{
-    submit_continue, submit_nudge, submit_reply, APPENDED_USER_ENTRY,
+    submit_continue, submit_nudge, submit_reply, APPENDED_USER_ENTRY, ENTER_NOT_SENT,
 };
 
 use super::{closed_path, execution_row, Launch};

@@ -8,11 +8,13 @@ use wfc_herdr::{classify_reply_capture, matches_single_line_draft, reply_input_p
 
 const CODEX_PASTE_SETTLE: Duration = Duration::from_millis(500);
 pub(in crate::workflow) const APPENDED_USER_ENTRY: &str = "bundled-appended-user-entry";
+pub(in crate::workflow) const ENTER_NOT_SENT: &str = "enter-not-sent";
 
 struct Composer {
     visible: String,
     composer: ReplyBox,
     sequence: u64,
+    dimensions: (u64, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -32,10 +34,19 @@ fn observe(session: &InputSession) -> Result<Composer> {
     let sequence = answer["last_input"]
         .as_u64()
         .context("missing bundled input sequence")?;
+    let dimensions = (
+        answer["data"]["cols"]
+            .as_u64()
+            .context("missing viewport width")?,
+        answer["data"]["rows"]
+            .as_u64()
+            .context("missing viewport height")?,
+    );
     Ok(Composer {
         visible,
         composer,
         sequence,
+        dimensions,
     })
 }
 
@@ -62,18 +73,21 @@ fn history(viewport: &str) -> Option<Vec<&str>> {
     Some(rows)
 }
 
-// An ordinary Codex wrap may split a word or omit one space at a row boundary.
-// Match every byte of the submitted single-line brief, including its callback reference.
-fn complete_brief(rows: &[&str], text: &str) -> Option<()> {
-    let end = rows.iter().position(|row| row.is_empty())?;
-    let (first, rest) = rows[..end].split_first()?;
+// Codex can wrap within a word or elide one space at the row boundary.
+// The expected input remains a single line, including its exact whitespace.
+fn matches_wrapped_entry<T: AsRef<str>>(rows: &[T], text: &str) -> Option<()> {
+    let (first, rest) = rows.split_first()?;
     let first = first
+        .as_ref()
         .strip_prefix(['›', '»'])?
         .strip_prefix(' ')
         .filter(|body| !body.is_empty())?;
     let mut remaining = text.strip_prefix(first)?;
     for row in rest {
-        let body = row.strip_prefix("  ").filter(|body| !body.is_empty())?;
+        let body = row
+            .as_ref()
+            .strip_prefix("  ")
+            .filter(|body| !body.is_empty())?;
         remaining = remaining
             .strip_prefix(body)
             .or_else(|| remaining.strip_prefix(' ')?.strip_prefix(body))?;
@@ -81,31 +95,68 @@ fn complete_brief(rows: &[&str], text: &str) -> Option<()> {
     remaining.is_empty().then_some(())
 }
 
-fn appended_brief(before: &[&str], after: &[&str], text: &str) -> Option<()> {
-    let added = after.strip_prefix(before)?;
+fn complete_user_entry(rows: &[&str], text: &str) -> Option<()> {
+    rows.first()?.strip_prefix(['›', '»'])?;
+    matches_wrapped_entry(&rows[..rows.iter().position(|row| row.is_empty())?], text)
+}
+
+fn added_history<'a>(before: &[&str], after: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    // A scroll can only discard a prefix. Require a unique alignment whose
+    // surviving rows still reach the old end of the transcript.
+    let mut overlaps = (1..=before.len().min(after.len()))
+        .map(|length| &before[before.len() - length..])
+        .filter(|retained| after.starts_with(retained));
+    let retained = overlaps.next()?;
+    if overlaps.next().is_some() {
+        return None;
+    }
+    if retained.len() < before.len() {
+        // A single nonblank line or a run of identical lines cannot establish
+        // a scroll boundary. The retained block must also identify one place
+        // in the earlier viewport.
+        let first = retained.iter().find(|row| !row.is_empty())?;
+        if !retained.iter().any(|row| !row.is_empty() && row != first)
+            || before
+                .windows(retained.len())
+                .filter(|rows| *rows == retained)
+                .count()
+                != 1
+        {
+            return None;
+        }
+    }
+    Some(&after[retained.len()..])
+}
+
+fn appended_user_entry(before: &[&str], after: &[&str], text: &str) -> Option<()> {
+    let added = added_history(before, after)?;
+    let discarded = before.len() - (after.len() - added.len());
+    if (0..discarded).any(|start| complete_user_entry(&before[start..], text).is_some()) {
+        return None;
+    }
     let first = added.iter().position(|row| !row.is_empty())?;
-    complete_brief(&added[first..], text)?;
-    (!added[first + 1..]
-        .iter()
-        .enumerate()
-        .any(|(i, _)| complete_brief(&added[first + 1 + i..], text).is_some()))
-    .then_some(())
+    complete_user_entry(&added[first..], text)?;
+    if reply_input_paused("", &added.join("\n")) {
+        return None;
+    }
+    let later_entry = |start| {
+        let rest = &added[start..];
+        let end = rest
+            .iter()
+            .position(|row| row.is_empty())
+            .unwrap_or(rest.len());
+        // A second visible match near the bottom may lack its final separator.
+        matches_wrapped_entry(&rest[..end], text).is_some()
+            || rest[0]
+                .strip_prefix(['›', '»'])
+                .and_then(|row| row.strip_prefix(' '))
+                == Some(text)
+    };
+    (!(first + 1..added.len()).any(later_entry)).then_some(())
 }
 
-fn appended_reminder(before: &[&str], after: &[&str], text: &str) -> bool {
-    let entry = |row: &str| row.strip_prefix("› ") == Some(text);
-    after.strip_prefix(before).is_some_and(|added| {
-        let Some(first) = added.iter().position(|row| !row.is_empty()) else {
-            return false;
-        };
-        // An exact first row may be the start of a longer, wrapped entry.
-        complete_reminder(&added[first..], text)
-            && added.iter().filter(|row| entry(row)).count() == 1
-    })
-}
-
-fn complete_reminder(rows: &[&str], text: &str) -> bool {
-    matches!(rows, [row, "", ..] if row.strip_prefix("› ") == Some(text))
+fn enter_not_sent(diagnostic: impl Into<String>) -> Value {
+    json!({"result": ENTER_NOT_SENT, "diagnostic": diagnostic.into()})
 }
 
 pub(in crate::workflow) fn submit_reply(
@@ -223,15 +274,11 @@ fn submit(
             && !reply_input_paused(&before.visible, &before.visible),
         "Codex does not show a verified empty writable composer"
     );
-    let baseline = if matches!(submission, Submission::Reply) {
-        None
-    } else {
-        Some(history(&before.visible).context("Codex has no stable visible transcript")?)
-    };
-    if let (Submission::Nudge { earlier_reminders }, Some(rows)) = (submission, &baseline) {
+    let baseline = history(&before.visible).context("Codex has no stable visible transcript")?;
+    if let Submission::Nudge { earlier_reminders } = submission {
         ensure!(
-            rows.windows(2)
-                .filter(|rows| complete_reminder(rows, text))
+            (0..baseline.len())
+                .filter(|&start| complete_user_entry(&baseline[start..], text).is_some())
                 .count()
                 >= earlier_reminders,
             "a prior matching reminder is outside the bundled viewport"
@@ -243,9 +290,8 @@ fn submit(
         Ok(ready)
             if matches!(ready.composer, ReplyBox::Empty)
                 && ready.sequence == before.sequence
-                && baseline
-                    .as_ref()
-                    .is_none_or(|rows| history(&ready.visible).as_ref() == Some(rows))
+                && ready.dimensions == before.dimensions
+                && history(&ready.visible).as_ref() == Some(&baseline)
                 && !reply_input_paused(&before.visible, &ready.visible) =>
         {
             ready
@@ -268,39 +314,63 @@ fn submit(
         }
     };
     if pasted["result"] != "accepted" {
+        if may_have_written && pasted["result"] == "uncertain" {
+            return Ok(enter_not_sent(
+                "bundled runtime did not confirm the paste; the draft may remain",
+            ));
+        }
         return Ok(pasted);
     }
 
     // The ledger already has a durable claim. Any error from here leaves it
     // unresolved. Codex needs Enter outside the paste burst.
     sleep(CODEX_PASTE_SETTLE);
-    begin(false)
-        .map_err(|error| anyhow::anyhow!("{operation} draft could not be authorized: {error:#}"))?;
-    let draft = observe(&session)?;
-    let exact_draft = match (&draft.composer, submission) {
-        (ReplyBox::Draft(Some(shown)), _) => matches_single_line_draft(shown, text),
-        (ReplyBox::Draft(None), Submission::Continue) => {
-            let rows = rows(&draft.visible);
-            prompt_row(&rows).is_some_and(|start| complete_brief(&rows[start..], text).is_some())
+    let draft = match begin(false).and_then(|()| observe(&session)) {
+        Ok(draft) => draft,
+        Err(error) => {
+            return Ok(enter_not_sent(format!(
+                "{operation} draft could not be verified: {error:#}"
+            )))
         }
+    };
+    let exact_draft = match &draft.composer {
+        ReplyBox::Draft(Some(shown)) => matches_single_line_draft(shown, text),
+        ReplyBox::WrappedDraft(rows) => matches_wrapped_entry(rows, text).is_some(),
         _ => false,
     };
-    ensure!(
-        draft.sequence
-            == pasted["last_input"]
-                .as_u64()
-                .context("missing paste acknowledgement")?
-            && !reply_input_paused(&before.visible, &draft.visible)
-            && baseline
-                .as_ref()
-                .is_none_or(|rows| history(&draft.visible).as_ref() == Some(rows))
-            && exact_draft,
-        "Codex did not show the complete {operation} draft before Enter"
-    );
-    let entered = session
-        .input(draft.sequence, "\r", &check_write)
-        .0
-        .map_err(|error| anyhow::anyhow!("{operation} Enter could not be authorized: {error:#}"))?;
+    if !exact_draft {
+        return Ok(enter_not_sent(format!(
+            "Codex did not show the complete {operation} draft before Enter"
+        )));
+    }
+    if Some(draft.sequence) != pasted["last_input"].as_u64()
+        || draft.dimensions != ready.dimensions
+        || reply_input_paused(&ready.visible, &draft.visible)
+        || !history(&draft.visible).is_some_and(|rows| {
+            rows == baseline || added_history(&baseline, &rows).is_some_and(<[_]>::is_empty)
+        })
+    {
+        return Ok(enter_not_sent(format!(
+            "Codex input sequence or viewport history could not be verified before {operation} Enter"
+        )));
+    }
+    let (entered, enter_may_have_written) = session.input(draft.sequence, "\r", &check_write);
+    if !enter_may_have_written {
+        let diagnostic = match entered {
+            Ok(answer) => answer["diagnostic"]
+                .as_str()
+                .unwrap_or("bundled Enter frame was not sent")
+                .to_owned(),
+            Err(error) => format!("{operation} Enter could not be authorized: {error:#}"),
+        };
+        return Ok(enter_not_sent(diagnostic));
+    }
+    let entered = entered?;
+    if entered["result"] == "refused" {
+        return Ok(enter_not_sent(
+            "bundled runtime refused Enter before writing to the PTY",
+        ));
+    }
     ensure!(
         entered["result"] == "accepted",
         "bundled Enter was not confirmed"
@@ -310,29 +380,65 @@ fn submit(
         let after = observe(&session)?;
         ensure!(
             Some(after.sequence) == entered["last_input"].as_u64()
+                && after.dimensions == ready.dimensions
                 && !reply_input_paused(&before.visible, &after.visible)
                 && matches!(after.composer, ReplyBox::Empty),
             "Codex did not confirm submission in the bundled viewport"
         );
-        if let Some(rows) = &baseline {
-            ensure!(
-                history(&after.visible).is_some_and(|after| match submission {
-                    Submission::Continue => appended_brief(rows, &after, text).is_some(),
-                    _ => appended_reminder(rows, &after, text),
-                }),
-                "Codex did not show a new {operation} entry in the bundled viewport"
-            );
-        }
+        ensure!(
+            history(&after.visible)
+                .is_some_and(|after| appended_user_entry(&baseline, &after, text).is_some()),
+            "Codex did not show a new {operation} entry in the bundled viewport"
+        );
     }
-    if baseline.is_some() {
-        return Ok(json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY}));
-    }
-    Ok(json!({"result":"accepted"}))
+    Ok(json!({"result":"accepted","inputEvidence":APPENDED_USER_ENTRY}))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{appended_brief, appended_reminder, complete_brief};
+    use super::{appended_user_entry, complete_user_entry};
+
+    #[test]
+    fn accepts_a_new_wrapped_entry_after_the_viewport_scrolls() {
+        let before = [
+            "› Prior task",
+            "",
+            "• History item 1",
+            "• History item 2",
+            "",
+        ];
+        let after = [
+            "• History item 1",
+            "• History item 2",
+            "",
+            "› 提醒 café",
+            "  回来",
+            "",
+        ];
+        assert!(appended_user_entry(&before, &after, "提醒 café 回来").is_some());
+    }
+
+    #[test]
+    fn rejects_an_old_entry_and_boundaries_without_distinct_history() {
+        let entry = "› Same text";
+        let before = ["• Prior history", entry, "", "• Last prior line", ""];
+        assert!(appended_user_entry(&before, &before, "Same text").is_none());
+        assert!(appended_user_entry(&[], &[entry, ""], "Same text").is_none());
+        assert!(appended_user_entry(&before, &[entry, ""], "Same text").is_none());
+        assert!(
+            appended_user_entry(&before, &["• Last prior line", "", entry, ""], "Same text")
+                .is_none()
+        );
+        let repeated = ["• Old", "• Repeated", "• Repeated", ""];
+        let after = ["• Repeated", "• Repeated", "", entry, ""];
+        assert!(appended_user_entry(&repeated, &after, "Same text").is_none());
+        let anchor = ["• First anchor", "• Second anchor", ""];
+        let before = [&[entry, ""][..], &anchor].concat();
+        let after = [&anchor[..], &[entry, ""]].concat();
+        assert!(appended_user_entry(&before, &after, "Same text").is_none());
+        let after = [&before[..], &[entry, ""]].concat();
+        assert!(appended_user_entry(&before, &after, "Same text").is_some());
+    }
 
     #[test]
     fn bundled_continue_requires_the_complete_wrapped_brief() {
@@ -344,16 +450,16 @@ mod tests {
             "  cd",
             "",
         ];
-        assert!(complete_brief(&draft, text).is_some());
-        assert!(complete_brief(&draft[..3], text).is_none());
-        assert!(complete_brief(
+        assert!(complete_user_entry(&draft, text).is_some());
+        assert!(complete_user_entry(&draft[..3], text).is_none());
+        assert!(complete_user_entry(
             &draft,
             "[router] Next task --attempt a-123 --callback-ref abce"
         )
         .is_none());
         let with_entry = [original.as_slice(), draft.as_slice()].concat();
-        assert!(appended_brief(&original, &with_entry, text).is_some());
-        assert!(appended_brief(&original, &draft, text).is_none());
+        assert!(appended_user_entry(&original, &with_entry, text).is_some());
+        assert!(appended_user_entry(&original, &draft, text).is_none());
     }
 
     #[test]
@@ -361,21 +467,17 @@ mod tests {
         let text = "[router] Message from the controller: ordinary reminder";
         let line = "› [router] Message from the controller: ordinary reminder";
         let previous = ["› Initial task", ""];
-        assert!(appended_reminder(
-            &previous,
-            &[previous[0], "", line, ""],
-            text
-        ));
-        assert!(!appended_reminder(
+        assert!(appended_user_entry(&previous, &[previous[0], "", line, ""], text).is_some());
+        assert!(appended_user_entry(
             &previous,
             &[previous[0], "", line, "  wrapped continuation", ""],
             text
-        ));
-        assert!(!appended_reminder(
-            &previous,
-            &[previous[0], "", line, "", line, ""],
-            text
-        ));
-        assert!(!appended_reminder(&previous, &[line, ""], text));
+        )
+        .is_none());
+        assert!(
+            appended_user_entry(&previous, &[previous[0], "", line, "", line, ""], text).is_none()
+        );
+        assert!(appended_user_entry(&previous, &[line, ""], text).is_none());
+        assert!(appended_user_entry(&previous, &[previous[0], "", line, "", line], text).is_none());
     }
 }

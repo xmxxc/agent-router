@@ -217,6 +217,7 @@ fn matching_styles(
 pub enum ReplyBox {
     Empty,
     Draft(Option<String>),
+    WrappedDraft(Vec<String>),
     Unproven(&'static str),
 }
 
@@ -285,15 +286,19 @@ fn observe_codex(
     {
         Ok(ReplyBox::Empty)
     } else {
-        // Reflow and hard newlines cannot be distinguished in pane.read.
-        let exact = match body {
-            [line] if draft.is_some() => line
-                .strip_prefix(['›', '»'])
-                .and_then(|body| body.strip_prefix(' '))
-                .map(str::to_owned),
-            _ => None,
-        };
-        Ok(ReplyBox::Draft(exact))
+        // Keep the row boundaries for callers that can bind the display to a
+        // single-line paste on the same input sequence.
+        Ok(match body {
+            [line] if draft.is_some() => ReplyBox::Draft(
+                line.strip_prefix(['›', '»'])
+                    .and_then(|body| body.strip_prefix(' '))
+                    .map(str::to_owned),
+            ),
+            _ if draft.is_some() && tail.get(end) == Some(&"") => {
+                ReplyBox::WrappedDraft(body.iter().map(|line| (*line).into()).collect())
+            }
+            _ => ReplyBox::Draft(None),
+        })
     }
 }
 
@@ -426,7 +431,9 @@ fn observe_herdr_reply_box(handle: &Handle, screen: &Screen, host: &str) -> Resu
 pub(super) fn require_empty_reply_box(handle: &Handle, screen: &Screen, host: &str) -> Result<()> {
     match observe_herdr_reply_box(handle, screen, host)? {
         ReplyBox::Empty => Ok(()),
-        ReplyBox::Draft(_) => Err(Failure::unsent("chat composer already contains a draft")),
+        ReplyBox::Draft(_) | ReplyBox::WrappedDraft(_) => {
+            Err(Failure::unsent("chat composer already contains a draft"))
+        }
         ReplyBox::Unproven(diagnostic) => Err(Failure::unsent(diagnostic)),
     }
 }
@@ -734,8 +741,18 @@ mod tests {
         let styled = "\x1b[1m›\x1b[0m reply: a\n  b\n\n  model · dir";
         assert!(matches!(
             observe_codex(&view(folded), || Ok(view(styled))).unwrap(),
-            ReplyBox::Draft(None)
+            ReplyBox::WrappedDraft(rows) if rows == ["› reply: a", "  b"]
         ));
+        for folded in [
+            "› reply: a\n  b↑\n\n  model · dir",
+            "› reply: a\n  b\n  model · dir",
+        ] {
+            let styled = folded.replacen('›', "\x1b[1m›\x1b[0m", 1);
+            assert!(matches!(
+                observe_codex(&view(folded), || Ok(view(&styled))).unwrap(),
+                ReplyBox::Draft(None)
+            ));
+        }
     }
 
     #[test]

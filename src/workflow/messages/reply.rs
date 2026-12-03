@@ -208,7 +208,11 @@ impl<'a> Reply<'a> {
                     _ => InputResult::Uncertain,
                 };
                 let diagnostic = result["diagnostic"].as_str().map(str::to_owned);
-                let category = result["category"].as_str().map(str::to_owned);
+                let category = if result["result"] == backend::BUNDLED_ENTER_NOT_SENT {
+                    Some(backend::BUNDLED_ENTER_NOT_SENT.to_owned())
+                } else {
+                    result["category"].as_str().map(str::to_owned)
+                };
                 (outcome, diagnostic, category)
             }
             Err(error) if started && !error.is::<controller::ControllerError>() => (
@@ -236,6 +240,7 @@ impl<'a> Reply<'a> {
             InputResult::DefinitelyNotSent => Some("input_not_delivered".into()),
             _ => None,
         });
+        let enter_not_sent = category.as_deref() == Some(backend::BUNDLED_ENTER_NOT_SENT);
         let mut inbox = Inbox::open(&state)?;
         update(&mut inbox, &uid, outcome, diagnostic.clone(), category)
             .context("save answer outcome")?;
@@ -243,7 +248,11 @@ impl<'a> Reply<'a> {
             return Err(error);
         }
         if outcome != InputResult::Accepted {
-            let label = json!(outcome);
+            let label = if enter_not_sent {
+                json!(backend::BUNDLED_ENTER_NOT_SENT)
+            } else {
+                json!(outcome)
+            };
             bail!(
                 "answer to question {question} failed with {}: {}",
                 label.as_str().unwrap(),
