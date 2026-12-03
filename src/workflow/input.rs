@@ -395,6 +395,7 @@ impl<'a> Request<'a> {
                     next["executionId"] = bundled_ticket["attempt"].clone();
                     next["task"] = json!(task);
                     next["report"] = json!(report);
+                    super::workstation::recheck_row(&state, &next, &generation)?;
                     next[controller::CALLBACK_REF_HASH] = json!(messages::body_hash(&reference));
                     event["task"] = json!(task);
                     event["report"] = json!(report);
@@ -480,6 +481,9 @@ impl<'a> Request<'a> {
                 authorized_generation(&state, scope, token.as_deref(), operation)? == generation,
                 "scope owner changed before input"
             );
+            if operation == "continue" {
+                super::workstation::recheck_row(&state, &next, &generation)?;
+            }
             Ok(())
         };
         let mut first_write_error = None;

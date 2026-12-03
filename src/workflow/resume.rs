@@ -156,6 +156,12 @@ impl<'a> Resume<'a> {
                 "original creation is unresolved",
             ));
         }
+        super::workstation::recheck_row(&state, &row, &generation)?;
+        if let Some(grant) = super::workstation::on_row(&row)? {
+            let task = Path::new(row["task"].as_str().context("missing original task")?);
+            crate::bundled::workstation::preflight(&grant, task)?;
+            crate::bundled::require_delegation()?;
+        }
         if herdr {
             ensure!(
                 self.next.is_none() && generation.is_null(),

@@ -303,10 +303,34 @@ fn receive(socket: &mut Wire<TcpStream>, token: &str) -> Result<Value> {
     socket.read(LIMIT, Instant::now() + FRAME)
 }
 
-pub fn serve(spec: &Value, store: Store) -> Result<u8> {
+pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
     if spec["userService"].is_object() {
         user_service::startup_live(&spec["userService"])?;
     }
+    let mut scoped_spec = None;
+    let mut callback = None;
+    let store = std::sync::Arc::new(store);
+    if let Some(binding) = spec["request"].get("workstation") {
+        let grant: crate::workflow::workstation::Grant = serde_json::from_value(binding.clone())?;
+        let mut scoped = spec.clone();
+        let request = &mut scoped["request"];
+        let (socket, listener) = workstation::Callback::start(state, store.clone(), request, grant.clone())?;
+        let task = PathBuf::from(field(&request["env"], "WFC_TASK")?);
+        let mut argv = workstation::sandbox(&grant, &task, Some(&socket))?;
+        argv.extend(
+            request["argv"].as_array().context("missing Codex arguments")?.iter().skip(1)
+                .map(|arg| arg.as_str().context("invalid Codex argument").map(std::ffi::OsString::from))
+                .collect::<Result<Vec<_>>>()?,
+        );
+        let argv = argv.into_iter().map(|arg| {
+            arg.into_string().map_err(|_| anyhow::anyhow!("workstation argument must be UTF-8"))
+        }).collect::<Result<Vec<_>>>()?;
+        request["argv"] = json!(argv);
+        workstation::scoped_environment(request["env"].as_object_mut().context("missing scoped environment")?);
+        scoped_spec = Some(scoped);
+        callback = Some(listener);
+    }
+    let spec = scoped_spec.as_ref().unwrap_or(spec);
     let mut kernel = Kernel::start(spec)?;
     let spawn = &spec["request"];
     // Only argv/cwd belong on the kernel wire.
@@ -320,6 +344,9 @@ pub fn serve(spec: &Value, store: Store) -> Result<u8> {
     // A short-lived worker remains a child/zombie until the first kernel read.
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
+    if let Some(callback) = &callback {
+        callback.wait_for_stage()?;
+    }
     let details = json!({"kernel":store::identity(kernel.child.id())?,"kernel_generation":kernel.generation,
         "worker":store::identity(pid)?, "endpoint":listener.local_addr()?.port()});
     writeln!(io::stdout().lock(), "{details}")?;

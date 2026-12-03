@@ -166,6 +166,8 @@ fn run() -> anyhow::Result<ExitCode> {
                 None,
             )?));
         }
+        #[cfg(target_os = "linux")]
+        Some("--workstation-stage") => bundled::workstation::stage(&args)?,
         Some("--kernel") if args.is_empty() => kernel::run()?,
         #[cfg(windows)]
         Some("--windows-bundled") if args.is_empty() => workflow::backend::windows::runtime()?,
@@ -373,6 +375,11 @@ fn run() -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::from(2));
                 }
             };
+            #[cfg(target_os = "linux")]
+            if let Some(receipt) = bundled::workstation::forward("done", &args)? {
+                println!("{receipt}");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("{}", request.run()?);
         }
         Some("ask") => {
@@ -387,6 +394,11 @@ fn run() -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::from(2));
                 }
             };
+            #[cfg(target_os = "linux")]
+            if let Some(receipt) = bundled::workstation::forward("ask", &args)? {
+                println!("{receipt}");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("{}", request.run()?);
         }
         #[cfg(target_os = "linux")]

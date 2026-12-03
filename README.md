@@ -106,6 +106,33 @@ bundled 回复适用于当前 Codex 会话中可识别的输入框。先在原�
 
 使用原生 Codex 可执行文件时，在 `command` 中填入该文件并省略 `runtime`。worker 先继承调用进程的环境，再依次叠加顶层 `env`、宿主 `env` 和 wfc 的本轮身份、状态及报告路径。wfc 会过滤继承环境和启动配置中的 `WFC_CONTROLLER_TOKEN`、`WFC_OWNER_TOKEN` 和旧 `WFC_WORKER_CALLBACK`（名称不区分大小写）。专用 worker 回调由调度层提供。Codex 默认以 `workspace-write` 和 `never` 审批策略启动。
 
+#### Linux 受管工位
+
+已授权的 Linux 总控可用 `WFC_WORKSTATION_CONFIG` 指定一份绝对路径的 JSON 配置，再用原来的 `wfc dispatch --host codex --backend bundled --scope S --role R --task FILE --cwd DIR --report FILE` 派工。先用现有 owner 流程管理 scope，派工时使用该 scope 的当前凭据。由总控私有保存配置，并预先为每个工位分配独占目录。实施工位用 `implement`，独审工位用 `review`，其 `cwd` 指向总控已冻结的候选目录。
+
+```json
+[
+  {
+    "id": "ticket-77-review",
+    "scope": "project",
+    "role": "review",
+    "access": "review",
+    "cwd": "/srv/project-workers/77/candidate",
+    "tasks": "/srv/project-workers/77/review-tasks",
+    "reports": "/srv/project-workers/77/review-reports",
+    "runtime": "/srv/project-workers/77/review-runtime",
+    "codex": "/srv/worker-tools/codex",
+    "expiresAt": 1800000000
+  }
+]
+```
+
+`expiresAt` 是 Unix 秒。工位目录使用真实绝对路径，由当前用户拥有且其他用户不可写。任务与报告文件分别直接放在 `tasks` 和 `reports` 下。每个工位的目录独立，工位 ID 由该 dispatch 持有。续派及恢复会重新核对原授权、scope 的 owner 代次和目录身份。若工位过期、撤回或被替换，总控应分配新的工位。已有不确定启动仍可按原 dispatch 查证。
+
+工位启动需要现成的 `/usr/bin/bwrap`、可创建隔离命名空间的 Linux，以及可用的用户 systemd 服务和 cgroup v2 委派，或显式提供的已委派 cgroup。启动前会在实际挂载边界里测试写入，并在服务内验证 `Delegate=yes` 和子 cgroup。Codex 使用配置中的原生可执行文件和工位自己的 `runtime/codex`，应由有权的宿主入口预先配置该工位独立的模型认证。作用域内可写的宿主目录为报告、私有运行目录，以及实施工位的工作树。独审候选和任务目录使用只读挂载。链接工作树可配置可选的 `gitRead`，指向同一项目的共享 Git 目录并以只读方式挂载。提交和分支更新由已有授权的外层入口执行。工位支持默认 Codex 沙箱选项。
+
+在沙箱内仍使用 `"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"`。专用回调把完成回报送给原总控，由现有收件箱生成数字回执。使用原编号 ACK。总控状态目录和已有启动配置留在外层。已确认的前置失败在原派工记录中显示 `definitely-not-sent` 和具体原因。启动后缺少足以判断的证据时，状态保留为 `uncertain`。
+
 回执包含 dispatch、round、attempt、host、backend、scope、role、label 和报告绝对路径。省略 scope 会分配新值。默认 role 来自报告目录名最后一个连字符后的部分。Codex 的 git/network 开关作用于宿主参数，OpenCode 和 Claude 的回执会说明这些开关的处理结果。
 
 点名查询 `wfc status --dispatch ID` 返回当前 worker 状态、各轮任务结果及消息。首条完成回报固定该轮的报告和 Git 快照。后续领取或进程退出仍能查回原结果。

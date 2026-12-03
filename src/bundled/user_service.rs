@@ -41,6 +41,24 @@ fn manager_command(program: &str) -> Result<Command> {
     Ok(command)
 }
 
+pub(super) fn check_manager() -> Result<()> {
+    let mut command = manager_command("/usr/bin/systemctl")?;
+    command.args(["show", "--no-pager", "--property=Version", "--value"]);
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().context(MANAGER_REQUIRED)?;
+    let deadline = Instant::now() + wire::FRAME;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "cannot contact the current user's systemd manager at /run/user/{}/bus; {MANAGER_REQUIRED}", uid());
+            return Ok(());
+        }
+        thread::sleep(TICK);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("the current user's systemd manager did not answer at /run/user/{}/bus", uid())
+}
+
 pub(super) fn context(state: &Path, creator: &Value, deadline: u64) -> Result<Value> {
     let env = |key| -> Result<Option<String>> {
         std::env::var_os(key)

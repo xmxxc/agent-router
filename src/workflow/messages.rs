@@ -2079,7 +2079,15 @@ impl<'a> Done<'a> {
         }
         // Git can block. Let unrelated callbacks and waits proceed while sampling.
         drop(inbox);
-        let snapshot = duplicate.is_none().then(|| Snapshot::read(&initial.cwd));
+        let snapshot = duplicate.is_none().then(|| {
+            if initial_row["workstation"].is_object() {
+                // The scoped worker can edit project-controlled Git settings.
+                // Sampling that tree in the controller would run outside its sandbox.
+                Snapshot::default()
+            } else {
+                Snapshot::read(&initial.cwd)
+            }
+        });
         // Publish after the same execution lock used for controller input.
         // The first check and Git probe hold neither lock while waiting.
         #[cfg(any(target_os = "linux", windows))]

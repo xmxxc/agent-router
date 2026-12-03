@@ -4,6 +4,7 @@ mod runtime;
 mod store;
 mod user_service;
 mod wire;
+pub(crate) mod workstation;
 
 use crate::workflow::ensure_state_writable;
 use anyhow::{bail, ensure, Context, Result};
@@ -34,7 +35,7 @@ pub(crate) fn require_delegation() -> Result<()> {
             "bundled dispatch requires WFC_BUNDLED_CGROUP_ROOT to point to a writable, delegated cgroup v2 subtree with cgroup.kill",
         )?;
     } else {
-        user_service::bus()?;
+        user_service::check_manager()?;
     }
     Ok(())
 }
@@ -205,7 +206,8 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
         match group::root() {
             Ok(root) => Some(root),
             Err(error) => {
-                return Ok(json!({"result":"definitely-not-sent","diagnostic":error.to_string()}))
+                return Ok(json!({"result":"definitely-not-sent",
+                    "category":"bundled_delegation_unavailable","diagnostic":format!("{error:#}")}))
             }
         }
     } else {
@@ -1020,7 +1022,7 @@ pub fn run(stage: &str, selected: Option<&Path>) -> Result<u8> {
             } else if stage == "--bundled-guardian" {
                 runtime::guard(&state, spec, store, None)?;
             } else {
-                return runtime::serve(spec, store);
+                return runtime::serve(&state, spec, store);
             }
         }
         _ => println!(

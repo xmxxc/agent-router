@@ -40,6 +40,8 @@ mod runtime_fault;
 #[cfg(target_os = "linux")]
 pub(crate) mod startup;
 mod view;
+#[cfg(target_os = "linux")]
+pub(crate) mod workstation;
 
 #[cfg(not(windows))]
 pub const DISPATCH_USAGE: &str =
@@ -207,7 +209,19 @@ impl<'a> Dispatch<'a> {
             "Herdr dispatch requires an unowned scope"
         );
         let default_report = cwd.join(format!("report-{dispatch}.md"));
-        let report = report_destination(self.report.unwrap_or(&default_report))?;
+        let report = self.report.unwrap_or(&default_report);
+        #[cfg(target_os = "linux")]
+        let policy = workstation::configured();
+        #[cfg(not(target_os = "linux"))]
+        let policy: Option<PathBuf> = None;
+        #[cfg(not(target_os = "linux"))]
+        ensure!(env::var_os("WFC_WORKSTATION_CONFIG").is_none(), "workstation policy requires Linux");
+        let report = if policy.is_some() {
+            // An out-of-scope destination must never be created or followed.
+            std::path::absolute(report)?
+        } else {
+            report_destination(report)?
+        };
         let report_dir = report
             .parent()
             .and_then(Path::file_name)
@@ -238,10 +252,30 @@ impl<'a> Dispatch<'a> {
         record["created"] = json!(std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64());
+        #[cfg(target_os = "linux")]
+        let record_preflight = |record: &mut Value, failure: &workstation::Preflight| -> Result<()> {
+            fs::create_dir_all(&records).context("create dispatch state directory")?;
+            record["create"] = json!({"result":"definitely-not-sent","category":failure.category,
+                "diagnostic":failure.diagnostic,"dispatch":dispatch,"attempt":attempt,"round":round,
+                "scope":scope});
+            record["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+            write_json(&records.join(format!("{dispatch}.json")), record, None)?;
+            messages::sync_directory(&records)
+        };
+        #[cfg(target_os = "linux")]
+        let publish_preflight = |record: &mut Value, failure: &workstation::Preflight| -> Result<()> {
+            let _ledger = messages::lock_for_publish(&state)?;
+            authorize()?;
+            record_preflight(record, failure)
+        };
+        #[cfg(target_os = "linux")]
+        if policy.is_some() && self.host.is_none() {
+            anyhow::bail!("workstation policy requires Linux bundled Codex dispatch");
+        }
         let mut launch = if let Some(host) = &self.host {
             let label = host::clean(host.label.unwrap_or(""));
             record["label"] = json!(if label.is_empty() {
-                host::default_label(&cwd, report_dir)
+                if policy.is_some() { role.clone() } else { host::default_label(&cwd, report_dir) }
             } else {
                 label
             });
@@ -255,6 +289,34 @@ impl<'a> Dispatch<'a> {
             record["effort"] = json!(host.effort);
             record["git"] = json!(host.git);
             record["network"] = json!(host.network);
+            #[cfg(target_os = "linux")]
+            {
+                let mut preflight = || -> Result<()> {
+                    if let Some(policy) = &policy {
+                        if host.backend != "bundled" || host.name != "codex" || host.git
+                            || host.network || host.config.is_some()
+                        {
+                            return Err(workstation::failure("workstation_unsupported",
+                                "workstations require bundled Codex with the scoped executable and default sandbox options"));
+                        }
+                        let _ledger = messages::lock_for_publish(&state)?;
+                        authorize()?;
+                        let generation = controller::Owners::read(&state)?.public(&scope)?
+                            .unwrap_or(Value::Null)["generation"].clone();
+                        let grant = workstation::issue(policy, &state, &report, &record, generation)?;
+                        record["workstation"] = json!(grant);
+                        grant.check_available(&state)?;
+                        crate::bundled::workstation::preflight(&grant, &task)?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = preflight() {
+                    if let Some(failure) = error.downcast_ref::<workstation::Preflight>() {
+                        publish_preflight(&mut record, failure)?;
+                    }
+                    return Err(error.context(format!("dispatch {dispatch} preflight")));
+                }
+            }
             ensure!(
                 cfg!(any(target_os = "linux", windows)),
                 "public backend is unavailable on this platform"
@@ -286,11 +348,22 @@ impl<'a> Dispatch<'a> {
                 );
                 record["endpoint"] =
                     json!(endpoint.to_str().context("Herdr endpoint must be UTF-8")?);
-            } else {
-                crate::bundled::require_delegation()?;
             }
             match host.prepare(&state, &mut record) {
-                Ok(launch) => Some(launch),
+                Ok(launch) => {
+                    #[cfg(target_os = "linux")]
+                    if host.backend == "bundled" {
+                        if let Err(error) = crate::bundled::require_delegation() {
+                            let failure = workstation::Preflight {
+                                category: "bundled_delegation_unavailable",
+                                diagnostic: format!("{error:#}"),
+                            };
+                            publish_preflight(&mut record, &failure)?;
+                            return Err(anyhow::Error::from(failure).context(format!("dispatch {dispatch} preflight")));
+                        }
+                    }
+                    Some(launch)
+                }
                 Err(err) => {
                     #[cfg(target_os = "linux")]
                     if let Some(failure) = err.downcast_ref::<host::ScriptUnavailable>() {
@@ -363,7 +436,28 @@ impl<'a> Dispatch<'a> {
             // including dispatching their own workers.
             let callback = (managed || launch.is_some())
                 .then(|| bind_worker_callback(&mut record, launch.as_mut()));
-            (assignment::reserve(&records, &dispatch, &record)?, callback)
+            let pending = assignment::reserve(&records, &dispatch, &record)?;
+            #[cfg(target_os = "linux")]
+            let claim = || -> Result<()> {
+                let Some(grant) = workstation::on_row(&record)? else { return Ok(()) };
+                messages::sync_directory(&records)?;
+                let generation = controller::Owners::read(&state)?.public(&scope)?
+                    .unwrap_or(Value::Null)["generation"].clone();
+                grant.recheck(&state, &generation)?;
+                grant.check_available(&state)?;
+                grant.check_claim(&state, true)
+            };
+            #[cfg(target_os = "linux")]
+            if let Err(error) = claim() {
+                let failure = workstation::Preflight {
+                    category: "workstation_stale",
+                    diagnostic: format!("{error:#}"),
+                };
+                record_preflight(&mut record, &failure)?;
+                assignment::finish_publication(&pending)?;
+                return Err(anyhow::Error::from(failure).context(format!("dispatch {dispatch} preflight")));
+            }
+            (pending, callback)
         };
         let mut preserve_binding = false;
         #[cfg(target_os = "linux")]
@@ -372,6 +466,10 @@ impl<'a> Dispatch<'a> {
             if let Some(launch) = launch {
                 #[cfg(target_os = "linux")]
                 messages::sync_directory(&records)?;
+                if record["backend"] == "bundled" {
+                    // A backend error may happen after a guardian saw the request.
+                    preserve_binding = true;
+                }
                 let answer = backend::create(&state, &record, launch, token.as_deref());
                 #[cfg(target_os = "linux")]
                 if opencode_opening {
@@ -387,9 +485,10 @@ impl<'a> Dispatch<'a> {
                 if accepted
                     || answer["result"] == "uncertain"
                     || answer["unstarted"]["group_cleanup"] == "unknown"
+                    || answer["unstarted"].is_object()
                     || matches!(
                         answer["category"].as_str(),
-                        Some("executable_missing" | "permission_denied" | "spawn_failed")
+                        Some("executable_missing" | "permission_denied" | "spawn_failed" | "bundled_delegation_unavailable")
                     )
                 {
                     preserve_binding = true;
@@ -397,6 +496,10 @@ impl<'a> Dispatch<'a> {
                     answer["dispatch"] = record["dispatch"].clone();
                     answer["attempt"] = record["attempt"].clone();
                     answer["round"] = record["round"].clone();
+                    if answer["result"] == "definitely-not-sent" {
+                        answer["scope"] = record["scope"].clone();
+                        record["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+                    }
                     if answer["ticket"].is_object() {
                         record["backendHandle"] = answer["ticket"].clone();
                     }

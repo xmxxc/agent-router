@@ -263,13 +263,17 @@ pub(super) fn verified_unconfirmed_tmux_receipt(
     Ok(Some(receipt))
 }
 
-fn script_preflight_failed(row: &Value) -> bool {
+fn local_preflight_failed(row: &Value) -> bool {
     let create = &row["create"];
+    #[cfg(target_os = "linux")]
+    let workstation = create["category"].as_str().is_some_and(super::workstation::is_preflight);
+    #[cfg(not(target_os = "linux"))]
+    let workstation = false;
     create["result"] == "definitely-not-sent"
-        && matches!(
+        && (workstation || matches!(
             create["category"].as_str(),
             Some("configured_script_missing" | "configured_script_permission_denied")
-        )
+        ))
         && matches!(row["backend"].as_str(), Some("tmux" | "herdr" | "bundled"))
         && row["dispatch"].as_str().is_some_and(super::valid_id)
         && super::assignment::identified(row)
@@ -285,8 +289,8 @@ fn script_preflight_failed(row: &Value) -> bool {
         && row["worker"] == json!({"state":"not_started","exit_code":null,"signal":null})
 }
 
-fn script_preflight_close(row: &Value) -> Option<Value> {
-    script_preflight_failed(row).then(|| {
+fn local_preflight_close(row: &Value) -> Option<Value> {
+    local_preflight_failed(row).then(|| {
         json!({
             "dispatch":row["dispatch"],"operation":"close","result":"completed",
             "round":row["round"],"attempt":row["attempt"],"worker":row["worker"],
@@ -641,7 +645,7 @@ pub(super) fn observe_with_mode(
     if super::assignment::tmux_history(row) {
         let mut inspection = json!({"result":"uncertain","alive":null,
             "diagnostic":super::assignment::TMUX_HISTORY_ONLY});
-        let mut worker = if script_preflight_failed(row) {
+        let mut worker = if local_preflight_failed(row) {
             row["worker"].clone()
         } else {
             json!({"state":"unknown"})
@@ -660,7 +664,7 @@ pub(super) fn observe_with_mode(
         }
         return Ok((worker, inspection));
     }
-    if script_preflight_failed(row) {
+    if local_preflight_failed(row) {
         return Ok((
             row["worker"].clone(),
             json!({"result":"definitely-not-sent","alive":false}),
@@ -721,7 +725,7 @@ pub(super) fn copy_close_fields(saved: &Value, output: &mut Value) {
 }
 
 pub(super) fn read_only_close(state: &Path, row: &Value) -> Result<Option<Value>> {
-    if let Some(receipt) = script_preflight_close(row) {
+    if let Some(receipt) = local_preflight_close(row) {
         return Ok(Some(receipt));
     }
     #[cfg(target_os = "linux")]
@@ -737,7 +741,7 @@ pub(super) fn read_only_close(state: &Path, row: &Value) -> Result<Option<Value>
 }
 
 pub fn close(state: &Path, row: &Value) -> Result<Value> {
-    if let Some(receipt) = script_preflight_close(row) {
+    if let Some(receipt) = local_preflight_close(row) {
         return Ok(receipt);
     }
     #[cfg(target_os = "linux")]
