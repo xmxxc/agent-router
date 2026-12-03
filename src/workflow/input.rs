@@ -342,6 +342,7 @@ impl<'a> Request<'a> {
         let (mut next, index, text, generation, earlier_reminders) = {
             let inbox = messages::Inbox::open(&state)?;
             let generation = authorized_generation(&state, scope, token.as_deref(), operation)?;
+            super::workstation::recheck_row(&state, &current, &generation)?;
             ensure!(
                 !inbox.unresolved_reply(&current, None)?,
                 "reply is pending or uncertain on this execution; verify it before input"
@@ -397,6 +398,11 @@ impl<'a> Request<'a> {
                     next["executionId"] = bundled_ticket["attempt"].clone();
                     next["task"] = json!(task);
                     next["report"] = json!(report);
+                    if let Some(grant) = super::workstation::on_row(&next)? {
+                        next["workstationTask"] = grant.task_binding(Path::new(&task))?;
+                    }
+                    // The grant was just checked for the current round.
+                    // check_write checks this binding again before delivery.
                     next[controller::CALLBACK_REF_HASH] = json!(messages::body_hash(&reference));
                     event["task"] = json!(task);
                     event["report"] = json!(report);
@@ -482,6 +488,7 @@ impl<'a> Request<'a> {
                 authorized_generation(&state, scope, token.as_deref(), operation)? == generation,
                 "scope owner changed before input"
             );
+            super::workstation::recheck_row(&state, &next, &generation)?;
             Ok(())
         };
         let mut first_write_error = None;
@@ -823,6 +830,13 @@ fn next_paths(
 }
 
 fn input_paths(current: &Value, task: &Path, report: &Path) -> Result<(String, String)> {
+    if let Some(grant) = super::workstation::on_row(current)? {
+        let task = std::path::absolute(task)?;
+        let report = std::path::absolute(report)?;
+        grant.check_task(&task)?;
+        grant.check_report(&report)?;
+        return Ok((path_text(task)?, path_text(report)?));
+    }
     let task = task.canonicalize().context("resolve task file")?;
     ensure!(task.is_file(), "--task must name a file");
     let original = Path::new(

@@ -477,8 +477,7 @@ impl Store {
 
     pub fn signed(&self, kind: &str) -> Result<Value> {
         let body = if kind == "ready" {
-            self.ready_body()?
-                .context("execution has no committed ready")?
+            self.ready_body()?.context("execution has no committed ready")?
         } else {
             self.signed_body(kind)?
         };
@@ -486,17 +485,30 @@ impl Store {
         Ok(body["data"].clone())
     }
 
-    fn authorizes_unstarted(&self) -> Result<bool> {
+    pub(super) fn signed_optional(&self, kind: &str) -> Result<Option<Value>> {
+        if kind == "ready" {
+            return Ok(self.ready_body()?.map(|body| body["data"].clone()));
+        }
+        if has_entry(&self.run.join(format!("{kind}.json")))? {
+            return self.signed(kind).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn authorizes_unstarted(&self) -> Result<bool> {
         let info = self.signed("unstarted")?;
         ensure!(self.ready_body()?.is_none(), "execution reached ready");
         if self.run.join("starting.json").try_exists()? {
             let known = self.signed("starting")?;
             ensure!(
                 known.get("service").is_none()
-                    && info["group_cleanup"] == "removed"
                     && info["path"] == known["containment"]["path"],
                 "conflicting launch evidence"
             );
+            if self.ticket["workstationProtocol"] == 1 && info["group_cleanup"] == "unknown" {
+                return Ok(false);
+            }
+            ensure!(info["group_cleanup"] == "removed", "conflicting launch cleanup");
         }
         Ok(matches!(
             info["group_cleanup"].as_str(),
@@ -759,6 +771,38 @@ fn verify_index(mut record: Value, store: &Store) -> Result<Value> {
     Ok(record)
 }
 
+/// A failed first index install may leave exactly one authenticated recovery
+/// index and an explicit no-launch receipt. Missing evidence alone is not proof.
+pub(super) fn unpublished_workstation(unit: &Path, attempt: &Value) -> Result<Option<Store>> {
+    if has_entry(&unit.join("current.json"))? {
+        return Ok(None);
+    }
+    let mut entries = fs::read_dir(unit)?.filter_map(|entry| match entry {
+        Ok(entry) if entry.file_name() == "lock" => None,
+        other => Some(other),
+    });
+    let Some(entry) = entries.next().transpose()? else { return Ok(None) };
+    if entries.next().transpose()?.is_some() || !entry.file_type()?.is_dir() {
+        return Ok(None);
+    }
+    check_private_dir(&entry.path())?;
+    let index = read(&entry.path().join("index.json"))?;
+    let ticket = &index["ticket"];
+    ensure!(ticket["workstationProtocol"] == 1 && ticket["attempt"] == *attempt
+        && unit.file_name() == Some(std::ffi::OsStr::new(field(ticket, "unit")?)),
+        "unpublished workstation ticket names another execution");
+    let store = Store::open(unit, ticket)?;
+    ensure!(store.run == entry.path() && ordered(unit, &store)?, "conflicting unpublished workstation generation");
+    let index = verify_index(index, &store)?;
+    ensure!(index["applied"] == false && process_record(&index["creator"]) && index["pending_until_ms"].is_u64(),
+        "invalid unpublished workstation index");
+    let unstarted = store.signed("unstarted")?;
+    ensure!(unstarted["reason"] == "index publication failed" && unstarted["group_cleanup"] == "not-created"
+        && store.authorizes_unstarted()?,
+        "unpublished workstation has no verified prelaunch failure");
+    Ok(Some(store))
+}
+
 // Mutating callers hold the unit lock. Unlocked readers must recheck the
 // selected ticket before relying on receipts. Only a unit containing the lock alone is new.
 pub fn current(unit: &Path) -> Result<Option<(Value, Store)>> {
@@ -843,6 +887,32 @@ mod tests {
     }
 
     #[test]
+    fn detached_workstation_index_requires_a_proven_prelaunch_failure() -> Result<()> {
+        let unit = std::env::temp_dir().join(fresh());
+        let mut store = generation(&unit, false)?;
+        store.ticket["workstationProtocol"] = json!(1);
+        let result = (|| -> Result<()> {
+            File::create(unit.join("lock"))?;
+            let record = json!({"ticket":store.ticket,"applied":false,
+                "creator":identity(std::process::id())?,"pending_until_ms":1});
+            publish_current(&store.run.join("index.json"), record, &store)?;
+            assert!(unpublished_workstation(&unit, &store.ticket["attempt"]).is_err());
+            store.save_signed("unstarted",
+                json!({"reason":"index publication failed","group_cleanup":"not-created"}))?;
+            let recovered = unpublished_workstation(&unit, &store.ticket["attempt"])?
+                .context("missing authenticated detached index")?;
+            assert_eq!(recovered.ticket, store.ticket);
+            store.save_signed("starting",
+                json!({"service":identity(std::process::id())?, "containment":{"path":"/fixture"}}))?;
+            assert!(unpublished_workstation(&unit, &store.ticket["attempt"]).is_err());
+            assert!(super::super::workstation::launch_result(&store).is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(&unit)?;
+        result
+    }
+
+    #[test]
     fn pending_index_keeps_its_format() -> Result<()> {
         let unit = std::env::temp_dir().join(fresh());
         let store = generation(&unit, false)?;
@@ -897,6 +967,7 @@ mod tests {
                 let unit = root.join(fresh());
                 let mut store = generation(&unit, false)?;
                 store.ticket["startupProtocol"] = json!(1);
+                store.ticket["workstationProtocol"] = json!(1);
                 let process = identity(std::process::id())?;
                 let proposed = json!({"guardian":process,"service":process,"kernel":process,
                     "worker":process,"endpoint":42,"kernel_generation":fresh(),
@@ -918,6 +989,7 @@ mod tests {
                     assert_eq!(store.abort_startup(&proposed)?, first);
                     assert!(store.commit_ready(&proposed, || Ok(())).is_err());
                     assert!(store.signed("ready").is_err());
+                    assert!(super::super::workstation::launch_result(&store).is_none());
                 }
                 let state = if first == StartupDecision::Ready {
                     "closed"
@@ -927,6 +999,12 @@ mod tests {
                 let cleanup = json!({"proves":"execution-empty","state":state,"identity":proposed});
                 store.save_signed("cleanup", cleanup.clone())?;
                 assert_eq!(store.proof()?, cleanup);
+                if first == StartupDecision::Aborted {
+                    let result = super::super::workstation::launch_result(&store).context("clean abort must have a no-exec outcome")?;
+                    assert_eq!(result["result"], "definitely-not-sent");
+                    assert_eq!(result["startup"], "unstarted");
+                    assert_eq!(result["cleanup"], "confirmed");
+                }
             }
             Ok(())
         };

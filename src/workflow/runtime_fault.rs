@@ -408,17 +408,27 @@ fn owned_rollout(
     started_us: u64,
     mode: ReadMode,
 ) -> Option<Rollout> {
-    let pid = binding.worker["pid"].as_u64()?;
+    let grant = super::workstation::on_row(row).ok()?;
+    let pid = binding.rollout_pid(grant.is_some())?;
     let dispatch = row["dispatch"].as_str().filter(|id| valid_id(id))?;
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let home = Path::new(row["codexHome"].as_str()?);
     if !home.is_absolute() {
         return None;
     }
-    let sessions = home.canonicalize().ok()?.join("sessions");
-    if sessions.canonicalize().ok()? != sessions {
-        return None;
-    }
+    let (sessions, scoped) = if let Some(grant) = grant {
+        let expected = grant.runtime().join("codex");
+        if home != expected {
+            return None;
+        }
+        (expected.join("sessions"), Some(grant.sessions().ok()?))
+    } else {
+        let sessions = home.canonicalize().ok()?.join("sessions");
+        if sessions.canonicalize().ok()? != sessions {
+            return None;
+        }
+        (sessions, None)
+    };
     let known = if row["hostSession"].is_null() {
         None
     } else {
@@ -455,13 +465,17 @@ fn owned_rollout(
             continue;
         };
         let meta = pinned.metadata().ok()?;
+        let named = if let Some(root) = &scoped {
+            super::workstation::paths::child(root, path.strip_prefix(&sessions).ok()?)
+                .and_then(|file| Ok(file.metadata()?)).ok()
+        } else {
+            fs::symlink_metadata(&path).ok()
+        };
         if !meta.is_file()
             || meta.nlink() != 1
             || meta.uid() != unsafe { libc::geteuid() }
             || fs::read_link(&fd).ok().as_ref() != Some(&path)
-            || fs::symlink_metadata(&path)
-                .ok()
-                .is_none_or(|named| named.dev() != meta.dev() || named.ino() != meta.ino())
+            || named.is_none_or(|named| named.dev() != meta.dev() || named.ino() != meta.ino())
         {
             continue;
         }

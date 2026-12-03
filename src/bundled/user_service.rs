@@ -41,6 +41,24 @@ fn manager_command(program: &str) -> Result<Command> {
     Ok(command)
 }
 
+pub(super) fn check_manager() -> Result<()> {
+    let mut command = manager_command("/usr/bin/systemctl")?;
+    command.args(["show", "--no-pager", "--property=Version", "--value"]);
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().context(MANAGER_REQUIRED)?;
+    let deadline = Instant::now() + wire::FRAME;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "cannot contact the current user's systemd manager at /run/user/{}/bus; {MANAGER_REQUIRED}", uid());
+            return Ok(());
+        }
+        thread::sleep(TICK);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("the current user's systemd manager did not answer at /run/user/{}/bus", uid())
+}
+
 pub(super) fn context(state: &Path, creator: &Value, deadline: u64) -> Result<Value> {
     let env = |key| -> Result<Option<String>> {
         std::env::var_os(key)
@@ -419,26 +437,46 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
     if let Some(error) = &failure {
         let _ = cancel_unconsumed(state, store, spec, &format!("{error:#}"));
     }
-    if let Ok(identity) = store.signed("ready").and_then(|identity| {
-        File::open(&store.run)?.sync_all()?;
-        Ok(identity)
-    }) {
-        return Ok(json!({"result":"accepted","ticket":ticket,"identity":identity}));
+    let durable_result = || {
+        let answer = workstation::launch_result(store)?;
+        File::open(&store.run).and_then(|dir| dir.sync_all()).ok()?;
+        Some(answer)
+    };
+    let deadline = Instant::now() + startup_time_remaining(context).unwrap_or_default();
+    loop {
+        if let Some(answer) = durable_result() {
+            return Ok(answer);
+        }
+        if ticket["workstationProtocol"] != 1 || store.signed("ready").is_err()
+            || Instant::now() >= deadline || store.proof().is_ok()
+        {
+            break;
+        }
+        thread::sleep(TICK);
     }
-    if let Ok(info) = store.signed("unstarted") {
-        return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+    if ticket["workstationProtocol"] != 1 {
+        if let Ok(info) = store.signed("unstarted") {
+            return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+        }
     }
     if let Ok(proof) = store.proof() {
-        if proof["state"] == "startup-aborted" {
+        if ticket["workstationProtocol"] != 1 && proof["state"] == "startup-aborted" {
             return Ok(
                 json!({"result":"uncertain","ticket":ticket,"startup":"aborted",
                 "cleanup":"confirmed","proof":proof,"diagnostic":"bundled startup was cancelled before ready"}),
             );
         }
     }
+    if let Some(answer) = durable_result() {
+        return Ok(answer);
+    }
     let mut answer = json!({"result":"uncertain","ticket":ticket,
         "diagnostic":failure.map_or_else(|| "bundled user service exited before ready; inspect the original dispatch".to_owned(),
             |error| format!("bundled user service did not confirm startup: {error:#}"))});
+    if ticket["workstationProtocol"] == 1 {
+        answer["startup"] = json!(workstation::pending_phase(store));
+        return Ok(answer);
+    }
     if let Ok(prepared) = store.signed("prepared") {
         if store.startup_decision(&prepared).ok().flatten() == Some(StartupDecision::Aborted) {
             answer["startup"] = json!("aborted");

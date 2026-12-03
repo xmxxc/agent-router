@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 pub const USAGE: &str = "wfc owner {acquire|claim|renew|takeover} --scope S [--owner ID] [--token TOKEN] [--owner-token TOKEN] [--lease SECONDS]";
 pub const ALIASES: &[&str] = &["acquire", "claim", "renew", "takeover"];
-pub(super) const WORKER_CALLBACK: &str = "WFC_WORKER_CALLBACK";
+pub(crate) const WORKER_CALLBACK: &str = "WFC_WORKER_CALLBACK";
 pub(super) const CALLBACK_HASH: &str = "workerCallbackHash";
 pub(super) const CALLBACK_REF_HASH: &str = "workerCallbackRefHash";
 

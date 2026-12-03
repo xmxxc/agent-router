@@ -166,6 +166,20 @@ fn run() -> anyhow::Result<ExitCode> {
                 None,
             )?));
         }
+        #[cfg(target_os = "linux")]
+        Some("--workstation-stage") => return bundled::workstation::stage(&args),
+        #[cfg(target_os = "linux")]
+        Some("--workstation-isolate") => bundled::workstation::isolate(&args)?,
+        #[cfg(target_os = "linux")]
+        Some("--workstation-candidate-hash") if args.len() == 1 => {
+            println!("{}", workflow::workstation::candidate::hash(Path::new(&args[0]))?);
+        }
+        #[cfg(target_os = "linux")]
+        Some("--workstation-callback") if args.is_empty() => {
+            let bytes = bundled::workstation::read_callback_payload()?;
+            let request: workflow::messages::ScopedCallback<std::path::PathBuf, String> = serde_json::from_slice(&bytes)?;
+            println!("{}", request.run()?);
+        }
         Some("--kernel") if args.is_empty() => kernel::run()?,
         #[cfg(windows)]
         Some("--windows-bundled") if args.is_empty() => workflow::backend::windows::runtime()?,
@@ -324,7 +338,12 @@ fn run() -> anyhow::Result<ExitCode> {
                 }
             };
             controller::require_controller("dispatch")?;
-            println!("{}", request.run()?);
+            let reply = request.run()?;
+            let failed = reply.get("workstationRequest").is_some() && reply["result"] != "accepted";
+            println!("{reply}");
+            if failed {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Some("status") => {
             let (id, active) = match args.as_slice() {
@@ -373,6 +392,11 @@ fn run() -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::from(2));
                 }
             };
+            #[cfg(target_os = "linux")]
+            if let Some(receipt) = bundled::workstation::forward(&workflow::messages::ScopedCallback::Done(request))? {
+                println!("{receipt}");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("{}", request.run()?);
         }
         Some("ask") => {
@@ -387,6 +411,11 @@ fn run() -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::from(2));
                 }
             };
+            #[cfg(target_os = "linux")]
+            if let Some(receipt) = bundled::workstation::forward(&workflow::messages::ScopedCallback::Ask(request))? {
+                println!("{receipt}");
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("{}", request.run()?);
         }
         #[cfg(target_os = "linux")]

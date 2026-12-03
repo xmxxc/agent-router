@@ -24,6 +24,7 @@ pub(super) fn run(request: Handoff<'_>, state: &Path) -> Result<Value> {
     let generation = owner_generation()?;
     let row = read()?;
     ensure!(row == initial, "assignment changed while preparing handoff");
+    ensure!(row["workstation"].is_null(), "workstation handoff requires a host that supports the original scoped boundary");
     if let Some(event) = assignment::unresolved_lifecycle(&row) {
         let Some((index, pending)) = bundled_event(&row).filter(|(_, pending)| *pending == event)
         else {

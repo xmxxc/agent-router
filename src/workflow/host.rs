@@ -379,6 +379,8 @@ impl Options<'_> {
     ) -> Result<(Launch, Option<String>)> {
         let cwd = PathBuf::from(record["cwd"].as_str().context("missing cwd")?);
         let mut writable = writable_paths(state, record)?;
+        #[cfg(target_os = "linux")]
+        let workstation = super::workstation::on_row(record)?;
         let opening = match start {
             WorkerStart::Initial => FIRST_BRIEF,
             WorkerStart::Resume(opening) => opening,
@@ -393,8 +395,18 @@ impl Options<'_> {
                 record["attempt"].as_str().context("missing attempt")?
             ));
         }
-        let (mut launch, selected_config, default_command) =
-            self.launch_prefix(&cwd, matches!(start, WorkerStart::Initial))?;
+        #[cfg(target_os = "linux")]
+        let scoped_launch = workstation.as_ref().map(|grant| {
+            let mut env = Map::new();
+            env.insert("CODEX_HOME".into(), json!(grant.runtime().join("codex")));
+            (Launch { argv: ["codex", "--no-daemon"].map(String::from).to_vec(), env }, None, false)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let scoped_launch: Option<(Launch, Option<PathBuf>, bool)> = None;
+        let (mut launch, selected_config, default_command) = match scoped_launch {
+            Some(launch) => launch,
+            None => self.launch_prefix(&cwd, matches!(start, WorkerStart::Initial))?,
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = default_command;
         if let Some(original) = original {
@@ -535,7 +547,11 @@ impl Options<'_> {
         }
         #[cfg(any(target_os = "linux", windows))]
         if self.name == "codex" && matches!(self.backend, "tmux" | "herdr" | "bundled") {
-            match codex_home(&cwd, &launch.env) {
+            #[cfg(target_os = "linux")]
+            let scoped_home = workstation.as_ref().map(|grant| grant.runtime().join("codex"));
+            #[cfg(windows)]
+            let scoped_home: Option<PathBuf> = None;
+            match scoped_home.map_or_else(|| codex_home(&cwd, &launch.env), Ok) {
                 Ok(home) => {
                     record["codexHome"] = json!(home);
                     if resume || matches!(self.backend, "herdr" | "bundled") {
@@ -557,6 +573,10 @@ impl Options<'_> {
 }
 
 fn writable_paths(state: &Path, record: &Value) -> Result<Vec<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    if let Some(workstation) = super::workstation::on_row(record)? {
+        return Ok(vec![workstation.reports().to_owned(), workstation.runtime().to_owned()]);
+    }
     let report = Path::new(record["report"].as_str().context("missing report")?);
     Ok(vec![
         state.to_owned(),

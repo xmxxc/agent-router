@@ -761,7 +761,7 @@ impl Message {
             }
             return body;
         }
-        for key in ["head", "dirty"] {
+        for key in ["head", "dirty", "reportSnapshot"] {
             if let Some(value) = self.additional_fields.get(key) {
                 body.insert(key.into(), value.clone());
             }
@@ -2024,13 +2024,16 @@ pub(super) fn reply_was_not_sent(state: &Path, row: &Value, message_id: &str) ->
     }))
 }
 
-pub struct Done<'a> {
-    report: &'a Path,
-    attempt: Option<&'a str>,
-    reference: Option<&'a str>,
-    key: Option<&'a str>,
-    owner_token: Option<&'a str>,
+#[cfg_attr(target_os = "linux", derive(Clone, Copy, Serialize, Deserialize))]
+pub struct DoneData<R, S> {
+    report: R,
+    attempt: Option<S>,
+    reference: Option<S>,
+    key: Option<S>,
+    owner_token: Option<S>,
 }
+
+pub type Done<'a> = DoneData<&'a Path, &'a str>;
 
 impl<'a> Done<'a> {
     pub fn parse(args: &'a [OsString]) -> Result<Self> {
@@ -2055,10 +2058,19 @@ impl<'a> Done<'a> {
     }
 
     pub fn run(self) -> Result<Value> {
-        let report = resolve_report_path(self.report)?
-            .canonicalize()
-            .with_context(|| format!("report not found: {}", self.report.display()))?;
-        ensure!(report.is_file(), "report not found: {}", report.display());
+        self.run_callback(false)
+    }
+
+    fn run_callback(self, scoped: bool) -> Result<Value> {
+        let report = if scoped {
+            self.report.to_owned()
+        } else {
+            let report = resolve_report_path(self.report)?
+                .canonicalize()
+                .with_context(|| format!("report not found: {}", self.report.display()))?;
+            ensure!(report.is_file(), "report not found: {}", report.display());
+            report
+        };
         ensure!(report.to_str().is_some(), "report path must be UTF-8");
         let state = writable_state_dir()?;
         let dispatch = env::var("WFC_DISPATCH")
@@ -2075,6 +2087,7 @@ impl<'a> Done<'a> {
                 self.attempt,
                 self.reference,
             )?;
+            ensure!(scoped == row["workstation"].is_object(), "wrong workstation callback channel");
             // R1 dispatches had neither field and derived the default key from
             // the worker's launch environment. Assignment::current checked it.
             let r1_worker = assignment.report.is_none()
@@ -2110,7 +2123,26 @@ impl<'a> Done<'a> {
         }
         // Git can block. Let unrelated callbacks and waits proceed while sampling.
         drop(inbox);
-        let snapshot = duplicate.is_none().then(|| Snapshot::read(&initial.cwd));
+        #[cfg(target_os = "linux")]
+        let report_snapshot = if duplicate.is_none() {
+            if let Some(grant) = super::workstation::on_row(&initial_row)? {
+                grant.check_live_owner(&state)?;
+                Some(grant.save_report(&state, &report, &initial.worker.attempt)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let snapshot = duplicate.is_none().then(|| {
+            if initial_row["workstation"].is_object() {
+                // The scoped worker can edit project-controlled Git settings.
+                // Sampling that tree in the controller would run outside its sandbox.
+                Snapshot::default()
+            } else {
+                Snapshot::read(&initial.cwd)
+            }
+        });
         // Publish after the same execution lock used for controller input.
         // The first check and Git probe hold neither lock while waiting.
         #[cfg(any(target_os = "linux", windows))]
@@ -2141,19 +2173,27 @@ impl<'a> Done<'a> {
             ("head".into(), json!(snapshot.head)),
             ("dirty".into(), json!(snapshot.dirty)),
         ]);
+        #[cfg(target_os = "linux")]
+        if let Some(snapshot) = report_snapshot {
+            super::workstation::on_row(&row)?.context("missing workstation")?.check_live_owner(&state)?;
+            message.additional_fields.insert("reportSnapshot".into(), snapshot);
+        }
         message.record_continued_input_callback(proof);
         inbox.publish(message).context("publish completion")
     }
 }
 
-pub struct Ask<'a> {
-    question: &'a str,
-    csv: Option<&'a str>,
-    attempt: Option<&'a str>,
-    reference: Option<&'a str>,
-    key: Option<&'a str>,
-    owner_token: Option<&'a str>,
+#[cfg_attr(target_os = "linux", derive(Clone, Copy, Serialize, Deserialize))]
+pub struct AskData<S> {
+    question: S,
+    csv: Option<S>,
+    attempt: Option<S>,
+    reference: Option<S>,
+    key: Option<S>,
+    owner_token: Option<S>,
 }
+
+pub type Ask<'a> = AskData<&'a str>;
 
 impl<'a> Ask<'a> {
     pub fn parse(args: &'a [OsString]) -> Result<Option<Self>> {
@@ -2183,6 +2223,10 @@ impl<'a> Ask<'a> {
     }
 
     pub fn run(self) -> Result<Value> {
+        self.run_callback(false)
+    }
+
+    fn run_callback(self, scoped: bool) -> Result<Value> {
         let state = writable_state_dir()?;
         let dispatch = env::var("WFC_DISPATCH")
             .context("run ask inside a dispatched worker (WFC_DISPATCH)")?;
@@ -2216,6 +2260,7 @@ impl<'a> Ask<'a> {
                 attempt,
                 self.reference,
             )?;
+            ensure!(scoped == row["workstation"].is_object(), "wrong workstation callback channel");
             ensure!(
                 env::var_os("WFC_SCOPE")
                     .is_none_or(|v| v.to_str() == Some(assignment.worker.scope())),
@@ -2306,11 +2351,45 @@ impl<'a> Ask<'a> {
             "attempt is no longer accepted for {dispatch}; its round is not running"
         );
         let mut message = Message::new(inbox.next_id()?, assignment.worker, key);
+        #[cfg(target_os = "linux")]
+        if let Some(grant) = super::workstation::on_row(&current)? {
+            grant.check_live_owner(&state)?;
+        }
         message.question_payload = Some(payload);
         message.record_continued_input_callback(proof);
         let mut receipt = inbox.publish(message).context("publish question")?;
         receipt["next"] = json!("End your turn now; the answer arrives as your next message.");
         Ok(receipt)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ScopedCallback<R, S> {
+    Done(DoneData<R, S>),
+    Ask(AskData<S>),
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedCallback<PathBuf, String> {
+    pub(crate) fn run(self) -> Result<Value> {
+        ensure!(controller::worker_callback().is_some(), "missing workstation callback capability");
+        match self {
+            Self::Done(request) => {
+                ensure!(request.owner_token.is_none(), "owner option is unavailable on workstation callbacks");
+                Done {
+                    report: &request.report, attempt: request.attempt.as_deref(),
+                    reference: request.reference.as_deref(), key: request.key.as_deref(), owner_token: None,
+                }.run_callback(true)
+            }
+            Self::Ask(request) => {
+                ensure!(request.owner_token.is_none(), "owner option is unavailable on workstation callbacks");
+                Ask {
+                    question: &request.question, csv: request.csv.as_deref(), attempt: request.attempt.as_deref(),
+                    reference: request.reference.as_deref(), key: request.key.as_deref(), owner_token: None,
+                }.run_callback(true)
+            }
+        }
     }
 }
 

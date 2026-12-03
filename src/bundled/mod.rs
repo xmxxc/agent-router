@@ -4,6 +4,7 @@ mod runtime;
 mod store;
 mod user_service;
 mod wire;
+pub(crate) mod workstation;
 
 use crate::workflow::ensure_state_writable;
 use anyhow::{bail, ensure, Context, Result};
@@ -34,7 +35,7 @@ pub(crate) fn require_delegation() -> Result<()> {
             "bundled dispatch requires WFC_BUNDLED_CGROUP_ROOT to point to a writable, delegated cgroup v2 subtree with cgroup.kill",
         )?;
     } else {
-        user_service::bus()?;
+        user_service::check_manager()?;
     }
     Ok(())
 }
@@ -205,7 +206,8 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
         match group::root() {
             Ok(root) => Some(root),
             Err(error) => {
-                return Ok(json!({"result":"definitely-not-sent","diagnostic":error.to_string()}))
+                return Ok(json!({"result":"definitely-not-sent",
+                    "category":"bundled_delegation_unavailable","diagnostic":format!("{error:#}")}))
             }
         }
     } else {
@@ -223,6 +225,9 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
     let mut ticket = json!({"version":2,"unit":unit,"attempt":attempt,"generation":generation,"nonce":fresh(),"capabilityHash":store::digest(token.as_bytes())});
     if user_start.is_some() {
         ticket["startupProtocol"] = json!(1);
+    }
+    if req["workstation"].is_object() {
+        ticket["workstationProtocol"] = json!(1);
     }
     let run = unit_path.join(&generation);
     store::private_dir(&run)?;
@@ -245,6 +250,9 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
             "unstarted",
             json!({"reason":"index publication failed","group_cleanup":"not-created"}),
         )?;
+        if ticket["workstationProtocol"] == 1 {
+            return Ok(workstation::launch_result(&store).unwrap_or_else(unknown_cleanup));
+        }
         return Ok(
             json!({"result":"definitely-not-sent","ticket":ticket,"diagnostic":error.to_string()}),
         );
@@ -266,6 +274,9 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
                 "unstarted",
                 json!({"reason":"guardian did not start","group_cleanup":"not-created"}),
             )?;
+            if ticket["workstationProtocol"] == 1 {
+                return Ok(workstation::launch_result(&store).unwrap_or_else(unknown_cleanup));
+            }
             return Ok(json!({"result":"definitely-not-sent","ticket":ticket}));
         }
     };
@@ -273,14 +284,23 @@ pub(crate) fn create<G, Check: FnOnce() -> Result<()>>(
     drop(guard);
     let end = Instant::now() + TIMEOUT + TIMEOUT;
     loop {
-        if let Ok(identity) = store.signed("ready") {
-            return Ok(json!({"result":"accepted","ticket":ticket,"identity":identity}));
+        if let Some(answer) = workstation::launch_result(&store) {
+            return Ok(answer);
         }
-        if let Ok(info) = store.signed("unstarted") {
-            return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+        if ticket["workstationProtocol"] != 1 {
+            if let Ok(info) = store.signed("unstarted") {
+                return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+            }
         }
         if child.try_wait()?.is_some() || Instant::now() >= end {
-            return Ok(json!({"result":"uncertain","ticket":ticket}));
+            if let Some(answer) = workstation::launch_result(&store) {
+                return Ok(answer);
+            }
+            let mut answer = json!({"result":"uncertain","ticket":ticket});
+            if ticket["workstationProtocol"] == 1 {
+                answer["startup"] = json!(workstation::pending_phase(&store));
+            }
+            return Ok(answer);
         }
         thread::sleep(TICK);
     }
@@ -301,6 +321,11 @@ fn check_delegated_launch(
             let recorded = ensure_state_writable(state)
                 .and_then(|()| store.save_signed("unstarted", unstarted))
                 .is_ok();
+            if store.ticket["workstationProtocol"] == 1 {
+                return workstation::launch_result(store).unwrap_or_else(|| {
+                    json!({"result":"uncertain","ticket":store.ticket,"diagnostic":"workstation startup evidence unavailable"})
+                });
+            }
             let result = if recorded {
                 "definitely-not-sent"
             } else {
@@ -410,6 +435,49 @@ fn open_unit(state: &Path, name: &str) -> Result<(PathBuf, File)> {
     Ok((unit, guard))
 }
 
+pub(crate) fn recover_workstation_create(state: &Path, dispatch: &str, attempt: &Value) -> Result<Option<Value>> {
+    let (unit, guard) = unit_lock_file(state, dispatch)?;
+    guard.try_lock_shared()?;
+    let store = match store::current(&unit) {
+        Ok(Some((_, store))) => store,
+        _ => {
+            let Some(store) = store::unpublished_workstation(&unit, attempt)? else { return Ok(None) };
+            store
+        }
+    };
+    ensure!(store.ticket["workstationProtocol"] == 1 && store.ticket["attempt"] == *attempt
+        && store::ordered(&unit, &store)?, "workstation launch evidence names another attempt");
+    Ok(workstation::launch_result(&store))
+
+}
+
+pub(crate) fn workstation_execution_clean(state: &Path, ticket: &Value) -> Result<bool> {
+    if ticket["workstationProtocol"] != 1 {
+        return Ok(false);
+    }
+    let (unit, guard) = unit_lock_file(state, field(ticket, "unit")?)?;
+    guard.try_lock_shared()?;
+    Ok(current_store(&unit, ticket)?.proof().is_ok())
+}
+
+pub(crate) fn workstation_unstarted_and_clean(state: &Path, ticket: &Value) -> Result<bool> {
+    let (unit, guard) = unit_lock_file(state, field(ticket, "unit")?)?;
+    guard.try_lock_shared()?;
+    if ticket["workstationProtocol"] != 1 {
+        return Ok(false);
+    }
+    let store = match current_store(&unit, ticket) {
+        Ok(store) => store,
+        Err(error) => match store::unpublished_workstation(&unit, &ticket["attempt"])? {
+            Some(store) if store.ticket == *ticket => store,
+            _ => return Err(error),
+        },
+    };
+    Ok(workstation::launch_result(&store).is_some_and(|launch| {
+        launch["result"] == "definitely-not-sent" && launch["cleanup"] == "confirmed"
+    }))
+}
+
 fn open_write_unit(state: &Path, name: &str) -> Result<(PathBuf, File)> {
     let (unit, guard) = unit_lock_file(state, name)?;
     Ok((unit, lock_for_write(state, guard)?))
@@ -466,12 +534,22 @@ pub(crate) enum RuntimeState {
 pub(crate) struct RuntimeBinding {
     token: String,
     pub worker: Value,
+    pub codex_process: Value,
     service: Value,
     kernel: Value,
     pub state: RuntimeState,
 }
 
 impl RuntimeBinding {
+    pub fn rollout_pid(&self, scoped: bool) -> Option<u64> {
+        let writer = if scoped { &self.codex_process } else { &self.worker };
+        if store::process_state(writer) == "alive" {
+            writer["pid"].as_u64()
+        } else {
+            None
+        }
+    }
+
     pub fn sign_cursor(&self, bytes: &[u8]) -> String {
         store::sign(&self.token, bytes)
     }
@@ -513,6 +591,8 @@ pub(crate) fn runtime_binding(state: &Path, ticket: &Value) -> Result<Option<Run
     let mut binding = RuntimeBinding {
         token: target.token.clone(),
         worker: ready["worker"].clone(),
+        codex_process: target.signed("codex-entered").ok()
+            .map(|entered| entered["process"].clone()).unwrap_or(Value::Null),
         service: ready["service"].clone(),
         kernel: ready["kernel"].clone(),
         state: RuntimeState::Exited,
@@ -729,6 +809,15 @@ pub(crate) fn assignment_operation(state: &Path, ticket: &Value, op: &str) -> (V
         let legacy = ticket.get("version").is_none();
         let exact =
             ordered && !legacy && current.as_ref().is_some_and(|(_, s)| s.ticket == *ticket);
+        if op == "inspect" && exact && ticket["workstationProtocol"] == 1 {
+            match workstation::launch_result(&target) {
+                Some(answer) if answer["result"] == "definitely-not-sent" => return Ok(answer),
+                Some(_) => (),
+                None => return Ok(json!({"result":"uncertain",
+                    "startup":workstation::pending_phase(&target),
+                    "cleanup":if target.proof().is_ok() {"confirmed"} else {"unknown"}})),
+            }
+        }
         if let Ok(proof) = target.proof() {
             if ordered && (!legacy || target.current_proof().is_ok()) {
                 return Ok(terminal_reply(&target, proof, op));
@@ -788,12 +877,17 @@ fn unsent_close(op: &str, exact: bool, sent: bool, answer: &Value) -> bool {
 }
 
 fn terminal_reply(store: &Store, proof: Value, op: &str) -> Value {
-    if matches!(op, "input" | "resize") {
+    let mut answer = if matches!(op, "input" | "resize") {
         json!({"result":"definitely-not-sent", "delivery":"definitely-not-sent",
                "cleanup":"confirmed", "proof":proof, "ticket":store.ticket})
     } else {
         json!({"result":"completed", "proof":proof, "ticket":store.ticket})
+    };
+    if store.ticket["workstationProtocol"] == 1 && store.signed("workstation-revoked").is_ok() {
+        answer["category"] = json!("workstation_revoked");
+        answer["diagnostic"] = json!("workstation owner or policy is no longer active");
     }
+    answer
 }
 
 // A directed operation addresses the authenticated runtime of this exact ticket.
@@ -1008,6 +1102,8 @@ pub(crate) fn assignment_ready(state: &Path, unit: &str, row: &Value) -> Result<
             .all(|ticket| ticket.is_null() || ticket == &store.ticket)
         && store::ordered(&path, &store)?
         && store.signed("ready").is_ok()
+        && (store.ticket["workstationProtocol"] != 1
+            || workstation::launch_result(&store).is_some_and(|launch| launch["result"] == "accepted"))
         // Do not accept evidence from a generation replaced during the read.
         && store::current(&path)?
             .is_some_and(|(_, selected)| selected.ticket == store.ticket))
@@ -1060,7 +1156,7 @@ pub fn run(stage: &str, selected: Option<&Path>) -> Result<u8> {
             } else if stage == "--bundled-guardian" {
                 runtime::guard(&state, spec, store, None)?;
             } else {
-                return runtime::serve(spec, store);
+                return runtime::serve(&state, spec, store);
             }
         }
         _ => println!(

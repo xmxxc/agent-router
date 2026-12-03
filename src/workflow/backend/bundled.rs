@@ -6,7 +6,7 @@ pub(in crate::workflow) use input::{
 };
 
 use super::{closed_path, execution_row, Launch};
-use crate::workflow::{assignment, controller, messages, record_scope, write_json};
+use crate::workflow::{assignment, controller, messages, record_scope, workstation, write_json};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -23,7 +23,7 @@ pub(super) fn create(
     owner: Option<&str>,
 ) -> Result<Value> {
     let request = launch_request(row, launch)?;
-    let answer = if row["bundledStartupCommit"] == true {
+    let answer = if row["bundledStartupCommit"] == true || row["workstation"].is_object() {
         // The original dispatch CLI is the only process that may commit ready.
         Some(crate::bundled::create(state, &request, || {
             let scope = record_scope(row).context("invalid dispatch scope")?;
@@ -33,7 +33,13 @@ pub(super) fn create(
             let Some(ledger) = messages::try_lock_for_publish(state)? else {
                 return Ok(None);
             };
-            controller::Owners::read(state)?.require(scope, owner, "dispatch")?;
+            let authorize = move || {
+                let owners = controller::Owners::read(state)?;
+                owners.require(scope, owner, "dispatch")?;
+                let generation = owners.public(scope)?.unwrap_or(Value::Null)["generation"].clone();
+                workstation::recheck_row(state, row, &generation)
+            };
+            authorize()?;
             let id = row["dispatch"].as_str().context("missing dispatch")?;
             let mut reserved = assignment::public_record(&state.join("dispatches"), id)?
                 .context("missing bundled dispatch reservation")?;
@@ -47,10 +53,7 @@ pub(super) fn create(
                     && !close_blocks_callback(state, row)?,
                 "bundled dispatch reservation changed before ready"
             );
-            Ok(Some(((scope_lock, ledger), move || {
-                controller::Owners::read(state)?.require(scope, owner, "dispatch")?;
-                Ok(())
-            })))
+            Ok(Some(((scope_lock, ledger), authorize)))
         })?)
     } else {
         create_in_backend(state, &request)?
@@ -59,6 +62,10 @@ pub(super) fn create(
 }
 
 fn launch_request(row: &Value, mut launch: Launch) -> Result<Value> {
+    if let Some(grant) = workstation::on_row(row)? {
+        return Ok(json!({"op":"create","unit":row["dispatch"],"attempt":row["attempt"],
+            "cwd":row["cwd"],"argv":launch.argv,"env":launch.env,"workstation":grant,"workstationTask":row["workstationTask"]}));
+    }
     for (name, value) in env::vars_os() {
         let name = name
             .into_string()
@@ -115,8 +122,10 @@ pub(in crate::workflow) fn resume(
     let ticket = &previous["ticket"];
     let scope = record_scope(row).context("invalid dispatch scope")?;
     let authorize = || -> Result<()> {
-        controller::Owners::read(state)?.require(scope, owner, "resume")?;
-        Ok(())
+        let owners = controller::Owners::read(state)?;
+        owners.require(scope, owner, "resume")?;
+        let generation = owners.public(scope)?.unwrap_or(Value::Null)["generation"].clone();
+        workstation::recheck_row(state, row, &generation)
     };
     authorize()?;
     crate::bundled::apply_resume_cleanup(state, ticket, &previous["proof"])?;

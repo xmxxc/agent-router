@@ -16,11 +16,14 @@ pub(super) fn root() -> Result<PathBuf> {
     let path = fs::canonicalize(
         std::env::var_os("WFC_BUNDLED_CGROUP_ROOT").context("set WFC_BUNDLED_CGROUP_ROOT")?,
     )?;
-    check_cgroup(&directory(&path)?)?;
+    let dir = directory(&path)?;
+    check_cgroup(&dir)?;
     ensure!(
         path.join("cgroup.kill").is_file(),
         "delegated cgroup with cgroup.kill required"
     );
+    child_file(&dir, OsStr::new("cgroup.procs"), libc::O_WRONLY)
+        .context("open delegated cgroup.procs for writing")?;
     Ok(path)
 }
 
