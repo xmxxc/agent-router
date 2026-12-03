@@ -10,10 +10,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-
-from fixtures import codex_direct
 import time
 import uuid
+
+from fixtures import codex_direct, windows_unix
 
 
 ENCLOSING_JOB_EXIT = 69
@@ -142,7 +142,22 @@ def direct_delivery(cli, root, host, task, home, thread, detached=False):
     dispatch, message = publish_done(cli, task.parent, task, host, scope, opts)
     mode = "idle" if detached else "busy"
     with tempfile.TemporaryDirectory(prefix="w76-") as temp:
-        socket = Path(temp) / "control.sock"
+        if not detached:
+            unsafe = Path(temp) / "inherited"
+            unsafe.mkdir()
+            endpoint = unsafe / "control.sock"
+            with codex_direct.session(endpoint, home, thread, mode) as peer:
+                result = cli("relay", "--codex", "--codex-socket", str(endpoint),
+                             "--scope", scope, "--for", "3", check=False, changes=opts)
+                assert result.returncode == 1, result
+                assert "protected, current-user-only ACL" in result.stderr, result
+                assert peer.connections == 0 and not peer.attempts, peer.attempts
+                row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
+                receipt, = row["messages"]
+                assert (receipt["messageId"], receipt["state"]) == (message, "unsent"), receipt
+        private = Path(temp) / "private"
+        windows_unix.private_directory(private)
+        socket = private / "control.sock"
         args = ("relay", "--codex", "--codex-socket", str(socket), "--scope", scope, "--for", "3")
         with codex_direct.session(socket, home, thread, mode) as peer, ExitStack() as cleanup:
             if detached:
@@ -434,7 +449,7 @@ def detached_startup(cli, binary, cwd, env, root, task, host):
     print("Windows detached relay fixture: failed parent output, corrupt neighbor, short lifetime, exact ACK")
 
 
-def main(candidate, root, queue_only=False, require_staging_job=None):
+def main(candidate, root, queue_only=False, require_staging_job=None, direct_socket_only=False):
     root = Path(os.path.abspath(root)) / f"wfc native {uuid.uuid4().hex[:8]}"
     host = root / "host tools"
     host.mkdir(parents=True)
@@ -502,6 +517,9 @@ def main(candidate, root, queue_only=False, require_staging_job=None):
         processes.append(proc)
         return proc
 
+    if direct_socket_only:
+        direct_delivery(cli, root, host, task, home, thread)
+        return
     queue_outcomes(cli, root, host, task, decoy)
     for suffix in (".pending", ".json"):
         for kind in ("directory", "exclusive"):
@@ -735,6 +753,8 @@ if __name__ == "__main__":
     parser.add_argument("root", nargs="?", type=Path, default=Path("target"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--queue-only", action="store_true")
+    mode.add_argument("--direct-socket-only", action="store_true")
     mode.add_argument("--require-staging-job", choices=("member", "outside"))
     args = parser.parse_args()
-    sys.exit(main(args.candidate.resolve(), args.root, args.queue_only, args.require_staging_job))
+    sys.exit(main(args.candidate.resolve(), args.root, queue_only=args.queue_only,
+                  require_staging_job=args.require_staging_job, direct_socket_only=args.direct_socket_only))

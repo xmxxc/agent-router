@@ -40,6 +40,10 @@ pub(super) struct RelayDestination {
     pub rollout: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
+    // Older claims use the non-elevated peer policy when this choice was absent.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub socket_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_url: Option<String>,
 }
@@ -47,6 +51,11 @@ pub(super) struct RelayDestination {
 impl RelayDestination {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.target.is_empty(), "missing relay target");
+        #[cfg(windows)]
+        ensure!(
+            !self.socket_explicit || self.mode == RelayMode::Direct,
+            "explicit Codex socket requires a direct relay destination"
+        );
         match self.mode {
             RelayMode::Direct | RelayMode::Queue => {
                 ensure!(

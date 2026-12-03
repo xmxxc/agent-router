@@ -1035,6 +1035,8 @@ mod tests {
                 codex_home: Some(state.clone()),
                 rollout: Some(state.join("rollout.jsonl")),
                 socket: Some(state.join("control.sock")),
+                #[cfg(windows)]
+                socket_explicit: false,
                 opencode_url: None,
             };
             let (batch, _, _) = claim_batch(
