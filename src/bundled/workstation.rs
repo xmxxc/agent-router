@@ -24,22 +24,8 @@ pub(super) const STAGE_SECRET: &str = "WFC_WORKSTATION_STAGE_SECRET";
 const STAGE_PENDING: u8 = 0;
 const STAGE_MOUNTED: u8 = 1;
 const STAGE_ABORTED: u8 = 2;
-const FILESYSTEMS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
-const SYSTEM_FILES: &[&str] = &[
-    "/etc/ld.so.cache",
-    "/etc/ssl",
-    "/etc/hosts",
-    "/etc/resolv.conf",
-    "/etc/nsswitch.conf",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/localtime",
-];
-
-fn mount(args: &mut Vec<OsString>, flag: &str, src: &Path, dst: &Path) {
-    args.extend([flag.into(), src.into(), dst.into()]);
-}
-
+pub(super) const MOUNT_TIMEOUT: Duration = TIMEOUT;
+pub(super) const BOOT_TIMEOUT: Duration = Duration::from_secs(8);
 struct Sandbox {
     args: Vec<OsString>,
     sources: Vec<File>,
@@ -47,7 +33,11 @@ struct Sandbox {
 
 impl Sandbox {
     fn mount(&mut self, src: &Path, dst: &Path, writable: bool) -> Result<()> {
-        let source = workstation::paths::absolute(src)?;
+        self.mount_file(workstation::paths::absolute(src)?, dst, writable);
+        Ok(())
+    }
+
+    fn mount_file(&mut self, source: File, dst: &Path, writable: bool) {
         let flag = if writable {
             "--bind-fd"
         } else {
@@ -59,7 +49,6 @@ impl Sandbox {
             dst.into(),
         ]);
         self.sources.push(source);
-        Ok(())
     }
 
     fn command(self) -> Command {
@@ -81,7 +70,7 @@ impl Sandbox {
 }
 
 fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandbox> {
-    let mut args = [
+    let args = [
         BWRAP,
         "--unshare-user",
         "--unshare-pid",
@@ -101,34 +90,19 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    for system in FILESYSTEMS.iter().chain(SYSTEM_FILES) {
-        mount(
-            &mut args,
-            "--ro-bind-try",
-            Path::new(system),
-            Path::new(system),
-        );
-    }
     let mut sandbox = Sandbox {
         args,
         sources: Vec::new(),
     };
+    for (source, destination) in grant.system_sources()? {
+        sandbox.mount_file(source, &destination, false);
+    }
     for path in [grant.reports(), grant.runtime()] {
         sandbox.mount(path, path, true)?;
     }
     sandbox.mount(grant.cwd(), grant.cwd(), grant.writes_cwd())?;
-    let git = grant.cwd().join(".git");
-    match fs::symlink_metadata(&git) {
-        Ok(meta) => {
-            ensure!(
-                meta.is_file() || meta.is_dir(),
-                "unexpected .git entry at {}",
-                git.display()
-            );
-            sandbox.mount(&git, &git, false)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error).context("check worktree Git entry"),
+    if let Some(git) = grant.git_source()?.filter(|_| grant.writes_cwd()) {
+        sandbox.mount_file(git, &grant.cwd().join(".git"), false);
     }
     if let Some(git) = grant.git_read() {
         sandbox.mount(git, git, false)?;
@@ -140,13 +114,9 @@ fn sandbox(grant: &Grant, task: &Value, callback: Option<&Path>) -> Result<Sandb
     sandbox.mount(grant.tasks(), grant.tasks(), false)?;
     let exe = std::env::current_exe()?;
     grant.check_binary_path(&exe)?;
-    let running = fs::metadata("/proc/self/exe")?;
-    let named = fs::metadata(&exe).context("resolve the running WFC binary")?;
-    ensure!(
-        (running.dev(), running.ino()) == (named.dev(), named.ino()),
-        "the running WFC binary was replaced"
-    );
-    sandbox.mount(&exe, Path::new(WFC), false)?;
+    // This procfs file names the running binary, even when its installed
+    // pathname is replaced or removed during the launch.
+    sandbox.mount_file(File::open("/proc/self/exe")?, Path::new(WFC), false);
     sandbox.mount(grant.codex(), Path::new(CODEX), false)?;
     if let Some(socket) = callback {
         sandbox.mount(socket, Path::new(CALLBACK), false)?;
@@ -201,7 +171,7 @@ pub(crate) fn preflight(grant: &Grant, task_binding: &Value) -> Result<()> {
             .process_group(0)
             .spawn()
             .context("run workstation isolation probe")?;
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + MOUNT_TIMEOUT;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
@@ -245,55 +215,118 @@ fn scratch(path: &Path) -> Result<()> {
     fs::remove_file(&probe).with_context(|| format!("remove temporary file in {}", path.display()))
 }
 
-fn check_tree(root: &Path, protected: Option<&Path>, writable: bool) -> Result<()> {
-    use workstation::paths;
-    let mut directories = vec![(paths::root(root)?, root.to_owned())];
-    let mut budget = 100_000usize;
-    let deadline = Instant::now() + wire::FRAME;
-    while let Some((directory, path)) = directories.pop() {
-        for entry in paths::entries(&directory)? {
-            budget = budget
-                .checked_sub(1)
-                .context("workstation tree exceeds entry limit")?;
-            ensure!(
-                Instant::now() < deadline,
-                "workstation tree scan exceeded its deadline"
-            );
-            let entry = entry?;
-            let name = entry.file_name();
-            let looked_up = path.join(&name);
-            if Some(looked_up.as_path()) == protected || entry.file_type()?.is_symlink() {
-                continue;
-            }
-            let pinned = paths::child(&directory, Path::new(&name))?;
-            let metadata = pinned.metadata()?;
-            ensure!(
-                metadata.is_dir() || metadata.is_file(),
-                "unsupported workstation file type at {}",
-                looked_up.display()
-            );
-            ensure!(
-                !writable || !metadata.is_file() || metadata.nlink() == 1,
-                "writable workstation file has hardlink aliases at {}",
-                looked_up.display()
-            );
-            if metadata.is_dir() {
-                directories.push((pinned, looked_up));
+struct Scan {
+    remaining: usize,
+    deadline: Instant,
+}
+
+impl Scan {
+    fn entry(&mut self) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .context("workstation tree exceeds entry limit")?;
+        ensure!(
+            Instant::now() < self.deadline,
+            "workstation tree scan exceeded its deadline"
+        );
+        Ok(())
+    }
+
+    fn system_dirs(&mut self) -> Result<()> {
+        use workstation::paths;
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for path in workstation::mounts::SYSTEM_DIRS {
+            match paths::root(Path::new(path)) {
+                Ok(dir) => pending.push(dir),
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+                {
+                    ()
+                }
+                Err(error) => return Err(error),
             }
         }
+        while let Some(dir) = pending.pop() {
+            if !seen.insert(paths::identity(&dir.metadata()?)) {
+                continue;
+            }
+            for entry in paths::entries(&dir)? {
+                self.entry()?;
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                ensure!(
+                    kind.is_file() || kind.is_dir() || kind.is_symlink(),
+                    "unexpected IPC or device node in system mount"
+                );
+                if kind.is_dir() {
+                    pending.push(paths::child(&dir, Path::new(&entry.file_name()))?);
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn tree(&mut self, root: &Path, protected: Option<&Path>, writable: bool) -> Result<()> {
+        self.pinned_tree(workstation::paths::root(root)?, root, protected, writable)
+    }
+
+    fn pinned_tree(
+        &mut self,
+        fd: File,
+        root: &Path,
+        protected: Option<&Path>,
+        writable: bool,
+    ) -> Result<()> {
+        use workstation::paths;
+        let mut directories = vec![(fd, root.to_owned())];
+        while let Some((directory, path)) = directories.pop() {
+            for entry in paths::entries(&directory)? {
+                self.entry()?;
+                let entry = entry?;
+                let name = entry.file_name();
+                let looked_up = path.join(&name);
+                if Some(looked_up.as_path()) == protected || entry.file_type()?.is_symlink() {
+                    continue;
+                }
+                let pinned = paths::child(&directory, Path::new(&name))?;
+                let metadata = pinned.metadata()?;
+                ensure!(
+                    metadata.is_dir() || metadata.is_file(),
+                    "unsupported workstation file type at {}",
+                    looked_up.display()
+                );
+                ensure!(
+                    !writable || !metadata.is_file() || metadata.nlink() == 1,
+                    "writable workstation file has hardlink aliases at {}",
+                    looked_up.display()
+                );
+                if metadata.is_dir() {
+                    directories.push((pinned, looked_up));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn verify_mounts(grant: &Grant, task: &Value) -> Result<()> {
+    let mut scan = Scan {
+        remaining: 750_000,
+        deadline: Instant::now() + MOUNT_TIMEOUT - Duration::from_secs(1),
+    };
+    scan.system_dirs()?;
     grant.check_mounted_binary(Path::new(CODEX))?;
     ensure!(
         grant.task_binding(Path::new(field(task, "path")?))? == *task,
         "mounted workstation task changed"
     );
-    grant.check_mounted()?;
+    let marker = grant.check_mounted()?;
     if grant.writes_cwd() {
-        check_tree(grant.cwd(), Some(&grant.cwd().join(".git")), true)?;
+        scan.tree(grant.cwd(), Some(&grant.cwd().join(".git")), true)?;
         scratch(grant.cwd())?;
     } else {
         let probe = grant.cwd().join(format!(".wfc-readonly-{}", fresh()));
@@ -312,21 +345,24 @@ fn verify_mounts(grant: &Grant, task: &Value) -> Result<()> {
         }
     }
     // Read-only mounts can still carry filesystem sockets and device nodes.
-    check_tree(grant.tasks(), None, false)?;
+    scan.tree(grant.tasks(), None, false)?;
     if !grant.writes_cwd() {
-        check_tree(grant.cwd(), None, false)?;
+        scan.tree(grant.cwd(), None, false)?;
         ensure!(
-            Some(workstation::candidate::hash(grant.cwd())?.as_str()) == grant.candidate_sha256(),
+            Some(workstation::candidate::hash_until(grant.cwd(), scan.deadline)?.as_str())
+                == grant.candidate_sha256(),
             "review candidate differs from the controller-frozen snapshot"
         );
-    } else if grant.cwd().join(".git").is_dir() {
-        check_tree(&grant.cwd().join(".git"), None, false)?;
+    } else if let Some(marker) = marker {
+        if marker.metadata()?.is_dir() {
+            scan.pinned_tree(marker, &grant.cwd().join(".git"), None, false)?;
+        }
     }
     if let Some(git) = grant.git_read() {
-        check_tree(git, None, false)?;
+        scan.tree(git, None, false)?;
     }
     for dir in [grant.reports(), grant.runtime()] {
-        check_tree(dir, None, true)?;
+        scan.tree(dir, None, true)?;
         scratch(dir)?;
     }
     for name in ["home", "codex", "tmp", "xdg-runtime"] {
@@ -446,7 +482,7 @@ impl Drop for Callback {
 
 impl Callback {
     pub(super) fn wait_for_stage(&self, store: &Store) -> Result<()> {
-        let deadline = Instant::now() + wire::FRAME * 2;
+        let deadline = Instant::now() + MOUNT_TIMEOUT;
         loop {
             if self.stage.load(Ordering::Acquire) == STAGE_MOUNTED {
                 return Ok(());
@@ -522,8 +558,18 @@ impl Callback {
                                                 ),
                                                 "workstation's mount wait expired"
                                             );
-                                            let ready = store.signed("ready").is_ok();
+                                            let ready = store.signed_optional("ready")?.is_some();
                                             if ready {
+                                                ensure!(
+                                                    store.signed_optional("unstarted")?.is_none()
+                                                        && store
+                                                            .signed_optional("codex-unstarted")?
+                                                            .is_none()
+                                                        && store
+                                                            .signed_optional("cleanup")?
+                                                            .is_none(),
+                                                    "workstation startup is already stopped"
+                                                );
                                                 grant.check_live_owner(&state)?;
                                             }
                                             return Ok(json!(ready));
@@ -531,8 +577,10 @@ impl Callback {
                                         "stage-entered" => {
                                             store.signed("ready")?;
                                             ensure!(
-                                                store.signed("codex-unstarted").is_err()
-                                                    && store.signed("codex-entered").is_err(),
+                                                store.signed_optional("codex-unstarted")?.is_none()
+                                                    && store
+                                                        .signed_optional("codex-entered")?
+                                                        .is_none(),
                                                 "conflicting Codex launch evidence"
                                             );
                                             let process = peer.and_then(|pid| {
@@ -555,8 +603,12 @@ impl Callback {
                                                         | "authorization_expired"
                                                         | "authorization_rejected"
                                                         | "codex_exec_failed"
-                                                ) && store.signed("codex-entered").is_err()
-                                                    && store.signed("codex-unstarted").is_err(),
+                                                ) && store
+                                                    .signed_optional("codex-entered")?
+                                                    .is_none()
+                                                    && store
+                                                        .signed_optional("codex-unstarted")?
+                                                        .is_none(),
                                                 "invalid startup phase"
                                             );
                                             store.save_signed(
@@ -568,10 +620,14 @@ impl Callback {
                                         _ => (),
                                     }
                                     grant.check_live_owner(&state)?;
+                                    require_callback_exec(&store)?;
                                     broker(&state, &launch, &data)
                                 })();
                                 let answer = match result {
                                     Ok(receipt) => json!({"receipt":receipt}),
+                                    Err(error) if error.is::<CallbackPending>() => {
+                                        json!({"error":"workstation_start_pending"})
+                                    }
                                     Err(_) => json!({"error":"workstation_callback_rejected"}),
                                 };
                                 let _ = socket.write(&answer, Instant::now() + wire::FRAME);
@@ -586,6 +642,24 @@ impl Callback {
             })?;
         Ok((mount_path, Self { stop, stage }))
     }
+}
+
+fn require_callback_exec(store: &Store) -> Result<()> {
+    if store.signed_optional("codex-entered")?.is_none()
+        && store.signed_optional("codex-unstarted")?.is_none()
+        && store.signed_optional("unstarted")?.is_none()
+        && store.signed_optional("cleanup")?.is_none()
+        && store.signed_optional("ready")?.is_some()
+    {
+        // No request was published. Let the listener process the stage's
+        // exec receipt while the CLI waits and retries.
+        return Err(CallbackPending.into());
+    }
+    ensure!(
+        launch_result(store).is_some_and(|launch| launch["result"] == "accepted"),
+        "workstation execution has no confirmed Codex start"
+    );
+    Ok(())
 }
 
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
@@ -683,18 +757,34 @@ pub(crate) fn read_callback_payload() -> Result<Vec<u8>> {
     Ok(data)
 }
 
+#[derive(Debug)]
+struct CallbackPending;
+
+impl std::fmt::Display for CallbackPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("workstation startup receipt is pending")
+    }
+}
+
+impl std::error::Error for CallbackPending {}
+
 pub(crate) fn forward(
     request: &crate::workflow::messages::ScopedCallback<&Path, &str>,
 ) -> Result<Option<Value>> {
     if std::env::var_os(CALLBACK_ENV).is_none() {
         return Ok(None);
     }
-    callback_request(
-        "callback",
-        json!(request),
-        Instant::now() + Duration::from_secs(30),
-    )
-    .map(Some)
+    let retry_until = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let payload = json!(request);
+    loop {
+        match callback_request("callback", payload.clone(), deadline) {
+            Err(error) if error.is::<CallbackPending>() && Instant::now() < retry_until => {
+                thread::sleep(TICK)
+            }
+            result => return result.map(Some),
+        }
+    }
 }
 
 fn callback_request(command: &str, payload: Value, deadline: Instant) -> Result<Value> {
@@ -708,6 +798,9 @@ fn callback_request(command: &str, payload: Value, deadline: Instant) -> Result<
     )?;
     let answer = socket.read(wire::LIMIT, deadline)?;
     if let Some(error) = answer["error"].as_str() {
+        if error == "workstation_start_pending" {
+            return Err(CallbackPending.into());
+        }
         bail!("{error}");
     }
     Ok(answer
@@ -736,24 +829,64 @@ pub(super) fn scoped_environment(env: &mut serde_json::Map<String, Value>) {
     env.insert("WFC_BIN".into(), json!(WFC));
 }
 
+pub(super) fn pending_phase(store: &Store) -> Option<&'static str> {
+    if store.signed_optional("ready").ok()?.is_some() {
+        return Some("authorized");
+    }
+    let prepared = store.signed_optional("prepared").ok()??;
+    match store.startup_decision(&prepared).ok()? {
+        None => Some("mounted"),
+        Some(store::StartupDecision::Aborted) => Some("aborted-awaiting-cleanup"),
+        Some(store::StartupDecision::Ready) => None,
+    }
+}
+
 pub(super) fn launch_result(store: &Store) -> Option<Value> {
     let ticket = &store.ticket;
-    let ready = store.signed("ready").ok();
+    let ready = store.signed_optional("ready").ok()?;
     if ticket["workstationProtocol"] != 1 {
         return ready
             .map(|identity| json!({"result":"accepted","ticket":ticket,"identity":identity}));
     }
-    match (
-        store.signed("codex-entered"),
-        store.signed("codex-unstarted"),
-    ) {
-        (Ok(entered), Err(_)) => ready.map(|identity| {
-            json!({"result":"accepted","ticket":ticket,
-            "identity":identity,"startup":"codex-entered","codexProcess":entered["process"]})
-        }),
-        (Err(_), Ok(unstarted)) => Some(json!({"result":"definitely-not-sent","ticket":ticket,
-            "startup":"unstarted","category":"workstation_startup_rejected","unstarted":unstarted,
-            "diagnostic":unstarted["phase"]})),
+    let entered = store.signed_optional("codex-entered").ok()?;
+    let unstarted = store.signed_optional("codex-unstarted").ok()?;
+    let native_unstarted = store.signed_optional("unstarted").ok()?;
+    let cleanup = store.signed_optional("cleanup").ok()?;
+    let proof = if cleanup.is_some() {
+        Some(store.proof().ok()?)
+    } else {
+        None
+    };
+    match (ready, entered, unstarted, native_unstarted) {
+        (Some(identity), Some(entered), None, None) => {
+            Some(json!({"result":"accepted","ticket":ticket,
+            "identity":identity,"startup":"codex-entered","codexProcess":entered["process"]}))
+        }
+        (_, None, Some(unstarted), None) => {
+            let phase = unstarted["phase"].as_str()?;
+            Some(json!({"result":"definitely-not-sent","ticket":ticket,
+                "startup":"unstarted","category":"workstation_startup_rejected","unstarted":unstarted,
+                "diagnostic":phase,"cleanup":if proof.is_some() {"confirmed"} else {"unknown"}}))
+        }
+        (None, None, None, Some(info)) => {
+            let reason = info["reason"].as_str()?;
+            Some(
+                json!({"result":"definitely-not-sent","ticket":ticket,"startup":"unstarted",
+                "category":"workstation_startup_rejected","unstarted":info,"diagnostic":reason,
+                "cleanup":if store.authorizes_unstarted().ok()? {"confirmed"} else {"unknown"}}),
+            )
+        }
+        (None, None, None, None)
+            if proof
+                .as_ref()
+                .is_some_and(|proof| proof["state"] == "startup-aborted") =>
+        {
+            Some(
+                json!({"result":"definitely-not-sent","ticket":ticket,"startup":"unstarted",
+                "category":"workstation_startup_rejected","proof":proof,"diagnostic":"startup_aborted_before_authorization",
+                "cleanup":"confirmed"}),
+            )
+        }
         _ => None,
     }
 }
@@ -775,11 +908,20 @@ mod tests {
             assert!(launch_result(&store).is_none());
             store.save_signed("ready", json!({"worker":"mount-stage"}))?;
             assert!(launch_result(&store).is_none());
+            assert!(require_callback_exec(&store)
+                .unwrap_err()
+                .is::<CallbackPending>());
             store.save_signed("codex-entered", json!({"process":{"pid":1234}}))?;
             let accepted = launch_result(&store).context("missing Codex exec receipt")?;
             assert_eq!(accepted["result"], "accepted");
             assert_eq!(accepted["startup"], "codex-entered");
             assert_eq!(accepted["codexProcess"]["pid"], 1234);
+            require_callback_exec(&store)?;
+            fs::write(run.join("codex-unstarted.json"), "{}")?;
+            assert!(launch_result(&store).is_none());
+            assert!(!require_callback_exec(&store)
+                .unwrap_err()
+                .is::<CallbackPending>());
             store.save_signed("codex-unstarted", json!({"phase":"codex_exec_failed"}))?;
             assert!(launch_result(&store).is_none());
             Ok(())

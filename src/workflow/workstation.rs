@@ -1,16 +1,14 @@
 //! Grants issued by the controller for Linux bundled Codex workstations.
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) mod candidate;
+pub(crate) mod mounts;
 pub(crate) mod paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     env, fs,
     io::ErrorKind,
-    os::unix::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -70,6 +68,8 @@ pub(crate) struct Grant {
     authority: [(u64, u64); 2],
     executable: FileStamp,
     git_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    git_marker: Option<FileStamp>,
     seat: Seat,
     dispatch: String,
     owner_generation: Value,
@@ -105,6 +105,8 @@ pub(super) fn is_preflight(category: &str) -> bool {
             | "workstation_stale"
             | "workstation_path_unwritable"
             | "workstation_unsupported"
+            | "workstation_task_changed"
+            | "workstation_unsubmitted"
             | "bundled_delegation_unavailable"
     )
 }
@@ -160,32 +162,6 @@ fn protected_mount(path: &Path) -> bool {
     ]
     .iter()
     .any(|reserved| overlaps(path, Path::new(reserved)))
-}
-
-fn mount_points() -> Result<Vec<PathBuf>> {
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    mounts
-        .lines()
-        .map(|line| {
-            let point = line
-                .split_ascii_whitespace()
-                .nth(4)
-                .context("missing mount point")?;
-            let mut bytes = Vec::new();
-            let mut tail = point.as_bytes();
-            while let Some((&byte, rest)) = tail.split_first() {
-                tail = rest;
-                if byte != b'\\' {
-                    bytes.push(byte);
-                    continue;
-                }
-                let escaped = tail.get(..3).context("invalid mount path escape")?;
-                bytes.push(u8::from_str_radix(std::str::from_utf8(escaped)?, 8)?);
-                tail = &tail[3..];
-            }
-            Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
-        })
-        .collect()
 }
 
 fn read_policy(path: &Path) -> Result<Policy> {
@@ -311,6 +287,10 @@ pub(super) fn issue(
             allocation_root: definition.allocation_root,
             authority,
             executable: executable(&seat.codex)?,
+            git_marker: git_entry(&seat.cwd)?
+                .as_ref()
+                .map(|file| file.metadata().map(|meta| paths::stamp(&meta)))
+                .transpose()?,
             git_identity: seat
                 .git_read
                 .as_ref()
@@ -324,15 +304,42 @@ pub(super) fn issue(
             owner_generation,
             directories,
         };
+        grant.check_expiry()?;
         grant.check_report(report)?;
         grant.check_paths(state)?;
+        grant.system_sources()?;
         grant.check_task(Path::new(row["task"].as_str().context("missing task")?))?;
         grant.check_domain(true)?;
         Ok(grant)
     };
-    let grant = issue().map_err(|error| failure("workstation_denied", format!("{error:#}")))?;
-    grant.check_expiry()?;
-    Ok(grant)
+    issue().map_err(|error| {
+        if error.is::<Preflight>() {
+            error
+        } else {
+            failure("workstation_denied", format!("{error:#}"))
+        }
+    })
+}
+
+fn git_entry(cwd: &Path) -> Result<Option<fs::File>> {
+    match paths::child(&paths::root(cwd)?, Path::new(".git")) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_dir() || (meta.is_file() && meta.nlink() == 1),
+                "expected a Git directory or an unaliased Git pointer"
+            );
+            Ok(Some(file))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("open verified workstation Git entry"),
+    }
 }
 
 fn identities(seat: &Seat) -> Result<[(u64, u64); 4]> {
@@ -364,6 +371,10 @@ pub(crate) fn on_row(row: &Value) -> Result<Option<Grant>> {
 }
 
 impl Grant {
+    pub(crate) fn system_sources(&self) -> Result<Vec<(fs::File, PathBuf)>> {
+        mounts::system_sources(&[&self.controller_state, &self.allocation_root])
+    }
+
     pub(crate) fn cwd(&self) -> &Path {
         &self.seat.cwd
     }
@@ -566,7 +577,11 @@ impl Grant {
                 Some(paths::identity(&directory(git)?)) == self.git_identity,
                 "workstation Git directory was replaced"
             );
-            self.check_git_link(git)?;
+            mounts::check_git_source(git, &[state, &self.allocation_root])?;
+            let marker = self
+                .git_source()?
+                .context("linked worktree is missing its Git pointer")?;
+            self.check_git_link(git, &marker)?;
         }
         ensure!(
             !protected_mount(&self.seat.tasks)
@@ -576,7 +591,7 @@ impl Grant {
             "workstation task directory overlaps protected state"
         );
         directory(&self.seat.tasks)?;
-        let mounts = mount_points()?;
+        let mounts = mounts::points()?;
         ensure!(
             !mounts.contains(&self.allocation_root)
                 && !mounts.contains(&self.allocation_root.join(&self.seat.id)),
@@ -598,10 +613,21 @@ impl Grant {
         Ok(())
     }
 
-    fn check_git_link(&self, git: &Path) -> Result<()> {
-        let cwd = paths::root(self.cwd())?;
-        let marker = paths::child(&cwd, Path::new(".git"))?;
-        let text = paths::read_regular(&marker, 4096)?;
+    pub(crate) fn git_source(&self) -> Result<Option<fs::File>> {
+        let file = git_entry(self.cwd())?;
+        let stamp = file
+            .as_ref()
+            .map(|file| file.metadata().map(|meta| paths::stamp(&meta)))
+            .transpose()?;
+        ensure!(
+            stamp == self.git_marker,
+            "workstation Git entry was replaced"
+        );
+        Ok(file)
+    }
+
+    fn check_git_link(&self, git: &Path, marker: &fs::File) -> Result<()> {
+        let text = paths::read_regular(marker, 4096)?;
         let gitdir = std::str::from_utf8(&text)?
             .trim_end()
             .strip_prefix("gitdir: ")
@@ -756,19 +782,27 @@ impl Grant {
         Ok(json!({"path":path,"sha256":sha,"bytes":body.len()}))
     }
 
-    pub(crate) fn check_mounted(&self) -> Result<()> {
+    pub(crate) fn check_mounted(&self) -> Result<Option<fs::File>> {
         ensure!(
             identities(&self.seat)? == self.directories,
             "mounted workstation directories changed"
         );
+        let marker = if let (true, Some(expected)) = (self.writes_cwd(), self.git_marker) {
+            Some(paths::readonly_git_overlay(
+                &paths::root(self.cwd())?,
+                expected,
+            )?)
+        } else {
+            self.git_source()?
+        };
         if let Some(git) = self.git_read() {
             ensure!(
                 Some(paths::identity(&directory(git)?)) == self.git_identity,
                 "mounted shared Git directory changed"
             );
-            self.check_git_link(git)?;
+            self.check_git_link(git, marker.as_ref().context("missing mounted Git entry")?)?;
         }
-        Ok(())
+        Ok(marker)
     }
     pub(crate) fn check_binary_path(&self, path: &Path) -> Result<()> {
         ensure!(
@@ -868,15 +902,180 @@ pub(super) fn bind_create(row: &mut Value, mut receipt: Value) {
         row["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
     }
     row["create"] = receipt;
+    if matches!(
+        row["create"]["result"].as_str(),
+        Some("accepted" | "definitely-not-sent")
+    ) {
+        row["workstationInitial"] = json!({
+            "attempt":row["attempt"],"round":row["round"],"task":row["task"],"report":row["report"],
+            "create":row["create"],"worker":row["worker"],"backendHandle":row["backendHandle"],
+            "workstationTask":row["workstationTask"],
+        });
+    }
 }
 
-pub(super) fn initial_replay(mut row: Value) -> Value {
+pub(super) fn initial_result(mut row: Value, duplicate: bool) -> Value {
+    if duplicate {
+        let initial = row["workstationInitial"].clone();
+        let expected = row["workstationRequest"]
+            .as_str()
+            .and_then(|request| request.split_at_checked(32))
+            .map(|(_, attempt)| format!("a-{attempt}"));
+        if expected.as_deref().is_some_and(|attempt| {
+            initial["attempt"] == attempt
+                && initial["round"] == 1
+                && initial["create"]["attempt"] == attempt
+                && initial["create"]["dispatch"] == row["dispatch"]
+        }) {
+            for name in [
+                "attempt",
+                "round",
+                "task",
+                "report",
+                "create",
+                "worker",
+                "backendHandle",
+                "workstationTask",
+            ] {
+                row[name] = initial[name].clone();
+            }
+        } else if let Some(attempt) = expected.filter(|attempt| row["attempt"] != *attempt) {
+            let original = row["rounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|round| round["attempt"] == attempt && round["round"] == 1)
+                .cloned()
+                .unwrap_or(Value::Null);
+            row["attempt"] = json!(attempt);
+            row["round"] = json!(1);
+            row["task"] = original["task"].clone();
+            row["report"] = original["report"].clone();
+            row["create"] = Value::Null;
+            row["worker"] = json!({"state":"unknown"});
+            row["backendHandle"] = Value::Null;
+        }
+    }
+    let result = row["create"]["result"]
+        .as_str()
+        .unwrap_or("uncertain")
+        .to_owned();
+    let diagnostic = row["create"]["diagnostic"]
+        .as_str()
+        .unwrap_or(if result == "uncertain" {
+            "original workstation launch awaits signed evidence"
+        } else {
+            ""
+        })
+        .to_owned();
     if let Some(data) = row.as_object_mut() {
         data.remove(super::controller::CALLBACK_HASH);
         data.remove(super::controller::CALLBACK_REF_HASH);
-        data.insert("duplicate".into(), json!(true));
+        data.remove("workstationInitial");
+        data.insert("duplicate".into(), json!(duplicate));
+        data.insert("result".into(), json!(result));
+        if !diagnostic.is_empty() {
+            data.insert("diagnostic".into(), json!(diagnostic));
+        }
     }
     row
+}
+
+pub(super) fn request_lock(state: &Path, key: &str) -> Result<fs::File> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid workstation request key"
+    );
+    super::controller::lock_scope(state, &format!("\0workstation:{key}"))
+}
+
+pub(super) fn historically_retired(state: &Path, row: &Value) -> Result<bool> {
+    if row["workstationRetired"] == true {
+        return Ok(true);
+    }
+    let dispatch = row["dispatch"]
+        .as_str()
+        .filter(|id| super::valid_id(id))
+        .context("invalid dispatch")?;
+    let path = state
+        .join("workstations")
+        .join("retired")
+        .join(format!("{dispatch}.json"));
+    match fs::File::open(path) {
+        Ok(file) => {
+            let release: Value = serde_json::from_reader(file)?;
+            ensure!(
+                release["release"] == "verified-unstarted"
+                    && release["grant"] == row["workstation"]
+                    && release["create"] == row["create"],
+                "cannot verify original workstation retirement"
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The caller holds the original request and scope locks.
+pub(super) fn retire_unsubmitted(state: &Path, row: &Value) -> Result<Option<Value>> {
+    if row["round"] != 1 {
+        return Ok(None);
+    }
+    let dir = state.join("dispatches");
+    let dispatch = row["dispatch"]
+        .as_str()
+        .filter(|id| super::valid_id(id))
+        .context("invalid dispatch")?;
+    let request = row["workstationRequest"]
+        .as_str()
+        .context("missing workstation request")?;
+    let Some((request_id, request_attempt)) = request.split_at_checked(32) else {
+        bail!("invalid workstation request");
+    };
+    ensure!(
+        dispatch == format!("d-{request_id}") && row["attempt"] == format!("a-{request_attempt}"),
+        "original workstation request does not match its reservation"
+    );
+    let _ledger = super::messages::lock_for_publish(state)?;
+    ensure!(
+        super::assignment::public_record(&dir, dispatch)?.as_ref() == Some(row),
+        "workstation assignment changed before retirement"
+    );
+    let mut retired = row.clone();
+    if row["createPending"] == true {
+        // A pending assignment can only enter the backend after its intent is
+        // durable. A native unit without that intent contradicts the reservation.
+        if !row["create"].is_null() || on_row(row)?.is_none() {
+            return Ok(None);
+        }
+        for path in [
+            dir.join(format!("{dispatch}.workstation-intent")),
+            state.join("bundled").join(dispatch),
+        ] {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Ok(_) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bind_create(
+            &mut retired,
+            json!({"result":"definitely-not-sent","category":"workstation_unsubmitted",
+            "startup":"unstarted","diagnostic":"workstation reservation retired before submitting a launch intent"}),
+        );
+        retired.as_object_mut().unwrap().remove("createPending");
+    } else if row["create"]["result"] != "definitely-not-sent"
+        || !row["create"]["ticket"].is_null()
+        || !row["create"]["category"].as_str().is_some_and(is_preflight)
+    {
+        return Ok(None);
+    }
+    retired["workstationRetired"] = json!(true);
+    super::write_json(&dir.join(format!("{dispatch}.json")), &retired, None)?;
+    super::messages::sync_directory(&dir)?;
+    super::assignment::finish_publication(&dir.join(format!("{dispatch}.pending")))?;
+    Ok(Some(retired))
 }
 
 // The caller has the assignment's scope lock and has authorized close.

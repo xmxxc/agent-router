@@ -50,7 +50,12 @@ pub fn guard(
         let mut boot = Wire::new(reader);
         let started = (|| -> Result<Option<ExitStatus>> {
             store.save_signed("starting", actual.clone())?;
-            let details = boot.read(LIMIT, Instant::now() + TIMEOUT)?;
+            let boot_timeout = if spec["request"]["workstation"].is_object() {
+                workstation::BOOT_TIMEOUT
+            } else {
+                TIMEOUT
+            };
+            let details = boot.read(LIMIT, Instant::now() + boot_timeout)?;
             let mut proposal = actual.clone();
             for key in ["kernel", "kernel_generation", "worker", "endpoint"] {
                 proposal[key] = details
@@ -325,7 +330,7 @@ pub fn serve(state: &Path, spec: &Value, store: Store) -> Result<u8> {
             }
         };
         let mut argv = vec![
-            std::env::current_exe()?.into_os_string().into_string().map_err(|_| anyhow::anyhow!("invalid WFC binary path"))?,
+            "/proc/self/exe".to_owned(),
             "--workstation-isolate".to_owned(), serde_json::to_string(&grant)?,
             serde_json::to_string(&request["workstationTask"])?,
             socket.into_os_string().into_string().map_err(|_| anyhow::anyhow!("invalid callback socket path"))?,

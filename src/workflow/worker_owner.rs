@@ -197,8 +197,28 @@ pub fn close(id: &str, explicit_token: Option<&str>) -> Result<Value> {
             }
         }
     }
+    let _request_lock = record["workstationRequest"].as_str()
+        .map(|request| super::workstation::request_lock(&state, request)).transpose()?;
     let _scope_lock = controller::lock_scope(&state, scope)?;
     authorize()?;
+    let mut record = super::assignment::public_record(&dir, id)?.context("dispatch disappeared")?;
+    ensure!(record_scope(&record) == Some(scope), "dispatch scope changed before close");
+    if record["workstationRequest"].is_string()
+        && (record["createPending"] == true
+            || (record["create"]["result"] == "definitely-not-sent" && record["create"]["ticket"].is_null()))
+    {
+        if let Some(retired) = super::workstation::retire_unsubmitted(&state, &record)? {
+            record = retired;
+        }
+    }
+    if record["workstation"].is_object() && record["create"]["result"] == "definitely-not-sent"
+        && crate::bundled::workstation_unstarted_and_clean(&state, &record["create"]["ticket"]).unwrap_or(false)
+    {
+        let mut result = raw_close_receipt(&record, true);
+        result["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
+        result["workstationReleased"] = json!(super::workstation::release_unstarted(&state, &record)?);
+        return Ok(result);
+    }
     let mut result = close_locked(&state, &record)?;
     if record["workstation"].is_object()
         && super::workstation::release_unstarted(&state, &record)?

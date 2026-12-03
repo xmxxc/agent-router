@@ -17,11 +17,22 @@ LIVE = "--live" in sys.argv
 if LIVE:
     sys.argv.remove("--live")
 
-ISOLATION = subprocess.run(
-    ["/usr/bin/bwrap", "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "/usr/bin/true"],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-).returncode == 0
+def bwrap_available(*namespaces):
+    try:
+        return subprocess.run(
+            ["/usr/bin/bwrap", "--unshare-user", *namespaces, "--ro-bind", "/", "/", "/usr/bin/true"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+ISOLATION = bwrap_available("--unshare-net")
 LOCAL_ISOLATION = unittest.skipUnless(ISOLATION, "requires Linux network namespace setup")
+LOCAL_MOUNTS = unittest.skipUnless(
+    bwrap_available("--unshare-pid", "--unshare-ipc", "--proc", "/proc"),
+    "requires Linux mount and PID namespace setup",
+)
 
 
 class Workstation(unittest.TestCase):
@@ -95,8 +106,10 @@ class Workstation(unittest.TestCase):
         )
 
     def refused(self, category, *, report=None, cwd=None):
-        diagnostic = self.dispatch(report, cwd, code=1)
-        self.assertIn("preflight", diagnostic)
+        outcome = self.dispatch(report, cwd, code=1)
+        self.assertEqual(outcome["result"], "definitely-not-sent")
+        self.assertEqual(outcome["create"]["category"], category)
+        self.assertTrue(outcome["diagnostic"])
         rows = self.cli("status")["dispatches"]
         row, = rows
         self.assertEqual(row["create"]["category"], category, row["create"]["diagnostic"])
@@ -152,6 +165,7 @@ class Workstation(unittest.TestCase):
         self.write_policy()
         self.refused("workstation_stale")
         self.assertEqual(list(self.runtime.iterdir()), [])
+        self.assertFalse((self.allocation / ".wfc-controller.json").exists())
 
     @LOCAL_ISOLATION
     def test_actual_permission_failure_is_a_preflight_result(self):
@@ -177,10 +191,28 @@ class Workstation(unittest.TestCase):
             "--cwd", self.cwd, "--report", self.report, "--scope", "scope",
             "--role", "worker", code=1,
         )
-        self.assertIn("default sandbox options", error)
+        self.assertIn("default sandbox options", error["diagnostic"])
         row, = self.cli("status")["dispatches"]
         self.assertEqual(row["create"]["category"], "workstation_unsupported")
         self.assertEqual(row["worker"]["state"], "not_started")
+
+    def test_replay_returns_first_launch_after_the_record_advances(self):
+        original = self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
+        dispatch, attempt = original["dispatch"], original["attempt"]
+        path = self.state / "dispatches" / f"{dispatch}.json"
+        original["create"]["result"] = "accepted"
+        original["worker"] = {"state": "running"}
+        original["workstationInitial"] = {name: original.get(name) for name in (
+            "attempt", "round", "task", "report", "create", "worker", "backendHandle",
+        )}
+        updated = {**original, "round": 2, "attempt": "a-" + "b" * 32, "report": str(self.reports / "new.md"),
+                   "create": {"result": "uncertain", "attempt": "a-" + "b" * 32}}
+        path.write_text(json.dumps(updated))
+        replay = self.dispatch()
+        self.assertEqual((replay["dispatch"], replay["attempt"], replay["round"], replay["result"],
+                          replay["duplicate"]), (dispatch, attempt, 1, "accepted", True))
+        self.assertEqual(replay["report"], str(self.report))
+        self.assertEqual(json.loads(path.read_text())["attempt"], updated["attempt"])
 
     def test_unknown_original_launch_stays_unknown_without_backend_evidence(self):
         row = self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
@@ -211,7 +243,7 @@ class Workstation(unittest.TestCase):
             "owner", "acquire", "--scope", "scope", "--owner", "other", env=env,
         )["token"]
         error = self.dispatch(code=1, env=env)
-        self.assertIn("different controller state", error)
+        self.assertIn("different controller state", error["diagnostic"])
 
     def test_policy_rewrite_does_not_move_the_allocation_to_another_state(self):
         self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
@@ -229,7 +261,7 @@ class Workstation(unittest.TestCase):
         finally:
             self.state = original
         error = self.dispatch(code=1, env=env)
-        self.assertIn("already bound to another controller", error)
+        self.assertIn("already bound to another controller", error["diagnostic"])
 
     def test_controller_does_not_follow_task_symlinks(self):
         self.task.unlink()
@@ -240,7 +272,7 @@ class Workstation(unittest.TestCase):
         self.codex.chmod(0o722)
         self.refused("workstation_denied")
 
-    def test_request_recovers_original_prelaunch_reservation(self):
+    def initial_pending(self):
         category = "bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported"
         original = self.refused(category)
         dispatch = original["dispatch"]
@@ -251,24 +283,72 @@ class Workstation(unittest.TestCase):
         saved["worker"] = {"state": "running"}
         saved["workerCallbackHash"] = "1" * 64
         base.with_suffix(".pending").write_text(json.dumps(saved))
-        recovered = self.refused(category)
-        self.assertEqual((recovered["dispatch"], recovered["attempt"]), (dispatch, original["attempt"]))
+        return category, original, base
+
+    def test_request_recovers_original_prelaunch_reservation(self):
+        category, original, base = self.initial_pending()
+        pending = base.with_suffix(".pending").read_bytes()
+        recovered = self.dispatch(code=1)
+        self.assertEqual(recovered["create"]["category"], category)
+        self.assertEqual((recovered["dispatch"], recovered["attempt"]),
+                         (original["dispatch"], original["attempt"]))
+        self.assertEqual(base.with_suffix(".pending").read_bytes(), pending)
+
+    def test_pending_request_cannot_replace_original_task_contents(self):
+        _, original, base = self.initial_pending()
+        before = base.with_suffix(".pending").read_bytes()
+        self.task.write_text("replacement content at original path\n")
+        result = self.dispatch(code=1)
+        self.assertEqual(result["create"]["category"], "workstation_task_changed")
+        self.assertEqual(base.with_suffix(".pending").read_bytes(), before)
+        self.assertEqual(result["dispatch"], original["dispatch"])
+        self.assertFalse((self.state / "bundled").exists())
+
+    def test_original_expired_pending_can_retire_without_rebinding(self):
+        _, original, base = self.initial_pending()
+        prior = base.with_suffix(".pending").read_bytes()
+        self.seat["expiresAt"] = 1
+        self.write_policy()
+        denied = self.dispatch(code=1)
+        self.assertEqual(denied["create"]["category"], "workstation_stale")
+        self.assertEqual(base.with_suffix(".pending").read_bytes(), prior)
+        self.assertEqual(self.cli("close", original["dispatch"])["result"], "completed")
+        self.seat["expiresAt"] = int(time.time()) + 1800
+        self.write_policy()
+        replay = self.dispatch(code=1)
+        self.assertEqual(replay["dispatch"], original["dispatch"])
+        self.assertTrue(replay["workstationRetired"])
+        self.assertEqual(replay["create"]["category"], "workstation_unsubmitted")
+
+    def test_original_pending_can_retire_after_owner_takeover(self):
+        _, original, base = self.initial_pending()
+        grants = self.state / "workstations"
+        grants.mkdir(mode=0o700)
+        claim = grants / (hashlib.sha256(b"seat-1").hexdigest() + ".json")
+        claim.write_text(json.dumps(original["workstation"]))
+        new = self.cli("owner", "takeover", "--scope", "scope", "--owner", "successor")
+        dispatch = original["dispatch"]
+        self.cli("close", dispatch, code=1)
+        self.env["WFC_OWNER_TOKEN"] = new["token"]
+        closed = self.cli("close", dispatch)
+        self.assertTrue(closed["workstationReleased"])
+        self.assertFalse(claim.exists())
+        self.assertFalse(base.with_suffix(".pending").exists())
+        self.assertFalse(base.with_suffix(".workstation-intent").exists())
+        replay = self.dispatch(code=1)
+        self.assertEqual((replay["dispatch"], replay["attempt"], replay["result"], replay["duplicate"]),
+                         (dispatch, original["attempt"], "definitely-not-sent", True))
+        self.assertTrue(replay["workstationRetired"])
 
     def test_request_with_an_intent_is_not_launched_again_without_evidence(self):
-        original = self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
+        _, original, base = self.initial_pending()
         dispatch = original["dispatch"]
-        base = self.state / "dispatches" / dispatch
-        saved = json.loads(base.with_suffix(".json").read_text())
-        base.with_suffix(".json").unlink()
-        saved.pop("create")
-        saved["worker"] = {"state": "running"}
-        saved["workerCallbackHash"] = "1" * 64
-        base.with_suffix(".pending").write_text(json.dumps(saved))
         base.with_suffix(".workstation-intent").write_text(json.dumps({
             "dispatch": dispatch, "request": original["workstationRequest"],
             "attempt": original["attempt"], "scope": original["scope"],
         }))
-        result = self.dispatch()
+        result = self.dispatch(code=1)
+        self.assertTrue(result["duplicate"])
         self.assertEqual((result["dispatch"], result["result"]), (dispatch, "uncertain"))
         self.assertFalse((self.state / "bundled").exists())
 
@@ -291,6 +371,68 @@ class Workstation(unittest.TestCase):
         (self.cwd / "new").write_text("changed after freezing")
         row = self.refused("workstation_path_unwritable")
         self.assertIn("controller-frozen snapshot", row["create"]["diagnostic"])
+
+    def linked_worktree(self):
+        repo = self.root / "source-repo"
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def git(*args):
+            return subprocess.check_output(["/usr/bin/git", *args], env=env, text=True, timeout=8, umask=0o077).strip()
+
+        git("init", "-q", str(repo))
+        (repo / "tracked").write_text("tracked from a real linked worktree\n")
+        git("-C", repo, "add", "tracked")
+        git("-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+            "commit", "-qm", "workstation fixture")
+        git("-C", repo, "worktree", "add", "--quiet", "--detach", self.cwd, "HEAD")
+        self.seat["gitRead"] = str(repo / ".git")
+        self.write_policy()
+        return repo / ".git", git("-C", repo, "rev-parse", "HEAD")
+
+    def mounted_stage(self, row, overlay=None, nested=None):
+        # Exercise the trusted stage's mount checks only. The scoped program
+        # is never executed, and its host network namespace is unnecessary.
+        args = ["/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc",
+                "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
+            args.extend(("--ro-bind-try", path, path))
+        for path in (self.reports, self.runtime):
+            args.extend(("--bind", path, path))
+        readonly = self.seat["access"] == "review"
+        args.extend(("--ro-bind" if readonly else "--bind", self.cwd, self.cwd))
+        if not readonly:
+            args.extend(("--ro-bind", overlay or self.cwd / ".git", self.cwd / ".git"))
+        if nested:
+            args.extend(("--ro-bind", nested, self.cwd / "tracked"))
+        git = Path(self.seat["gitRead"])
+        args.extend(("--ro-bind", self.tasks, self.tasks, "--ro-bind", git, git,
+                     "--ro-bind", BINARY, "/run/wfc/wfc", "--ro-bind", self.codex, "/run/wfc/codex",
+                     "--chdir", self.cwd, "/run/wfc/wfc", "--workstation-stage",
+                     json.dumps(row["workstation"]), json.dumps(row["workstationTask"])))
+        result = subprocess.run(args, capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    @LOCAL_MOUNTS
+    def test_linked_worktree_stage_allows_only_the_original_readonly_git_overlay(self):
+        self.linked_worktree()
+        reply = self.dispatch(code=1)
+        self.assertIn(reply["create"]["category"], ("workstation_unsupported", "bundled_delegation_unavailable"))
+        self.assertEqual(self.mounted_stage(reply), {"ok": True})
+        replacement = self.sibling / "git-pointer"
+        replacement.write_bytes((self.cwd / ".git").read_bytes())
+        self.assertIn("does not match", self.mounted_stage(reply, overlay=replacement)["error"])
+        self.assertIn("cross-device", self.mounted_stage(reply, nested=replacement)["error"].lower())
+        os.mkfifo(self.cwd / "ipc")
+        self.assertIn("unsupported workstation file type", self.mounted_stage(reply)["error"])
+
+    @LOCAL_MOUNTS
+    def test_review_linked_worktree_hash_uses_its_readonly_candidate_mount(self):
+        self.linked_worktree()
+        self.freeze()
+        reply = self.dispatch(code=1)
+        self.assertIn(reply["create"]["category"], ("workstation_unsupported", "bundled_delegation_unavailable"))
+        self.assertEqual(self.mounted_stage(reply), {"ok": True})
 
     def clean_fixture(self):
         if self.live_attempted:
@@ -319,15 +461,7 @@ class Workstation(unittest.TestCase):
     @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
     def test_live_implementation_network_git_and_revocation(self):
         self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
-        git = self.root / "git"
-        gitdir = git / "worktrees" / "seat-1"
-        gitdir.mkdir(parents=True, mode=0o700)
-        git.chmod(0o700)
-        (git / "objects").mkdir(mode=0o700)
-        (gitdir / "commondir").write_text("../..\n")
-        (self.cwd / ".git").write_text(f"gitdir: {gitdir}\n")
-        self.seat["gitRead"] = str(git)
-        self.write_policy()
+        git, head = self.linked_worktree()
         with socket.socket(socket.AF_INET) as tcp, socket.socket(socket.AF_UNIX) as abstract:
             tcp.bind(("127.0.0.1", 0))
             tcp.listen()
@@ -349,6 +483,7 @@ for family, endpoint in [(socket.AF_INET, ("127.0.0.1", {tcp.getsockname()[1]}))
             self.codex.write_text(f"""#!/bin/sh
 set -eu
 /usr/bin/python3 -c {shlex.quote(probe)}
+test "$(GIT_OPTIONAL_LOCKS=0 /usr/bin/git rev-parse --verify HEAD)" = {shlex.quote(head)}
 printf 'implementation\n' > "$PWD/result"
 printf 'run\n' > "$TMPDIR/result"
 if touch {shlex.quote(str(self.sibling / "escaped"))} 2>/dev/null; then exit 81; fi
@@ -383,21 +518,72 @@ done
             finally:
                 self.assertEqual(self.cli("close", dispatch)["result"], "completed")
 
+    def live_writer(self):
+        self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
+        self.codex.write_text("""#!/bin/sh
+set -eu
+for tick in $(/usr/bin/seq 1 300); do
+    printf tick >> "$TMPDIR/ticks"
+    /usr/bin/sleep 0.1
+done
+""")
+        row = self.successful_dispatch()
+        self.until(lambda: (self.runtime / "tmp" / "ticks").exists())
+        return row
+
+    def verify_writer_revoked(self, row):
+        service = row["create"]["identity"]["userService"]["unit"]
+        self.until(lambda: subprocess.run(
+            ["/usr/bin/systemctl", "--user", "is-active", "--quiet", service], timeout=5,
+        ).returncode != 0)
+        ticks = self.runtime / "tmp" / "ticks"
+        size = ticks.stat().st_size
+        time.sleep(0.2)
+        self.assertEqual(ticks.stat().st_size, size)
+        observed, = self.cli("status", "--dispatch", row["dispatch"])["dispatches"]
+        self.assertEqual(observed["backendObservation"]["category"], "workstation_revoked")
+        self.assertFalse(any(message["type"] == "nudge" for message in observed["messages"]))
+
+    @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
+    def test_live_owner_takeover_revokes_writer_and_rejects_old_owner_nudge(self):
+        row = self.live_writer()
+        owner = self.cli("owner", "takeover", "--scope", "scope", "--owner", "successor")
+        error = self.cli("nudge", row["dispatch"], "--text", "stale controller cannot send", code=1)
+        self.assertIn("stale_controller_owner", str(error))
+        self.env["WFC_OWNER_TOKEN"] = owner["token"]
+        self.verify_writer_revoked(row)
+        self.assertEqual(self.cli("close", row["dispatch"])["result"], "completed")
+
+    @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
+    def test_live_owner_expiry_revokes_writer_while_policy_remains_present(self):
+        row = self.live_writer()
+        self.cli("owner", "renew", "--scope", "scope", "--lease", "0.25")
+        self.verify_writer_revoked(row)
+        self.assertTrue(self.policy.exists())
+        error = self.cli("nudge", row["dispatch"], "--text", "expired controller cannot send", code=1)
+        self.assertIn("stale_controller_owner", str(error))
+        owner = self.cli("owner", "takeover", "--scope", "scope", "--owner", "successor")
+        self.env["WFC_OWNER_TOKEN"] = owner["token"]
+        self.assertEqual(self.cli("close", row["dispatch"])["result"], "completed")
+
     @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
     def test_live_exec_failure_retains_original_audit(self):
         self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
         self.codex.write_text("#!/run/wfc/nonexistent-interpreter\n")
         self.live_attempted = True
         diagnostic = self.dispatch(code=1)
-        self.assertIn("codex_exec_failed", diagnostic)
+        self.assertIn("codex_exec_failed", diagnostic["diagnostic"])
         row, = self.cli("status")["dispatches"]
         self.assertEqual(row["create"]["startup"], "unstarted")
         self.assertEqual(row["worker"]["state"], "not_started")
-        self.assertEqual(self.dispatch()["dispatch"], row["dispatch"])
+        replay = self.dispatch(code=1)
+        self.assertEqual((replay["dispatch"], replay["result"], replay["duplicate"]),
+                         (row["dispatch"], "definitely-not-sent", True))
 
     @unittest.skipUnless(LIVE, "requires the authorized Linux user systemd manager")
     def test_live_review_receipt_once_and_cleanup(self):
         self.env.pop("WFC_BUNDLED_CGROUP_ROOT")
+        self.linked_worktree()
         self.freeze()
         self.codex.write_text("""#!/bin/sh
 set -eu
@@ -410,14 +596,9 @@ if /usr/bin/touch "$PWD/forbidden" 2>/dev/null; then exit 91; fi
 if /usr/bin/touch "$PWD/../sibling/forbidden" 2>/dev/null; then exit 92; fi
 if /usr/bin/touch "$WFC_TASK" 2>/dev/null; then exit 93; fi
 printf 'receipt fixture\n' >"$WFC_REPORT"
-for trial in 1 2 3 4 5; do
-  if "$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT" >"$TMPDIR/receipt"; then
-    "$WFC_BIN" done --report="$WFC_REPORT" --attempt="$WFC_ATTEMPT" >"$TMPDIR/replay"
-    exec /usr/bin/sleep 30
-  fi
-  /usr/bin/sleep 1
-done
-exit 94
+"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT" >"$TMPDIR/receipt"
+"$WFC_BIN" done --report="$WFC_REPORT" --attempt="$WFC_ATTEMPT" >"$TMPDIR/replay"
+exec /usr/bin/sleep 30
 """)
         row = self.successful_dispatch()
         dispatch = row["dispatch"]
@@ -458,7 +639,7 @@ exit 94
         ).returncode == 0:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
-        self.assertEqual(list(self.cwd.iterdir()), [])
+        self.assertEqual(sorted(path.name for path in self.cwd.iterdir()), [".git", "tracked"])
         self.assertEqual(list(self.sibling.iterdir()), [])
 
 

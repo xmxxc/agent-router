@@ -338,7 +338,12 @@ fn run() -> anyhow::Result<ExitCode> {
                 }
             };
             controller::require_controller("dispatch")?;
-            println!("{}", request.run()?);
+            let reply = request.run()?;
+            let failed = reply.get("workstationRequest").is_some() && reply["result"] != "accepted";
+            println!("{reply}");
+            if failed {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Some("status") => {
             let (id, active) = match args.as_slice() {

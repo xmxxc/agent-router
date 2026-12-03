@@ -259,7 +259,7 @@ impl<'a> Dispatch<'a> {
         });
         #[cfg(target_os = "linux")]
         let _request_lock = request.as_ref()
-            .map(|key| controller::lock_scope(&state, &format!("\0workstation:{key}"))).transpose()?;
+            .map(|key| workstation::request_lock(&state, key)).transpose()?;
         #[cfg(target_os = "linux")]
         let intent = records.join(format!("{dispatch}.workstation-intent"));
         #[cfg(target_os = "linux")]
@@ -269,8 +269,10 @@ impl<'a> Dispatch<'a> {
             if let Some(prior) = previous.as_ref() {
                 ensure!(prior["workstationRequest"] == json!(request) && prior["publicationDiagnostic"].is_null(),
                     "cannot verify original workstation request {dispatch}");
-                if prior["create"]["result"] == "accepted" {
-                    return Ok(workstation::initial_replay(prior.clone()));
+                if prior["workstationInitial"].is_object() || prior["attempt"] != attempt
+                    || prior["create"]["result"] == "accepted" || workstation::historically_retired(&state, prior)?
+                {
+                    return Ok(workstation::initial_result(prior.clone(), true));
                 }
                 if intent.try_exists()? {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -279,7 +281,7 @@ impl<'a> Dispatch<'a> {
                     ensure!(saved == json!({"request":request,"dispatch":dispatch,
                         "attempt":prior["attempt"],"scope":scope}), "unverified workstation launch intent");
                     if prior["create"]["result"] == "definitely-not-sent" {
-                        return Ok(workstation::initial_replay(prior.clone()));
+                        return Ok(workstation::initial_result(prior.clone(), true));
                     }
                     if let Ok(Some(receipt)) = crate::bundled::recover_workstation_create(&state, &dispatch, &prior["attempt"]) {
                         let _ledger = messages::lock_for_publish(&state)?;
@@ -292,10 +294,9 @@ impl<'a> Dispatch<'a> {
                         write_json(&records.join(format!("{dispatch}.json")), &recovered, None)?;
                         messages::sync_directory(&records)?;
                         assignment::finish_publication(&records.join(format!("{dispatch}.pending")))?;
-                        return Ok(workstation::initial_replay(recovered));
+                        return Ok(workstation::initial_result(recovered, true));
                     }
-                    return Ok(json!({"dispatch":dispatch,"attempt":prior["attempt"],
-                        "result":"uncertain","diagnostic":"original workstation launch awaits signed evidence"}));
+                    return Ok(workstation::initial_result(prior.clone(), true));
                 }
             } else {
                 ensure!(!intent.try_exists()?, "workstation launch intent has no recoverable dispatch {dispatch}");
@@ -335,6 +336,9 @@ impl<'a> Dispatch<'a> {
             record["create"] = json!({"result":"definitely-not-sent","category":failure.category,
                 "diagnostic":failure.diagnostic,"dispatch":dispatch,"attempt":attempt,"round":round,
                 "scope":scope});
+            if request.is_some() {
+                record["create"]["startup"] = json!("preflight");
+            }
             record["worker"] = json!({"state":"not_started","exit_code":null,"signal":null});
             write_json(&records.join(format!("{dispatch}.json")), record, None)?;
             messages::sync_directory(&records)?;
@@ -388,12 +392,17 @@ impl<'a> Dispatch<'a> {
                             .unwrap_or(Value::Null)["generation"].clone();
                         let grant = workstation::issue(policy, &state, &report, &record, generation)?;
                         _workstation_seat_lock = Some(grant.lock_seat(&state)?);
+                        let task_binding = grant.task_binding(&task)?;
                         if let Some(prior) = previous.as_ref().filter(|row| row["createPending"] == true) {
+                            if prior["workstationTask"] != task_binding {
+                                return Err(workstation::failure("workstation_task_changed",
+                                    "cannot change the task content or inode of an existing reservation"));
+                            }
                             ensure!(prior["workstation"] == json!(grant), "cannot change an already reserved workstation grant");
                         }
                         record["workstation"] = json!(grant);
                         record["modelAccess"] = json!("isolated-no-egress");
-                        record["workstationTask"] = grant.task_binding(&task)?;
+                        record["workstationTask"] = task_binding;
                         grant.check_available(&state)?;
                         crate::bundled::workstation::preflight(&grant, &record["workstationTask"])?;
                     }
@@ -401,7 +410,14 @@ impl<'a> Dispatch<'a> {
                 };
                 if let Err(error) = preflight() {
                     if let Some(failure) = error.downcast_ref::<workstation::Preflight>() {
-                        publish_preflight(&mut record, failure)?;
+                        if previous.as_ref().is_some_and(|row| row["createPending"] == true) {
+                            // Preserve the original grant and task for explicit retirement.
+                            record["create"] = json!({"result":"definitely-not-sent","category":failure.category,
+                                "diagnostic":failure.diagnostic,"startup":"preflight"});
+                        } else {
+                            publish_preflight(&mut record, failure)?;
+                        }
+                        return Ok(workstation::initial_result(record, false));
                     }
                     return Err(error.context(format!("dispatch {dispatch} preflight")));
                 }
@@ -447,7 +463,15 @@ impl<'a> Dispatch<'a> {
                                 category: "bundled_delegation_unavailable",
                                 diagnostic: format!("{error:#}"),
                             };
-                            publish_preflight(&mut record, &failure)?;
+                            if request.is_some() && previous.as_ref().is_some_and(|row| row["createPending"] == true) {
+                                record["create"] = json!({"result":"definitely-not-sent","category":failure.category,
+                                    "diagnostic":failure.diagnostic,"startup":"preflight"});
+                            } else {
+                                publish_preflight(&mut record, &failure)?;
+                            }
+                            if request.is_some() {
+                                return Ok(workstation::initial_result(record, false));
+                            }
                             return Err(anyhow::Error::from(failure).context(format!("dispatch {dispatch} preflight")));
                         }
                     }
@@ -565,7 +589,7 @@ impl<'a> Dispatch<'a> {
                 };
                 record_preflight(&mut record, &failure)?;
                 assignment::finish_publication(&pending)?;
-                return Err(anyhow::Error::from(failure).context(format!("dispatch {dispatch} preflight")));
+                return Ok(workstation::initial_result(record, false));
             }
             (pending, callback)
         };
@@ -594,6 +618,18 @@ impl<'a> Dispatch<'a> {
                     _adoption_ledger = Some(messages::lock_for_private_publish(&state)?);
                     host::preserve_opencode_adoption(&pending, &mut record)?;
                     preserve_binding = !record["hostSession"].is_null();
+                }
+                #[cfg(target_os = "linux")]
+                if request.is_some() {
+                    let answer = match answer {
+                        Ok(reply) if matches!(reply["result"].as_str(), Some("accepted" | "definitely-not-sent" | "uncertain")) => reply,
+                        _ => json!({"result":"uncertain","diagnostic":"original workstation launch awaits signed evidence"}),
+                    };
+                    workstation::bind_create(&mut record, answer);
+                    write_json(&records.join(format!("{dispatch}.json")), &record, None)?;
+                    messages::sync_directory(&records)?;
+                    assignment::finish_publication(&pending)?;
+                    return Ok(());
                 }
                 let mut answer = answer?;
                 let accepted = answer["result"] == "accepted";
@@ -693,6 +729,10 @@ impl<'a> Dispatch<'a> {
             fs::rename(&pending, records.join(format!("{dispatch}.json"))).with_context(|| {
                 format!("worker succeeded but publishing dispatch {dispatch} failed")
             })?;
+        }
+        #[cfg(target_os = "linux")]
+        if request.is_some() {
+            return Ok(workstation::initial_result(record, false));
         }
         record
             .as_object_mut()

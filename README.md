@@ -132,11 +132,11 @@ bundled 回复适用于当前 Codex 会话中可识别的输入框。先在原�
 }
 ```
 
-`expiresAt` 是 Unix 秒。由总控创建控制状态、分配根及各工位目录，使用真实绝对路径，禁止其他用户写入。四个工位目录须直接位于该工位 ID 的子目录下。任务与报告文件分别直接放在 `tasks` 和 `reports` 下。把已冻结的独审候选复制到 `cwd`，用 `wfc --workstation-candidate-hash DIR` 生成内容校验值。实施工位用 `implement`，省略 `candidateSha256`。链接工作树可配置同项目共享 Git 元数据目录 `gitRead`，该目录和工作树的 Git 指针均只读。代码提交及工作树创建由已获授权的外层入口执行。
+`expiresAt` 是 Unix 秒。由总控创建控制状态、分配根及各工位目录，使用真实绝对路径，禁止其他用户写入。四个工位目录须直接位于该工位 ID 的子目录下。任务与报告文件分别直接放在 `tasks` 和 `reports` 下。把已冻结的独审候选复制到 `cwd`，用 `wfc --workstation-candidate-hash DIR` 生成内容校验值。实施工位用 `implement`，省略 `candidateSha256`。链接工作树可配置同项目共享 Git 元数据目录 `gitRead`，该目录和工作树的 Git 指针均只读。代码提交及工作树创建由已获授权的外层入口执行。实施工位固定并单独只读挂载原 `.git` 对象，独审的 `.git` 指针留在已冻结的只读候选中。
 
-受管工位需要支持描述符挂载的 `/usr/bin/bwrap`、Linux 用户、PID、IPC 和网络命名空间，以及现成的用户 systemd 服务和实际 cgroup v2 委派，或显式提供的已委派 cgroup。工位的 `modelAccess` 为 `isolated-no-egress`，宿主网络与宿主本地服务不进入工位。当前 CLI 支持无出口的工位。原生在线模型会话需要已获授权的独立出口接入与工位私有认证，属于待验的部署能力。工位的私有 Codex 配置位于 `runtime/codex`。
+受管工位需要支持 `openat2` 的 Linux 内核及运行策略、支持描述符挂载的 `/usr/bin/bwrap`、Linux 用户、PID、IPC 和网络命名空间，以及现成的用户 systemd 服务和实际 cgroup v2 委派，或显式提供的已委派 cgroup。工位的 `modelAccess` 为 `isolated-no-egress`，宿主网络与宿主本地服务不进入工位。当前 CLI 支持无出口的工位。原生在线模型会话需要已获授权的独立出口接入与工位私有认证，属于待验的部署能力。工位的私有 Codex 配置位于 `runtime/codex`。在已有卷的挂载点下创建普通分配目录和工位目录。分配根、工位 ID 目录、工位的四个授权根及共享 Git 目录本身不能作为独立或嵌套挂载。挂载点可以位于分配根上级。授予工位的系统路径保持只读，控制器私有状态及其挂载别名必须位于系统挂载之外。
 
-原始派工参数重复提交时沿用原派工号。后端启动意图前的中断可按原号恢复。启动意图已经登记时，读取原票据的签名证据。启动阶段标明挂载就绪、总控授权、实际进入 Codex 或已证实未执行，缺证据则保持 `uncertain`。续派、恢复和输入提交重新核对原工位。已运行的工位若到期、被撤回或 owner 换代，会由原执行组清理。已证实未执行且已确认清理时，可按原号 `close` 并记录工位释放。
+原始派工参数重复提交时沿用原派工号。首次调用和重放都返回顶层 `result`，结果为 `accepted` 时退出 0，其余启动结果退出非零。重放标记 `duplicate: true`，展示原启动结果。后端启动意图前的中断可按原号和原任务内容恢复，控制器也可 `close` 并退役经证明尚未提交的 reservation。已退役派工保留原号和终态。启动意图已经登记时，读取原票据的签名证据。阶段标明挂载就绪、总控授权、实际进入 Codex 或已证实未执行，缺证据则保持 `uncertain`。续派、恢复和输入提交重新核对原工位。已运行的工位若到期、被撤回或 owner 换代，会由原执行组清理。已证实未执行且已确认清理时，可按原号 `close` 并记录工位释放。
 
 工位内用 `"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"` 回报。原收件箱生成可重放的数字回执。在 `wait` 和 `status` 的回执中，`reportSnapshot` 提供受控报告副本、SHA-256 和大小，读取报告时使用该副本。它也属于 scoped 回执的 canonical 正文。ACK 沿用原数值或稳定消息号，正文沿用排序、分隔符保留空格的 UTF-8 JSON。
 
@@ -219,7 +219,7 @@ wfc resolve MESSAGE --actor reviewer --reason "核对外部送达记录" \
   --evidence "外部回执编号" --body-hash SHA256
 ```
 
-`--source` 默认为 `operator`。成功裁决后状态为 `received`，之后仍可单独 `ack`。同一声明可重试，改动证据或哈希会报冲突。`--body-hash` 是消息正文的 SHA-256。当前完成消息的正文字段为 `attempt`、`report`、`role`、`round`，带 `scope`、`head`、`dirty` 的快照还要保留这些字段及其原值。按键排序，以 UTF-8 编码 JSON，在冒号和逗号后各留一个空格，相当于 Python 的 `json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")`。如需确认处理的是同一份正文，`ack --body BODY` 接受这段 JSON 原文。
+`--source` 默认为 `operator`。成功裁决后状态为 `received`，之后仍可单独 `ack`。同一声明可重试，改动证据或哈希会报冲突。`--body-hash` 是消息正文的 SHA-256。当前完成消息的正文字段为 `attempt`、`report`、`role`、`round`，带 `scope`、`head`、`dirty` 的快照还要保留这些字段及其原值。受管工位回执须保留完整的 `reportSnapshot` 对象，包含原始 `path`、`sha256` 和 `bytes`。按键排序，以 UTF-8 编码 JSON，在冒号和逗号后各留一个空格，相当于 Python 的 `json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")`。如需确认处理的是同一份正文，`ack --body BODY` 接受这段 JSON 原文。
 
 本版首次领取缺少正文哈希的旧消息时，会将实际交付正文的 SHA-256 和 `received` 状态一起保存。升级前已领取的旧消息可能在后来写入收件箱时被补上两个值为 null 的 Git 字段。同一派发、同一 attempt 的第一条记录若带有请求键，缺少创建时间、显式 scope 和正文哈希，且两个 Git 字段均为 null，`ack --body` 也接受旧版领取时的四字段原文。判断时还会查看整份收件箱中排在它之前的记录。旧程序追加回报时需要读写整个收件箱；较早记录中的空请求键会使它读取失败，而保留至今的显式 scope、非空 Git 快照或创建时间也能排除旧程序曾在其后写入。其他派发的普通旧记录可以排在它前面。
 

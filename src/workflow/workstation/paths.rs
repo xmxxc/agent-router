@@ -50,6 +50,34 @@ pub(crate) fn child(dir: &File, path: &Path) -> Result<File> {
     )
 }
 
+/// Only the launcher-installed read-only Git overlay may cross this mount.
+/// Its object must still match the descriptor recorded in the grant.
+pub(super) fn readonly_git_overlay(
+    cwd: &File,
+    expected: (u64, u64, i64, i64, u64),
+) -> Result<File> {
+    let file = open_at(
+        cwd.as_raw_fd(),
+        Path::new(".git"),
+        libc::O_PATH,
+        libc::RESOLVE_BENEATH,
+    )?;
+    let meta = file.metadata()?;
+    ensure!(
+        stamp(&meta) == expected && (meta.is_file() || meta.is_dir()),
+        "mounted Git entry does not match the workstation grant"
+    );
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("inspect Git overlay mount flags");
+    }
+    ensure!(
+        unsafe { stat.assume_init() }.f_flag & libc::ST_RDONLY != 0,
+        "workstation Git overlay must be read-only"
+    );
+    Ok(file)
+}
+
 pub(crate) fn name(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }

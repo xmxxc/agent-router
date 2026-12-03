@@ -451,8 +451,10 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
         }
         thread::sleep(TICK);
     }
-    if let Ok(info) = store.signed("unstarted") {
-        return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+    if ticket["workstationProtocol"] != 1 {
+        if let Ok(info) = store.signed("unstarted") {
+            return Ok(json!({"result":"definitely-not-sent","ticket":ticket,"unstarted":info}));
+        }
     }
     if let Ok(proof) = store.proof() {
         if proof["state"] == "startup-aborted" {
@@ -465,8 +467,9 @@ pub(super) fn await_ready<G, Check: FnOnce() -> Result<()>>(
     let mut answer = json!({"result":"uncertain","ticket":ticket,
         "diagnostic":failure.map_or_else(|| "bundled user service exited before ready; inspect the original dispatch".to_owned(),
             |error| format!("bundled user service did not confirm startup: {error:#}"))});
-    if ticket["workstationProtocol"] == 1 && store.signed("ready").is_ok() {
-        answer["startup"] = json!("authorized");
+    if ticket["workstationProtocol"] == 1 {
+        answer["startup"] = json!(workstation::pending_phase(store));
+        return Ok(answer);
     }
     if let Ok(prepared) = store.signed("prepared") {
         if store.startup_decision(&prepared).ok().flatten() == Some(StartupDecision::Aborted) {

@@ -76,11 +76,15 @@ impl Fingerprint {
 }
 
 pub(crate) fn hash(path: &Path) -> Result<String> {
+    hash_until(path, Instant::now() + Duration::from_secs(3))
+}
+
+pub(crate) fn hash_until(path: &Path, deadline: Instant) -> Result<String> {
     let mut fingerprint = Fingerprint {
         hash: Sha256::new(),
         entries: 50_000,
         bytes: 256 * 1024 * 1024,
-        deadline: Instant::now() + Duration::from_secs(3),
+        deadline,
     };
     fingerprint.walk(&paths::root(path)?, 0)?;
     Ok(format!("{:x}", fingerprint.hash.finalize()))
