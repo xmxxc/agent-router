@@ -168,6 +168,7 @@ jobs:
           $manifest | ConvertTo-Json
           "VERIFIED_EXE=$exe" >> $env:GITHUB_ENV
       - name: Smoke-test the extracted EXE kernel
+        id: kernel-smoke
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: python tools/smoke.py $env:VERIFIED_EXE --kernel
       - name: Run the Windows product fixture on the extracted EXE
@@ -220,6 +221,7 @@ jobs:
           "fixture_status=$($fixture.status)" >> $env:GITHUB_OUTPUT
           exit 0
       - name: Check the packaged EXE for redistributable DLL imports
+        id: pe-imports
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -231,6 +233,7 @@ jobs:
             throw 'The product imports a Visual C++ redistributable DLL'
           }
       - name: Run the unfiltered Windows workspace release tests
+        id: release-tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo +1.96.1 test --workspace --release --locked --target $env:TRIPLE --no-fail-fast
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -265,6 +268,36 @@ jobs:
           - Windows product fixture: $env:FIXTURE_STATUS (see fixture-result.json)
 
           Release acceptance requires full independent review, a passing native fixture, and real Desktop verification of this EXE.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Retain the verified build when the hosted product fixture fails
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload-build-only
+        if: >-
+          ${{ failure() && !cancelled() && steps.verify.outcome == 'success' &&
+              steps.kernel-smoke.outcome == 'success' && steps.pe-imports.outcome == 'success' &&
+              steps.release-tests.outcome == 'success' && steps.product-fixture.outcome == 'failure' }}
+        with:
+          name: wfc-build-only-windows-x64-${{ env.PRODUCT_SOURCE_SHA }}-attempt-${{ github.run_attempt }}
+          path: |
+            product/${{ env.PRODUCT_DIR }}/download/wfc-windows-x64.zip
+            product/${{ env.PRODUCT_DIR }}/download/manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Record the build-only download identity
+        if: ${{ failure() && !cancelled() && steps.upload-build-only.outcome == 'success' }}
+        env:
+          ARTIFACT_URL: ${{ steps.upload-build-only.outputs.artifact-url }}
+          ARTIFACT_DIGEST: ${{ steps.upload-build-only.outputs.artifact-digest }}
+        run: |
+          @"
+          [Windows x64 build-only candidate download]($env:ARTIFACT_URL)
+
+          - Actions artifact SHA-256: $env:ARTIFACT_DIGEST
+          - Fixed source: $env:PRODUCT_SOURCE_SHA, tree $env:PRODUCT_SOURCE_TREE
+          - ZIP and EXE identities: manifest.json
+          - Hosted product fixture failed. Inspect its log for the failing check.
           "@ >> $env:GITHUB_STEP_SUMMARY
 
   linux-regression:
