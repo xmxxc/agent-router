@@ -21,6 +21,10 @@ pub fn merged_history(row: &Value, ledger: Vec<Value>) -> Result<Vec<Value>> {
         if let Some(key) = message["messageId"].as_str() {
             if let Some(&pos) = positions.get(key) {
                 let original = &mut history[pos];
+                ensure!(
+                    super::record_scope(original) == super::record_scope(&message),
+                    "conflicting scope for message {key}"
+                );
                 let identity_fields = [
                     "round",
                     "attempt",
@@ -357,5 +361,20 @@ mod tests {
         assert_eq!(messages[1]["id"], 1);
         assert_eq!(row["messages"][1], shared);
         Ok(())
+    }
+
+    #[test]
+    fn archive_cannot_inherit_delivery_evidence_from_another_scope() {
+        let done = json!({"messageId":"m","dispatch":"d","scope":"original","round":1,
+            "attempt":"a-original","type":"done","state":"received","statusVersion":2});
+        let row = json!({"dispatch":"d","messages":[done]});
+        for scope in [json!("other"), Value::Null] {
+            let mut processed = done.clone();
+            processed["scope"] = scope;
+            processed["state"] = json!("processed");
+            processed["statusVersion"] = json!(3);
+            assert!(merged_history(&row, vec![processed])
+                .unwrap_err().to_string().contains("conflicting scope"));
+        }
     }
 }

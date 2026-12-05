@@ -326,7 +326,7 @@ fn send_enter_once(
         }
         answer => answer?,
     };
-    if may_have_written && answer["category"] == "viewport_changed" {
+    if answer["category"] == "viewport_changed" {
         return Ok(answer);
     }
     if !may_have_written || answer["result"] == "refused" {
@@ -721,6 +721,11 @@ fn submit(
             return Ok(json!({"result":"definitely-not-sent","diagnostic":format!("{error:#}")}));
         }
     };
+    // The authenticated guard refused the first paste before writing any
+    // bytes. Only the first input frame can establish a no-send recovery.
+    if !may_have_written && pasted["category"] == "viewport_changed" {
+        return Ok(json!({"result":"definitely-not-sent","diagnostic":pasted["diagnostic"]}));
+    }
     if pasted["result"] != "accepted" {
         if may_have_written && pasted["result"] == "uncertain" {
             return Ok(enter_not_sent(

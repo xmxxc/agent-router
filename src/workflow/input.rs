@@ -352,7 +352,7 @@ impl<'a> Request<'a> {
         );
 
         let staged_proof = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let (mut next, index, text, generation, earlier_reminders) = {
+        let (mut next, index, text, generation, earlier_reminders, completion) = {
             let inbox = messages::Inbox::open(&state)?;
             let generation = authorized_generation(&state, scope, token.as_deref(), operation)?;
             super::workstation::recheck_row(&state, &current, &generation)?;
@@ -362,17 +362,18 @@ impl<'a> Request<'a> {
             );
             let history =
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
-            if let Some(old) = draft_nudge {
+            let completion = if let Some(old) = draft_nudge {
+                let completion = recovery::original_completion(&current, scope, &history)
+                    .with_context(|| format!("{} (requires one processed original completion)", recovery::PENDING_INPUT))?;
                 ensure!(
-                    history.iter().any(|message| message["type"] == "done"
-                        && message["dispatch"] == current["dispatch"]
-                        && message["attempt"] == current["attempt"] && message["round"] == current["round"]
-                        && message["report"] == current["report"])
-                        && !recovery::history_conflicts(old, &history)?,
-                    "{} (missing current done receipt or conflicting nudge receipt)",
+                    !recovery::history_conflicts(old, &history)?,
+                    "{} (conflicting nudge receipt)",
                     recovery::PENDING_INPUT
                 );
-            }
+                Some(completion.to_owned())
+            } else {
+                None
+            };
             let earlier_reminders = if operation == "nudge" {
                 history
                     .iter()
@@ -478,7 +479,7 @@ impl<'a> Request<'a> {
                 )?;
             }
             save(&state, &path, &next)?;
-            (next, index, text, generation, earlier_reminders)
+            (next, index, text, generation, earlier_reminders, completion)
         };
 
         let prepare = || -> Result<()> {
@@ -495,7 +496,9 @@ impl<'a> Request<'a> {
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
             if let Some(old) = draft_nudge {
                 ensure!(
-                    !recovery::history_conflicts(old, &history)?,
+                    recovery::original_completion(&current, scope, &history)
+                        .is_some_and(|key| Some(key) == completion.as_deref())
+                        && !recovery::history_conflicts(old, &history)?,
                     recovery::PENDING_INPUT
                 );
             }
@@ -591,7 +594,8 @@ impl<'a> Request<'a> {
         );
         let mut event = next["audit"][index].clone();
         if operation == "continue" && matches!(outcome, "refused" | "definitely-not-sent") {
-            if messages::history(&state, self.dispatch)?
+            if messages::history(&state, self.dispatch)
+                .map_err(|error| settlement_error(error, outcome))?
                 .iter()
                 .any(|m| m["round"] == next["round"] && m["attempt"] == next["attempt"])
             {
