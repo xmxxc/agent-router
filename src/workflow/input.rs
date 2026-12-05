@@ -165,16 +165,9 @@ impl<'a> Request<'a> {
             _ => None,
         };
         let original_unresolved = assignment::input_unresolved(&original);
-        let original_draft = match self.action {
-            Action::Continue { .. } => recovery::draft_nudge(&original),
-            Action::Nudge(_) => None,
-        };
         let initial_replay = replay_index(&original, &self.action, nudge.as_deref(), self.key)?;
         ensure!(
-            !original_unresolved
-                || original_draft.is_some()
-                || initial_replay.is_some()
-                || self.no_send_proof.is_some(),
+            !original_unresolved || initial_replay.is_some() || self.no_send_proof.is_some(),
             recovery::PENDING_INPUT
         );
         let (_scope, _execution) =
@@ -309,15 +302,11 @@ impl<'a> Request<'a> {
             }
             return Ok(input_response(self.dispatch, &event, true));
         }
-        let draft_nudge =
-            original_draft.filter(|event| recovery::draft_nudge(&current) == Some(event));
+        // A done receipt can settle the task while an unresolved input still fences the PTY.
         ensure!(
-            draft_nudge.is_some() || (!original_unresolved && !assignment::input_unresolved(&current)),
+            !original_unresolved && !assignment::input_unresolved(&current),
             recovery::PENDING_INPUT
         );
-        let prior_reminder = draft_nudge
-            .and_then(|event| event["text"].as_str())
-            .map(reminder_prompt);
         ensure!(same_round, "assignment changed while waiting for input");
         ensure!(
             assignment::unresolved_resume(&current).is_none(),
@@ -352,7 +341,7 @@ impl<'a> Request<'a> {
         );
 
         let staged_proof = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let (mut next, index, text, generation, earlier_reminders, completion) = {
+        let (mut next, index, text, generation, earlier_reminders) = {
             let inbox = messages::Inbox::open(&state)?;
             let generation = authorized_generation(&state, scope, token.as_deref(), operation)?;
             super::workstation::recheck_row(&state, &current, &generation)?;
@@ -362,18 +351,6 @@ impl<'a> Request<'a> {
             );
             let history =
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
-            let completion = if let Some(old) = draft_nudge {
-                let completion = recovery::original_completion(&current, scope, &history)
-                    .with_context(|| format!("{} (requires one processed original completion)", recovery::PENDING_INPUT))?;
-                ensure!(
-                    !recovery::history_conflicts(old, &history)?,
-                    "{} (conflicting nudge receipt)",
-                    recovery::PENDING_INPUT
-                );
-                Some(completion.to_owned())
-            } else {
-                None
-            };
             let earlier_reminders = if operation == "nudge" {
                 history
                     .iter()
@@ -393,9 +370,6 @@ impl<'a> Request<'a> {
             let mut event = json!({"id":format!("i-{}", Uuid::new_v4().simple()),
                 "operation":operation, "result":"pending", "ownerGeneration":generation,
                 "fromRound":current["round"], "fromAttempt":current["attempt"]});
-            if let Some(old) = draft_nudge {
-                event["recoversDraft"] = old["id"].clone();
-            }
             let text = match self.action {
                 Action::Continue { task, report } => {
                     ensure!(
@@ -479,7 +453,7 @@ impl<'a> Request<'a> {
                 )?;
             }
             save(&state, &path, &next)?;
-            (next, index, text, generation, earlier_reminders, completion)
+            (next, index, text, generation, earlier_reminders)
         };
 
         let prepare = || -> Result<()> {
@@ -494,14 +468,6 @@ impl<'a> Request<'a> {
             );
             let history =
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
-            if let Some(old) = draft_nudge {
-                ensure!(
-                    recovery::original_completion(&current, scope, &history)
-                        .is_some_and(|key| Some(key) == completion.as_deref())
-                        && !recovery::history_conflicts(old, &history)?,
-                    recovery::PENDING_INPUT
-                );
-            }
             let mut projected = current.clone();
             projected["worker"] = worker.clone();
             view::project(&mut projected, &history, Some(true), false)?;
@@ -539,7 +505,6 @@ impl<'a> Request<'a> {
                 operation,
                 text: &text,
                 earlier_reminders,
-                prior_reminder: prior_reminder.as_deref(),
             },
             &mut prepare,
             &check_write,
@@ -670,7 +635,6 @@ struct BundledSend<'a> {
     operation: &'a str,
     text: &'a str,
     earlier_reminders: usize,
-    prior_reminder: Option<&'a str>,
 }
 
 fn submit_bundled(
@@ -679,14 +643,7 @@ fn submit_bundled(
     check_write: &dyn Fn() -> Result<()>,
 ) -> (Result<Value>, bool) {
     if send.operation == "continue" {
-        backend::submit_bundled_continue(
-            send.state,
-            send.row,
-            send.text,
-            send.prior_reminder,
-            prepare,
-            check_write,
-        )
+        backend::submit_bundled_continue(send.state, send.row, send.text, prepare, check_write)
     } else {
         backend::submit_bundled_nudge(
             send.state,

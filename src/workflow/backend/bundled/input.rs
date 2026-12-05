@@ -1,9 +1,6 @@
 //! Ordinary Codex input on the current PTY and input sequence.
 use super::{close_blocks_callback, registered_ticket};
-use crate::{
-    bundled::InputSession,
-    workflow::{controller::ControllerError, runtime_fault::DraftHistory},
-};
+use crate::{bundled::InputSession, workflow::controller::ControllerError};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, thread::sleep, time::Duration};
@@ -27,21 +24,19 @@ struct Composer {
     sequence: u64,
     dimensions: (u64, u64),
     viewport: Value,
-    guarded_paste: bool,
 }
 
 #[derive(Clone, Copy)]
-enum Submission<'a> {
+enum Submission {
     Reply,
     Nudge { earlier_reminders: usize },
-    Continue { prior_reminder: Option<&'a str> },
+    Continue,
 }
 
 struct Entry<'a> {
     operation: &'static str,
     text: &'a str,
     reply: bool,
-    check_recovery: &'a dyn Fn(&str) -> Result<()>,
 }
 
 impl Entry<'_> {
@@ -106,7 +101,6 @@ fn observe(session: &InputSession) -> Result<Composer> {
         sequence,
         dimensions,
         viewport: viewport.clone(),
-        guarded_paste: answer["data"]["guardedPaste"] == true,
     })
 }
 
@@ -411,12 +405,7 @@ fn send_enter(
             check_write()?;
             observe(session)
         },
-        |draft| {
-            send_enter_once(session, draft, &|| {
-                (entry.check_recovery)(&draft.visible)?;
-                check_write()
-            })
-        },
+        |draft| send_enter_once(session, draft, check_write),
     )
 }
 
@@ -568,20 +557,17 @@ pub(in crate::workflow) fn submit_continue(
     state: &Path,
     row: &Value,
     text: &str,
-    prior_reminder: Option<&str>,
     prepare: impl FnMut() -> Result<()>,
     check_write: impl Fn() -> Result<()>,
 ) -> (Result<Value>, bool) {
-    submit_worker_input(
-        state, row, text, Submission::Continue { prior_reminder }, prepare, check_write,
-    )
+    submit_worker_input(state, row, text, Submission::Continue, prepare, check_write)
 }
 
 fn submit_worker_input(
     state: &Path,
     row: &Value,
     text: &str,
-    submission: Submission<'_>,
+    submission: Submission,
     mut prepare: impl FnMut() -> Result<()>,
     check_write: impl Fn() -> Result<()>,
 ) -> (Result<Value>, bool) {
@@ -615,7 +601,7 @@ fn submit(
     state: &Path,
     row: &Value,
     text: &str,
-    submission: Submission<'_>,
+    submission: Submission,
     begin: &mut impl FnMut(bool) -> Result<()>,
     check_write: impl Fn() -> Result<()>,
     mark_possible_write: impl FnOnce(),
@@ -623,7 +609,7 @@ fn submit(
     let operation = match submission {
         Submission::Reply => "reply",
         Submission::Nudge { .. } => "nudge",
-        Submission::Continue { .. } => "continue",
+        Submission::Continue => "continue",
     };
     ensure!(
         row["host"] == "codex",
@@ -640,40 +626,19 @@ fn submit(
         !close_blocks_callback(state, row)?,
         "bundled {operation} requires the registered current writable execution"
     );
-    let recovery = match submission {
-        Submission::Continue { prior_reminder: Some(reminder) } => {
-            Some(DraftHistory::read(state, row, ticket, reminder)
-                .context("could not verify the pending nudge before continue")?)
-        }
-        _ => None,
-    };
-    let check_recovery = |visible: &str| {
-        if let Some(proof) = &recovery {
-            proof.recheck(row)?;
-            ensure!(
-                history(visible).is_some_and(|rows| proof.matches_viewport(&rows)),
-                "the visible Codex history does not match the original rollout"
-            );
-        }
-        Ok(())
-    };
     let session = InputSession::open(state, ticket, &create["identity"])?;
     let before = observe(&session)?;
-    ensure!(recovery.is_none() || before.guarded_paste,
-        "could not verify the pending nudge: the runtime lacks guarded paste");
     ensure!(
         matches!(before.composer, ReplyBox::Empty)
             && !reply_input_paused(&before.visible, &before.visible),
         "Codex does not show a verified empty writable composer"
     );
     let baseline = history(&before.visible).context("Codex has no stable visible transcript")?;
-    check_recovery(&before.visible).context("could not verify the pending nudge before continue")?;
     let reply = matches!(submission, Submission::Reply);
     let entry = Entry {
         operation,
         text,
         reply,
-        check_recovery: &check_recovery,
     };
     ensure!(
         reply || !baseline.is_empty(),
@@ -706,11 +671,7 @@ fn submit(
         }
     };
     let paste = format!("\x1b[200~{text}\x1b[201~");
-    let viewport = recovery.as_ref().map(|_| &ready.viewport);
-    let (pasted, may_have_written) = session.input(ready.sequence, &paste, viewport, || {
-        check_recovery(&ready.visible)?;
-        check_write()
-    });
+    let (pasted, may_have_written) = session.input(ready.sequence, &paste, None, &check_write);
     if may_have_written {
         mark_possible_write();
     }
@@ -721,11 +682,6 @@ fn submit(
             return Ok(json!({"result":"definitely-not-sent","diagnostic":format!("{error:#}")}));
         }
     };
-    // The authenticated guard refused the first paste before writing any
-    // bytes. Only the first input frame can establish a no-send recovery.
-    if !may_have_written && pasted["category"] == "viewport_changed" {
-        return Ok(json!({"result":"definitely-not-sent","diagnostic":pasted["diagnostic"]}));
-    }
     if pasted["result"] != "accepted" {
         if may_have_written && pasted["result"] == "uncertain" {
             return Ok(enter_not_sent(
@@ -864,7 +820,6 @@ mod tests {
             sequence: 7,
             dimensions: (64, 22),
             viewport: json!({"output":output,"resize":1}),
-            guarded_paste: true,
         }
     }
 
@@ -874,7 +829,6 @@ mod tests {
             operation: "continue",
             text: "alpha beta",
             reply: false,
-            check_recovery: &|_| Ok(()),
         };
         for (fresh, success) in [("alpha beta", true), ("alphabeta", false)] {
             let mut revisions = Vec::new();

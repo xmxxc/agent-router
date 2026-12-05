@@ -1,52 +1,10 @@
-use super::{controller, messages, record_scope, Result, NO_SEND_RECOVERY};
+use super::{controller, messages, Result, NO_SEND_RECOVERY};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub(super) const PENDING_INPUT: &str =
     "input is pending or uncertain; verify the prior input before retrying";
-
-pub(super) fn draft_nudge(row: &Value) -> Option<&Value> {
-    let mut claims = super::assignment::unresolved_inputs(row);
-    let event = claims.next()?;
-    (claims.next().is_none()
-        && event["operation"] == "nudge"
-        && event["result"] == "uncertain"
-        && event["inputResult"] == super::backend::BUNDLED_ENTER_NOT_SENT
-        && event["id"].is_string()
-        && event["round"] == row["round"]
-        && event["attempt"] == row["attempt"]
-        && event["round"] == event["fromRound"]
-        && event["attempt"] == event["fromAttempt"]
-        && event["message"].is_null()
-        && event["inputEvidence"].is_null()
-        && event["text"].as_str().is_some_and(|text| !text.is_empty()))
-    .then_some(event)
-}
-
-pub(super) fn original_completion<'a>(
-    row: &Value,
-    scope: &str,
-    history: &'a [Value],
-) -> Option<&'a str> {
-    // Count every record that could project this round as completed, even
-    // when a second completion is still unprocessed or has the wrong scope.
-    let mut candidates = history.iter().filter(|message| {
-        message["type"] == "done"
-            && message["dispatch"] == row["dispatch"]
-            && message["attempt"] == row["attempt"]
-            && message["round"] == row["round"]
-            && message["report"] == row["report"]
-    });
-    let done = candidates.next()?;
-    if candidates.next().is_some()
-        || done["state"] != "processed"
-        || record_scope(done) != Some(scope)
-    {
-        return None;
-    }
-    done["messageId"].as_str().filter(|key| !key.is_empty())
-}
 
 const RESTORED_FIELDS: [&str; 8] = [
     "round",

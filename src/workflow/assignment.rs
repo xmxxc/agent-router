@@ -524,7 +524,7 @@ pub(super) fn input_unresolved(row: &Value) -> bool {
     })
 }
 
-pub(super) fn unresolved_inputs(row: &Value) -> impl Iterator<Item = &Value> {
+fn unresolved_inputs(row: &Value) -> impl Iterator<Item = &Value> {
     row["audit"].as_array().into_iter().flatten().filter(|event| {
         matches!(event["operation"].as_str(), Some("continue" | "nudge"))
             && matches!(event["result"].as_str(), Some("pending" | "uncertain"))
@@ -532,6 +532,7 @@ pub(super) fn unresolved_inputs(row: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
+// Recognize recovery audits already accepted by earlier builds.
 fn recovered_draft(row: &Value, event: &Value) -> bool {
     event["operation"] == "nudge"
         && event["inputResult"] == "enter-not-sent"

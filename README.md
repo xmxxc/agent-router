@@ -198,7 +198,9 @@ bundled Codex 提醒或续派若能证实首帧未向终端写入字节、账本
 
 bundled Codex 的 `continue`、`nudge` 和 `reply` 若可能已粘贴、且能确认本次 Enter 未写入终端，会报告 `enter-not-sent`。`status --dispatch ID` 在续派或提醒的 `audit[].inputResult`、或回复的 `messages[].category` 中显示该结果。续派和提醒的 `draftResult: "may-remain"` 表示输入框可能仍有草稿。若 Enter 可能已写入、但提交无法确认，命令报告 `uncertain`。
 
-当前轮只有一条完成回报且 ACK 已标记为 `processed`，并且仅剩一条确认 Enter 未发送的提醒时，`continue` 可以恢复输入。WFC 核对运行中的 Codex 仍持有原对话日志、日志中没有该提醒、输入框为空，并逐行核对可见历史和最新回复。画面至少须包含两条不同的完整消息，且最新回复至少有 32 个字符，文本布局须可核验。运行中的 bundled 内核还须支持粘贴前的画面保护。若输入框仍有草稿，需在原会话中自行处理后再试。成功后，新审计的 `recoversDraft` 指向原提醒审计，原回报和 ACK 保持可查。若新指令在粘贴后仍无法确认，后续输入继续受阻。
+旧提醒仍待核时，即使本轮的完成回报已标记为 `processed`，`continue` 也会停在写入前。两个 Codex 线程可以显示相同的历史和空输入框，原日志仍打开也无法确认当前输入框属于哪个线程。人工核对时，从 `wfc status --dispatch ID` 找到原轮次、回报、ACK 和提醒审计。如果能独立确认原会话 ID，再查看该会话的实际对话和草稿。若为 `enter-not-sent`，核对并处理可能残留的草稿。若为 `uncertain`，先确认原提醒是否已提交，并保留核对证据。手动清空草稿后，WFC 仍保留原输入为待核。
+
+需要推进下一项任务时，可按现有流程用 `wfc dispatch` 新建派工，使用新任务和新报告路径，并在任务简报中引用原派工号、回报和人工核对结果。原派工及其报告、ACK 和输入审计仍可查询。以前已接受的续派继续用原参数取回原回执，审计中的 `recoversDraft` 保留其关联的原提醒。
 
 旧同文或旧拒收从滚动历史重现时，画面可能和一次实际新输入相同。此时命令会保留待核，`wfc status --dispatch ID` 的 `audit` 可以查看原轮次及诊断，重试不会再发键。若续派的 worker 已用该轮的 `--callback-ref` 成功发问或回报，可以用原 `continue` 参数重取同一输入的回执。
 

@@ -9,8 +9,8 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
-    let fixture = Fixture(std::env::temp_dir().join(format!("wfc-draft-recovery-{}", Uuid::new_v4())));
+fn completed_assignment_keeps_uncertain_inputs_fenced_and_replays_accepted_r4_receipts() -> Result<()> {
+    let fixture = Fixture(std::env::temp_dir().join(format!("wfc-input-fence-{}", Uuid::new_v4())));
     let state = &fixture.0;
     let dir = state.join("dispatches");
     fs::create_dir_all(&dir)?;
@@ -24,7 +24,7 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
     fs::write(&next_task, "second task\n")?;
     let ticket = json!({"version":2,"unit":dispatch,"attempt":attempt,"generation":"fixture"});
     let nudge = json!({"id":"i-paste","operation":"nudge","result":"uncertain",
-        "inputResult":"enter-not-sent","round":1,"attempt":attempt,"fromRound":1,
+        "inputResult":"enter-not-sent","draftResult":"may-remain","round":1,"attempt":attempt,"fromRound":1,
         "fromAttempt":attempt,"text":"ordinary reminder","requestKey":"original"});
     let done = json!({"dispatch":dispatch,"round":1,"attempt":attempt,"type":"done",
         "id":17,"messageId":"m-original-done","state":"processed","statusVersion":3,"report":report,
@@ -39,100 +39,46 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
         OsString::from(dispatch), OsString::from("--task"), next_task.into_os_string(),
         OsString::from("--report"), next_report.into_os_string(),
     ];
-    for (field, value) in [
-        ("inputResult", Value::Null),
-        ("result", json!("pending")),
-        ("fromAttempt", json!("a-old")),
-        ("fromRound", json!(2)),
-        ("message", json!(18)),
-    ] {
+    let original_request =
+        [dispatch, "--text", "ordinary reminder", "--message-id", "original"].map(OsString::from);
+    for input_result in ["enter-not-sent", "uncertain"] {
         let mut blocked = original.clone();
-        blocked["audit"][0][field] = value;
+        blocked["audit"][0]["inputResult"] = json!(input_result);
+        if input_result == "uncertain" {
+            blocked["audit"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("draftResult");
+        }
         save(state, &path, &blocked)?;
-        let error = Request::parse("continue", &args)?.run_in(
-            state.clone(),
-            |_, _| panic!("an unverified old input must stay fenced"),
-            |_, _, _| panic!("an unverified old input must never write"),
-            |_, _| panic!("zero-send token recovery is unrelated"),
-        ).expect_err("continue must reject this prior audit");
-        assert!(error.to_string().contains(recovery::PENDING_INPUT));
-        assert_eq!(super::super::read_record(&path)?, blocked);
+        let before = fs::read(&path)?;
+        for (command, args) in [("continue", &args), ("nudge", &original_request)] {
+            let error = Request::parse(command, args)?
+                .run_in(
+                    state.clone(),
+                    |_, _| panic!("a processed ACK must not let an unresolved input reach the backend"),
+                    |_, _, _| panic!("an unresolved input must not write to the composer"),
+                    |_, _| panic!("zero-send token recovery is unrelated"),
+                )
+                .expect_err("old input must stay fenced");
+            assert!(error.to_string().contains(recovery::PENDING_INPUT));
+            assert_eq!(fs::read(&path)?, before);
+        }
     }
-    let observe = |_: &Path, _: &mut Value| Ok((
-        json!({"state":"running"}),
-        json!({"result":"accepted","alive":true,"owned":true,"ticket":ticket}),
-    ));
-    let mut duplicate = done.clone();
-    duplicate["id"] = json!(18);
-    duplicate["messageId"] = json!("m-second-done");
-    duplicate["request_key"] = json!("second-done");
-    duplicate["state"] = json!("unsent");
-    duplicate["statusVersion"] = json!(1);
-    let mut unprocessed = done.clone();
-    unprocessed["state"] = json!("received");
-    let mut wrong_scope = done.clone();
-    wrong_scope["scope"] = json!("other-scope");
-    let mut wrong_round = done.clone();
-    wrong_round["round"] = json!(2);
-    let mut wrong_attempt = done.clone();
-    wrong_attempt["attempt"] = json!("a-previous");
-    for messages in [
-        json!([done, duplicate]), json!([unprocessed]), json!([wrong_scope]),
-        json!([wrong_round]), json!([wrong_attempt]),
-    ] {
-        let mut blocked = original.clone();
-        blocked["messages"] = messages;
-        save(state, &path, &blocked)?;
-        let error = Request::parse("continue", &args)?.run_in(
-            state.clone(),
-            observe,
-            |_, _, _| panic!("an ambiguous or unprocessed completion must prevent staging"),
-            |_, _| panic!("zero-send token recovery is unrelated"),
-        ).expect_err("draft recovery must require the original processed completion");
-        assert!(error.to_string().contains("requires one processed original completion"));
-        assert_eq!(super::super::read_record(&path)?, blocked);
-    }
-    save(state, &path, &original)?;
-    let ambiguous_before_write = Request::parse("continue", &args)?.run_in(
-        state.clone(),
-        observe,
-        |_, prepare, _| {
-            let refusal = (|| -> Result<()> {
-                {
-                    let _inbox = messages::Inbox::open(state)?;
-                    write_json(&state.join("messages.json"), &json!([duplicate]), None)?;
-                }
-                prepare()
-            })().expect_err("a second completion seen under the inbox lock must prevent input");
-            assert!(refusal.to_string().contains(recovery::PENDING_INPUT));
-            (Ok(json!({"result":"definitely-not-sent","diagnostic":refusal.to_string()})), false)
-        },
-        |_, _| panic!("zero-send token recovery is unrelated"),
-    ).expect_err("ambiguous completion must refuse input");
-    assert!(ambiguous_before_write.to_string().contains(recovery::PENDING_INPUT));
-    let mut refused = super::super::read_record(&path)?;
-    assert_eq!(refused["audit"].as_array_mut().unwrap().pop().unwrap()["result"], "definitely-not-sent");
-    assert_eq!(refused, original);
-    fs::remove_file(state.join("messages.json"))?;
-    save(state, &path, &original)?;
-    let failed = Request::parse("continue", &args)?.run_in(
-        state.clone(), observe,
-        |send, _, _| {
-            assert_eq!(send.prior_reminder, Some("[router] Message from the controller: ordinary reminder"));
-            (Ok(json!({"result":"definitely-not-sent","diagnostic":"foreign draft"})), false)
-        },
-        |_, _| panic!("zero-send token recovery is unrelated"),
-    ).expect_err("the original draft claim must survive a new refusal");
-    assert!(failed.to_string().contains("foreign draft"));
-    let mut refused = super::super::read_record(&path)?;
-    assert_eq!(refused["audit"].as_array_mut().unwrap().pop().unwrap()["result"], "definitely-not-sent");
-    assert_eq!(refused, original);
+    let mut ready = original.clone();
+    ready["audit"] = json!([]);
+    save(state, &path, &ready)?;
+    let observe = |_: &Path, _: &mut Value| {
+        Ok((
+            json!({"state":"running"}),
+            json!({"result":"accepted","alive":true,"owned":true,"ticket":ticket}),
+        ))
+    };
     let result = Request::parse("continue", &args)?.run_in(
         state.clone(),
         observe,
         |send, prepare, check_write| {
-            assert_eq!(send.prior_reminder, Some("[router] Message from the controller: ordinary reminder"));
-            // The terminal fixture supplies a verified original thread and empty draft.
+            assert_eq!(send.operation, "continue");
             prepare().unwrap();
             check_write().unwrap();
             (Ok(json!({"result":"accepted","inputEvidence":backend::BUNDLED_APPENDED_USER_ENTRY})), true)
@@ -140,11 +86,13 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
         |_, _| panic!("zero-send token recovery is unrelated"),
     )?;
     assert_eq!(result["round"], 2);
-    let saved = super::super::read_record(&path)?;
-    assert_eq!(saved["audit"][0], nudge);
-    assert_eq!(saved["audit"][2]["recoversDraft"], nudge["id"]);
+    let mut saved = super::super::read_record(&path)?;
     assert_eq!(saved["messages"][0], done);
     assert_eq!(saved["create"], original["create"]);
+    // Recreate an accepted R4 audit around the input receipt just published.
+    saved["audit"][0]["recoversDraft"] = nudge["id"].clone();
+    saved["audit"].as_array_mut().unwrap().insert(0, nudge);
+    save(state, &path, &saved)?;
     assert!(assignment::unresolved_lifecycle(&saved).is_none());
     let replay = Request::parse("continue", &args)?.run_in(
         state.clone(),
@@ -152,10 +100,9 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
         |_, _, _| panic!("the accepted receipt must replay without writing"),
         |_, _| panic!("zero-send token recovery is unrelated"),
     )?;
-    assert_eq!(replay["message"], result["message"]);
-    assert_eq!(replay["duplicate"], true);
-    let original_request =
-        [dispatch, "--text", "ordinary reminder", "--message-id", "original"].map(OsString::from);
+    let mut expected_replay = result;
+    expected_replay["duplicate"] = json!(true);
+    assert_eq!(replay, expected_replay);
     let retry = Request::parse("nudge", &original_request)?.run_in(
         state.clone(),
         |_, _| panic!("retrying the old reminder must stay fenced"),

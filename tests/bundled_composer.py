@@ -117,7 +117,6 @@ def worker(case, argv):
     inputs = []
     deadline = time.monotonic() + 150
     rollout = None
-    wrong_rollout = None
 
     def assistant(message):
         if case == "resume-response-item":
@@ -147,7 +146,6 @@ def worker(case, argv):
         rollout = rollout_path.open("a", buffering=1)
         for i in range(70):
             assistant(f"Prior history item {i:02}")
-        wrong_rollout = sessions / f"rollout-{uuid.uuid4()}.jsonl"
 
     def render():
         cols, rows = os.get_terminal_size(0)
@@ -211,36 +209,10 @@ def worker(case, argv):
                 draft = "foreign text"
                 render()
                 record("foreign-ready", b"ready")
-            if Path("switch-view").exists() and not Path("wrong-view").exists():
-                original_history = history[:]
-                history[:] = [f"• Other thread item {i:02}" for i in range(70)] + [
-                    "", "• A different project", f"  {SHARED_RESPONSE_LINE}", "  Different result.", "",
-                ]
+            if Path("clear-draft").exists() and not Path("draft-cleared").exists():
                 draft = ""
                 render()
-                record("wrong-view", b"ready")
-            if Path("show-stale-view").exists() and not Path("stale-view").exists():
-                history[:] = original_history[:-2] + [""]
-                render()
-                record("stale-view", b"ready")
-            if Path("show-newest-view").exists() and not Path("newest-view").exists():
-                history[:] = original_history[:-4] + ["• Different newest response", ""]
-                render()
-                record("newest-view", b"ready")
-            if Path("switch-thread").exists() and not Path("wrong-thread").exists():
-                rollout.close()
-                opening = rollout_path.read_text().splitlines()[:2]
-                meta = json.loads(opening[0])
-                meta["payload"]["id"] = wrong_rollout.stem.removeprefix("rollout-")
-                wrong_rollout.write_text(json.dumps(meta) + "\n" + opening[1] + "\n")
-                rollout = wrong_rollout.open("a", buffering=1)
-                history[:] = original_history
-                render()
-                record("wrong-thread", b"ready")
-            if Path("restore-thread").exists() and not Path("thread-restored").exists():
-                rollout.close()
-                rollout = rollout_path.open("a", buffering=1)
-                record("thread-restored", b"ready")
+                record("draft-cleared", b"ready")
         size = os.get_terminal_size(0)
         if size != painted:
             if case == "restore-reflow" and submitted and size.columns == 64:
@@ -546,84 +518,38 @@ def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, 
     task.write_text("next isolated task\n")
     follow = ("continue", dispatch, "--task", task, "--report", root / "next-report.md")
 
-    def blocked(reason):
+    before = status()
+    assert before["state"] == "done"
+    assert before["audit"][-1] == prior
+    report = Path(done["report"])
+    report_content = report.read_bytes()
+
+    def blocked():
         error = cli(*follow, code=1)
-        assert reason in error, error
+        assert "input is pending or uncertain" in error, error
         row = status()
-        assert [event for event in row["audit"] if event["id"] == prior["id"]] == [prior]
+        assert row["audit"] == before["audit"] and row["rounds"] == before["rounds"]
+        assert row["dispatch"] == dispatch and row["backendHandle"] == ticket
         assert row["attempt"] == attempt and row["messages"] == [done]
+        assert report.read_bytes() == report_content
         assert read()["last_input"] == sequence
 
+    blocked()
     if submitted:
-        blocked("input is pending or uncertain")
         assert json.loads(entered_file.read_text()) == [REMINDER_PREFIX + reminder_text]
         return
-    if baseline:
-        (root / "switch-view").touch()
-        wait_for((root / "wrong-view").exists)
-        (root / "switch-thread").touch()
-        wait_for((root / "wrong-thread").exists)
-        (root / "restore-thread").touch()
-        wait_for((root / "thread-restored").exists)
-        wait_for(lambda: RESUMED_RESPONSE in read()["data"]["text"] and reminder_text not in read()["data"]["text"])
-        blocked("input is pending or uncertain")
-        return
-    occupied = "does not show a verified empty writable composer"
-    blocked(occupied)
     (root / "foreign-draft").touch()
     wait_for((root / "foreign-ready").exists)
     wait_for(lambda: "foreign text" in read()["data"]["text"])
-    blocked(occupied)
+    blocked()
     assert "foreign text" in read()["data"]["text"]
-    (root / "switch-view").touch()
-    wait_for((root / "wrong-view").exists)
-    wait_for(lambda: "Other thread item" in read()["data"]["text"])
-    blocked("the visible Codex history does not match the original rollout")
-    (root / "show-stale-view").touch()
-    wait_for((root / "stale-view").exists)
-    wait_for(lambda: RESUMED_RESPONSE in read()["data"]["text"] and RESPONSE_END not in read()["data"]["text"])
-    blocked("the visible Codex history does not match the original rollout")
-    (root / "show-newest-view").touch()
-    wait_for((root / "newest-view").exists)
-    wait_for(lambda: "Different newest response" in read()["data"]["text"])
-    blocked("the visible Codex history does not match the original rollout")
-    (root / "switch-thread").touch()
-    wait_for((root / "wrong-thread").exists)
-    blocked("could not verify the original live Codex rollout")
-    (root / "restore-thread").touch()
-    wait_for((root / "thread-restored").exists)
-    rollout = root / "home" / "codex" / "sessions" / f'rollout-{(root / "session").read_text()}.jsonl'
-    history_size = rollout.stat().st_size
-    for stale, reason in [
-        (b'{"type":', "Codex rollout has an incomplete or unreadable record"),
-        ((json.dumps({"type": "event_msg", "payload": {
-            "type": "user_message", "message": REMINDER_PREFIX + reminder_text}}) + "\n").encode(),
-         "the nudge already occurs in the original Codex rollout"),
-    ]:
-        with rollout.open("ab") as history:
-            history.write(stale)
-        blocked(reason)
-        with rollout.open("r+b") as history:
-            history.truncate(history_size)
-
-    with ThreadPoolExecutor(max_workers=2) as clients:
-        answers = list(clients.map(lambda _: cli(*follow), range(2)))
-    result, = [answer for answer in answers if not answer.get("duplicate")]
-    replay, = [answer for answer in answers if answer.get("duplicate")]
-    assert replay == {**result, "duplicate": True}
-    assert result["round"] == 2 and result["attempt"] != attempt
-    assert cli(*follow) == {**result, "duplicate": True}
-    assert "input is pending or uncertain" in cli(*nudge, code=1)
-    row = status()
-    assert row["dispatch"] == dispatch and row["backendHandle"] == ticket
-    assert row["messages"][0] == done
-    assert [event for event in row["audit"] if event["id"] == prior["id"]] == [prior]
-    assert row["audit"][-1]["recoversDraft"] == prior["id"]
-    entered, = json.loads(entered_file.read_text())
-    assert str(task) in entered and result["attempt"] in entered
-    assert read()["last_input"] == 3
-    recorded = [json.loads(line)["payload"].get("message") for line in rollout.read_text().splitlines()]
-    assert recorded.count(entered) == 1 and REMINDER_PREFIX + reminder_text not in recorded
+    # The original rollout stays append-open with matching visible history.
+    # Even an empty composer cannot bind the active TUI thread to that rollout.
+    (root / "clear-draft").touch()
+    wait_for((root / "draft-cleared").exists)
+    wait_for(lambda: any(line.rstrip() == "›" for line in read()["data"]["text"].splitlines()))
+    blocked()
+    assert not entered_file.exists()
 
 
 def ready(snapshot, case, initial_rows):
