@@ -14,6 +14,8 @@ pub(super) fn draft_nudge(row: &Value) -> Option<&Value> {
         && event["result"] == "uncertain"
         && event["inputResult"] == super::backend::BUNDLED_ENTER_NOT_SENT
         && event["id"].is_string()
+        && event["round"] == row["round"]
+        && event["attempt"] == row["attempt"]
         && event["round"] == event["fromRound"]
         && event["attempt"] == event["fromAttempt"]
         && event["message"].is_null()

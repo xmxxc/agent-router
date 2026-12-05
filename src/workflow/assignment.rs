@@ -519,15 +519,15 @@ fn attempt_lock_file(state: &Path, row: &Value) -> Result<File> {
 }
 
 pub(super) fn input_unresolved(row: &Value) -> bool {
-    unresolved_inputs(row).next().is_some()
+    unresolved_inputs(row).any(|event| {
+        event["round"] == row["round"] && event["attempt"] == row["attempt"]
+    })
 }
 
 pub(super) fn unresolved_inputs(row: &Value) -> impl Iterator<Item = &Value> {
     row["audit"].as_array().into_iter().flatten().filter(|event| {
         matches!(event["operation"].as_str(), Some("continue" | "nudge"))
             && matches!(event["result"].as_str(), Some("pending" | "uncertain"))
-            && event["round"] == row["round"]
-            && event["attempt"] == row["attempt"]
             && !recovered_draft(row, event)
     })
 }

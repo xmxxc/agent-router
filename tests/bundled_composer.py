@@ -38,7 +38,7 @@ PREFLIGHT_ERRORS = {
 CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced-after-read")
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
 RECOVERY_CASES = ("resume-recovery", "resume-unknown")
-RESUMED_RESPONSE = "Resumed turn advanced after paste"
+RESUMED_RESPONSE = "Resumed turn advanced after paste. All checks passed."
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
          *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width", *RECOVERY_CASES)
@@ -197,7 +197,9 @@ def worker(case, argv):
                 record("foreign-ready", b"ready")
             if Path("switch-view").exists() and not Path("wrong-view").exists():
                 original_history = history[:]
-                history[:] = [f"• Other thread item {i:02}" for i in range(70)] + [""]
+                history[:] = [f"• Other thread item {i:02}" for i in range(70)] + [
+                    "", "• All checks passed.", "",
+                ]
                 draft = ""
                 render()
                 record("wrong-view", b"ready")
@@ -302,7 +304,7 @@ def wait_for(check):
     raise AssertionError("fixture did not become ready")
 
 
-def exercise(binary, root, case):
+def exercise(binary, root, case, baseline=False):
     state = root / "state"
     home = root / "home"
     home.mkdir()
@@ -381,7 +383,7 @@ def exercise(binary, root, case):
             assert first not in before["data"]["text"] and top.startswith("  ")
         (root / "start").touch()
         if case in RECOVERY_CASES:
-            exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status)
+            exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, baseline)
             print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
             return
         if case in (*CONTINUES, *REPLIES):
@@ -487,7 +489,7 @@ def exercise(binary, root, case):
     print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
 
 
-def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status):
+def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, baseline):
     reminder_text = "check resumed task"
     nudge = ("nudge", dispatch, "--text", reminder_text, "--message-id", "resumed-nudge")
     failure = cli(*nudge, code=1)
@@ -498,7 +500,8 @@ def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status):
         assert "uncertain" in failure and prior["inputResult"] == "uncertain", failure
     else:
         assert "enter-not-sent" in failure and prior["inputResult"] == "enter-not-sent", failure
-        assert prior["draftResult"] == "may-remain"
+        if not baseline:
+            assert prior["draftResult"] == "may-remain"
         assert "Codex input sequence or viewport history could not be verified before nudge Enter" in failure
         assert RESUMED_RESPONSE in read()["data"]["text"]
     sequence = 2 if submitted else 1
@@ -532,6 +535,16 @@ def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status):
         blocked("input is pending or uncertain")
         assert json.loads(entered_file.read_text()) == [REMINDER_PREFIX + reminder_text]
         return
+    if baseline:
+        (root / "switch-view").touch()
+        wait_for((root / "wrong-view").exists)
+        (root / "switch-thread").touch()
+        wait_for((root / "wrong-thread").exists)
+        (root / "restore-thread").touch()
+        wait_for((root / "thread-restored").exists)
+        wait_for(lambda: RESUMED_RESPONSE in read()["data"]["text"] and reminder_text not in read()["data"]["text"])
+        blocked("input is pending or uncertain")
+        return
     occupied = "does not show a verified empty writable composer"
     blocked(occupied)
     (root / "foreign-draft").touch()
@@ -541,6 +554,7 @@ def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status):
     assert "foreign text" in read()["data"]["text"]
     (root / "switch-view").touch()
     wait_for((root / "wrong-view").exists)
+    wait_for(lambda: "Other thread item" in read()["data"]["text"])
     blocked("the visible Codex history does not match the original rollout")
     (root / "switch-thread").touch()
     wait_for((root / "wrong-thread").exists)
@@ -664,10 +678,12 @@ if __name__ == "__main__":
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
         for case in sys.argv[2:] or ("viewport-guard", *CASES):
-            if case not in (*CASES, "viewport-guard"):
+            if case not in (*CASES, "viewport-guard", "resume-recovery-base"):
                 raise SystemExit(f"unknown bundled composer fixture case {case!r}")
             with tempfile.TemporaryDirectory(prefix="wfc-composer-") as directory:
                 if case == "viewport-guard":
                     exercise_viewport_guard(binary, Path(directory).resolve())
+                elif case == "resume-recovery-base":
+                    exercise(binary, Path(directory).resolve(), "resume-recovery", baseline=True)
                 else:
                     exercise(binary, Path(directory).resolve(), case)

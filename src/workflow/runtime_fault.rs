@@ -590,12 +590,17 @@ impl DraftHistory {
     pub(super) fn matches_viewport(&self, rows: &[&str]) -> bool {
         // A retained rollout descriptor alone does not prove which
         // conversation the composer is showing after an in-app switch.
-        rows.iter().rev().filter_map(|row| {
-            row.strip_prefix("• ").or_else(|| row.strip_prefix("  "))
-        }).filter(|row| !row.trim().is_empty()).take(8).any(|row| {
-            let row = row.trim();
-            row.chars().take(12).count() == 12 && self.latest_response.lines().any(|text| text.contains(row))
-        })
+        rows.iter()
+            .rev()
+            .filter(|row| !row.is_empty())
+            .take(8)
+            .filter_map(|row| row.strip_prefix("• ").or_else(|| row.strip_prefix("  ")))
+            .any(|row| {
+                let row = row.trim();
+                // Short acknowledgments can be shared by unrelated threads.
+                row.chars().take(32).count() == 32
+                    && self.latest_response.lines().any(|text| text.contains(row))
+            })
     }
 }
 
