@@ -1,16 +1,16 @@
 name: Windows product candidate
 on:
   push:
-    branches: [ci/qqbot-followup-windows-r3]
+    branches: [ci/qqbot-followup-windows-r5]
 
 permissions:
   contents: read
 
 env:
   # Keep the product identity independent of the workflow-only branch commit.
-  PRODUCT_SOURCE_SHA: 34dfbca12925435d8968d7abdce8b070f7ef81a0
-  PRODUCT_SOURCE_TREE: 6d45a53a8eba8a2c0a0cd92a1fc7f9bd6a6e1285
-  WFC_BUILD_ID: 34dfbca12925435d8968d7abdce8b070f7ef81a0
+  PRODUCT_SOURCE_SHA: ea264aad2b04e1a13ef3a9ccf0abec8bed6d761a
+  PRODUCT_SOURCE_TREE: 51b8e9df5e68932526a3dda8f3e02fffe2c6aac7
+  WFC_BUILD_ID: ea264aad2b04e1a13ef3a9ccf0abec8bed6d761a
   NATIVE_INPUT_SHA: dbae2c45e4ce46d528ec276de743f6d20dd1b51f
   CARGO_BUILD_JOBS: '2'
   PYTHONUTF8: '1'
