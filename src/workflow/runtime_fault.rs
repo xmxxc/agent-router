@@ -2,12 +2,13 @@
 mod rollout;
 
 use super::{assignment, backend, codex_rollout, messages::body_hash, valid_id};
+use anyhow::{ensure, Context, Result};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::Read,
+    io::{BufRead, BufReader, Read, Seek},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -54,14 +55,18 @@ pub(super) enum ReadMode {
 }
 
 struct Rollout {
+    owned: OwnedRollout,
+    slice: rollout::Slice,
+}
+
+struct OwnedRollout {
     file: File,
     stamp: FileStamp,
     fd: PathBuf,
     session: Uuid,
-    slice: rollout::Slice,
 }
 
-impl Rollout {
+impl OwnedRollout {
     fn current(&self) -> bool {
         self.file
             .metadata()
@@ -200,18 +205,18 @@ impl Observation {
         *ticket == self.ticket
             && crate::bundled::runtime_binding(state, ticket)
                 .is_ok_and(|binding| binding.as_ref() == Some(&self.binding))
-            && self.rollout.as_ref().is_none_or(Rollout::current)
+            && self.rollout.as_ref().is_none_or(|rollout| rollout.owned.current())
     }
 
     pub fn activity(&self) -> Option<Value> {
         let rollout = self.rollout.as_ref()?;
         let activity = rollout.slice.activity()?;
-        Some(turn_evidence(rollout.session, &activity.id, activity.point))
+        Some(turn_evidence(rollout.owned.session, &activity.id, activity.point))
     }
 
     pub fn save_cursor(&self, state: &Path) -> anyhow::Result<()> {
         if let Some(rollout) = &self.rollout {
-            rollout.slice.save(state, &self.binding, &rollout.file)?;
+            rollout.slice.save(state, &self.binding, &rollout.owned.file)?;
         }
         Ok(())
     }
@@ -245,7 +250,7 @@ impl Observation {
         let bound = self.rollout.as_ref().and_then(|rollout| {
             let turn = rollout.slice.turn()?;
             (turn.started > self.started_us && turn.latest.at >= started_us)
-                .then_some((rollout.session, turn))
+                .then_some((rollout.owned.session, turn))
         });
         if let Some((session, turn)) = bound {
             if let TurnEvent::Error {
@@ -408,9 +413,34 @@ fn owned_rollout(
     started_us: u64,
     mode: ReadMode,
 ) -> Option<Rollout> {
+    let mut owned = find_owned_rollout(row, binding, false)?;
+    let dispatch = row["dispatch"].as_str().filter(|id| valid_id(id))?;
+    let identity = body_hash(
+        &json!([
+            dispatch, row["round"], row["attempt"], started_us,
+            ticket["generation"], owned.session.to_string(), owned.stamp.0, owned.stamp.1
+        ])
+        .to_string(),
+    );
+    let slice = rollout::Slice::read(
+        state.join(format!("runtime-rollout-{dispatch}.json")),
+        identity,
+        binding,
+        &mut owned.file,
+        owned.stamp.2,
+        started_us,
+        mode,
+    )?;
+    owned.current().then_some(Rollout { owned, slice })
+}
+
+fn find_owned_rollout(
+    row: &Value,
+    binding: &crate::bundled::RuntimeBinding,
+    recovery: bool,
+) -> Option<OwnedRollout> {
     let grant = super::workstation::on_row(row).ok()?;
     let pid = binding.rollout_pid(grant.is_some())?;
-    let dispatch = row["dispatch"].as_str().filter(|id| valid_id(id))?;
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let home = Path::new(row["codexHome"].as_str()?);
     if !home.is_absolute() {
@@ -452,7 +482,13 @@ fn owned_rollout(
         let Some(session) = codex_rollout::id(&path) else {
             continue;
         };
-        if known.is_some_and(|id| id != session) || !writable_fd(&proc, &entry.file_name()) {
+        if !writable_fd(&proc, &entry.file_name()) {
+            continue;
+        }
+        if known.is_some_and(|id| id != session) {
+            if recovery {
+                return None;
+            }
             continue;
         }
         // Pin the descriptor's inode before opening for reading. O_PATH cannot
@@ -462,6 +498,9 @@ fn owned_rollout(
             .custom_flags(libc::O_PATH)
             .open(&fd)
         else {
+            if recovery {
+                return None;
+            }
             continue;
         };
         let meta = pinned.metadata().ok()?;
@@ -477,25 +516,29 @@ fn owned_rollout(
             || fs::read_link(&fd).ok().as_ref() != Some(&path)
             || named.is_none_or(|named| named.dev() != meta.dev() || named.ino() != meta.ino())
         {
+            if recovery {
+                return None;
+            }
             continue;
         }
         let stamp = FileStamp::from(&meta);
-        if let Some((_, prior, _, _)) = &found {
-            if *prior == stamp {
-                continue;
-            }
+        if found.as_ref().is_some_and(|prior: &OwnedRollout| prior.stamp == stamp) {
+            continue;
         }
         candidates += 1;
         if candidates > MAX_ROLLOUTS {
             return None;
         }
         let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).ok()?;
-        let brief = if known.is_some() {
+        let brief = if known.is_some() && !recovery {
             None
         } else {
             Some(row["codexBriefHash"].as_str()?)
         };
         if !codex_rollout::opening_matches(&file, WINDOW, session, cwd, brief, false).ok()? {
+            if recovery {
+                return None;
+            }
             continue;
         }
         // Multiple matching writers give no unique binding, even if one has
@@ -503,39 +546,114 @@ fn owned_rollout(
         if found.is_some() {
             return None;
         }
-        found = Some((file, stamp, session, fd));
+        found = Some(OwnedRollout { file, stamp, session, fd });
     }
-    let (mut file, stamp, session, fd) = found?;
-    let identity = body_hash(
-        &json!([
-            dispatch,
-            row["round"],
-            row["attempt"],
-            started_us,
-            ticket["generation"],
-            session.to_string(),
-            stamp.0,
-            stamp.1
-        ])
-        .to_string(),
-    );
-    let slice = rollout::Slice::read(
-        state.join(format!("runtime-rollout-{dispatch}.json")),
-        identity,
-        binding,
-        &mut file,
-        stamp.2,
-        started_us,
-        mode,
-    )?;
-    let rollout = Rollout {
-        file,
-        stamp,
-        fd,
-        session,
-        slice,
-    };
-    rollout.current().then_some(rollout)
+    let owned = found?;
+    owned.current().then_some(owned)
+}
+
+/// Proof from the writer named by the signed native ticket. Both the original
+/// opening and the live descriptor must bind to the same conversation.
+pub(super) struct DraftHistory {
+    binding: crate::bundled::RuntimeBinding,
+    rollout: OwnedRollout,
+    latest_response: String,
+}
+
+impl DraftHistory {
+    pub(super) fn read(state: &Path, row: &Value, ticket: &Value, reminder: &str) -> Result<Self> {
+        let binding = crate::bundled::runtime_binding(state, ticket)?
+            .filter(|binding| binding.state == crate::bundled::RuntimeState::Online)
+            .context("could not verify the live Codex execution")?;
+        let mut rollout = find_owned_rollout(row, &binding, true)
+            .context("could not verify the original live Codex rollout")?;
+        let bytes = rollout.stamp.2;
+        rollout.file.rewind()?;
+        let latest_response = read_draft_history(&mut rollout.file, bytes, reminder)?;
+        let proof = Self { binding, rollout, latest_response };
+        proof.recheck(row)?;
+        Ok(proof)
+    }
+
+    // The caller also holds the native input lock by the time it writes.
+    pub(super) fn recheck(&self, row: &Value) -> Result<()> {
+        ensure!(
+            self.binding.current() && self.rollout.current()
+                && find_owned_rollout(row, &self.binding, true).is_some_and(|current| {
+                    current.session == self.rollout.session && current.stamp == self.rollout.stamp
+                }),
+            "the original Codex rollout changed during draft recovery"
+        );
+        Ok(())
+    }
+
+    pub(super) fn matches_viewport(&self, rows: &[&str]) -> bool {
+        // A retained rollout descriptor alone does not prove which
+        // conversation the composer is showing after an in-app switch.
+        rows.iter().rev().filter_map(|row| {
+            row.strip_prefix("• ").or_else(|| row.strip_prefix("  "))
+        }).filter(|row| !row.trim().is_empty()).take(8).any(|row| {
+            let row = row.trim();
+            row.chars().take(12).count() == 12 && self.latest_response.lines().any(|text| text.contains(row))
+        })
+    }
+}
+
+fn read_draft_history(file: impl Read, bytes: u64, reminder: &str) -> Result<String> {
+    const MAX_HISTORY: u64 = 32 * 1024 * 1024;
+    const MAX_RECORD: u64 = 4 * 1024 * 1024;
+    ensure!(bytes <= MAX_HISTORY, "Codex rollout exceeds the draft recovery read limit");
+    let mut reader = BufReader::new(file).take(bytes);
+    let mut line = Vec::new();
+    let mut latest_response = None;
+    while reader.limit() > 0 {
+        line.clear();
+        (&mut reader).take(MAX_RECORD + 1).read_until(b'\n', &mut line)?;
+        let record = codex_rollout::record(&line)
+            .filter(|_| line.len() as u64 <= MAX_RECORD)
+            .context("Codex rollout has an incomplete or unreadable record")?;
+        let payload = &record["payload"];
+        if record["type"] == "event_msg" && payload["type"] == "user_message" {
+            let message = payload["message"].as_str().context("invalid Codex user message")?;
+            ensure!(message != reminder, "the nudge already occurs in the original Codex rollout");
+        } else if record["type"] == "event_msg" && payload["type"] == "agent_message" {
+            latest_response = payload["message"].as_str().map(str::to_owned);
+        } else if record["type"] == "response_item"
+            && payload["type"] == "message" && payload["role"] == "user"
+        {
+            let parts = payload["content"].as_array().context("invalid Codex user content")?;
+            let text = parts.iter().filter_map(|part| part["text"].as_str());
+            ensure!(
+                !text.clone().any(|part| part == reminder) && text.collect::<String>() != reminder,
+                "the nudge already occurs in the original Codex rollout"
+            );
+        }
+    }
+    latest_response.context("Codex rollout has no recent response to match to the viewport")
+}
+
+#[cfg(test)]
+#[test]
+fn draft_recovery_requires_complete_history_without_the_nudge() -> Result<()> {
+    let nudge = "[router] Message from the controller: check resumed task";
+    let line = |message| json!({"type":"event_msg","payload":{"type":"user_message","message":message}});
+    let reply = |text| json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":text}]}});
+    let response = json!({"type":"event_msg","payload":{"type":"agent_message","message":"resumed turn response"}});
+    for (suffix, absent) in [
+        (format!("{}\n{}\n", line("opening"), reply("unrelated")), true),
+        (format!("{}\n", line(nudge)), false),
+        (format!("{}\n", reply(nudge)), false),
+        (format!("{}", line("unrelated")), false),
+        (String::from("broken\n"), false),
+    ] {
+        let history = format!("{}\n{response}\n{suffix}", line("original"));
+        assert_eq!(
+            read_draft_history(history.as_bytes(), history.len() as u64, nudge).is_ok(),
+            absent
+        );
+    }
+    Ok(())
 }
 
 fn writable_fd(proc: &Path, name: &std::ffi::OsStr) -> bool {

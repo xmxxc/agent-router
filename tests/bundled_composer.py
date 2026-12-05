@@ -12,6 +12,7 @@ import tempfile
 import time
 import tty
 import unicodedata
+import uuid
 
 
 REMINDER = "请检查 café 和 naïve résumé，再回报。 " * 7 + "结束"
@@ -36,9 +37,11 @@ PREFLIGHT_ERRORS = {
 }
 CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced-after-read")
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
+RECOVERY_CASES = ("resume-recovery", "resume-unknown")
+RESUMED_RESPONSE = "Resumed turn advanced after paste"
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
-         *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width")
+         *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width", *RECOVERY_CASES)
 
 
 def reminder(case):
@@ -93,7 +96,7 @@ def waiting_on(ledger):
     return False
 
 
-def worker(case):
+def worker(case, argv):
     tty.setraw(0)
     composer_margin = 3 if case == "unicode-near-width" else 2
     history = [f"• Prior history item {i:02}" for i in range(70)] + [""]
@@ -110,6 +113,25 @@ def worker(case):
     pasting = False
     inputs = []
     deadline = time.monotonic() + 150
+    rollout = None
+    wrong_rollout = None
+    if case in RECOVERY_CASES:
+        sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
+        session = Path("session").read_text()
+        rollout_path = sessions / f"rollout-{session}.jsonl"
+        if argv[0] != "resume":
+            rollout_path.write_text(
+                json.dumps({"type": "session_meta", "payload": {
+                    "id": session, "cwd": str(Path.cwd()), "source": "cli"}}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {
+                    "type": "user_message", "message": argv[-1]}}) + "\n"
+            )
+            Path(os.environ["WFC_REPORT"]).write_text("source checkpoint\n")
+            wait_for(Path("stop-source").exists)
+            return
+        assert argv[-2] == session
+        rollout = rollout_path.open("a", buffering=1)
+        wrong_rollout = sessions / f"rollout-{uuid.uuid4()}.jsonl"
 
     def render():
         cols, rows = os.get_terminal_size(0)
@@ -164,6 +186,35 @@ def worker(case):
     if case in REPLIES:
         record("callback.json", callback("ask", "Are you ready?", "--attempt", os.environ["WFC_ATTEMPT"]))
     while time.monotonic() < deadline:
+        if case in RECOVERY_CASES:
+            if Path("publish-done").exists() and not Path("callback.json").exists():
+                Path(os.environ["WFC_REPORT"]).write_text("resumed worker finished\n")
+                record("callback.json", callback("done", "--report", os.environ["WFC_REPORT"],
+                                                 "--attempt", os.environ["WFC_ATTEMPT"]))
+            if Path("foreign-draft").exists() and not Path("foreign-ready").exists():
+                draft = "foreign text"
+                render()
+                record("foreign-ready", b"ready")
+            if Path("switch-view").exists() and not Path("wrong-view").exists():
+                original_history = history[:]
+                history[:] = [f"• Other thread item {i:02}" for i in range(70)] + [""]
+                draft = ""
+                render()
+                record("wrong-view", b"ready")
+            if Path("switch-thread").exists() and not Path("wrong-thread").exists():
+                rollout.close()
+                opening = rollout_path.read_text().splitlines()[:2]
+                meta = json.loads(opening[0])
+                meta["payload"]["id"] = wrong_rollout.stem.removeprefix("rollout-")
+                wrong_rollout.write_text(json.dumps(meta) + "\n" + opening[1] + "\n")
+                rollout = wrong_rollout.open("a", buffering=1)
+                history[:] = original_history
+                render()
+                record("wrong-thread", b"ready")
+            if Path("restore-thread").exists() and not Path("thread-restored").exists():
+                rollout.close()
+                rollout = rollout_path.open("a", buffering=1)
+                record("thread-restored", b"ready")
         size = os.get_terminal_size(0)
         if size != painted:
             if case == "restore-reflow" and submitted and size.columns == 64:
@@ -205,6 +256,11 @@ def worker(case):
         sequence += byte
         if pasting and sequence.endswith(END_PASTE):
             draft = sequence[:-len(END_PASTE)].decode()
+            if case == "resume-recovery" and draft.startswith(REMINDER_PREFIX):
+                # Codex progresses independently between paste and Enter.
+                history.extend([f"• {RESUMED_RESPONSE}", ""])
+                rollout.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "agent_message", "message": RESUMED_RESPONSE}}) + "\n")
             if case in ("continue-draft", "draft", "reply-draft"):
                 draft = "[Pasted Content " + str(len(draft)) + " chars]"
             if case == "missing-space":
@@ -218,6 +274,9 @@ def worker(case):
         elif not pasting and sequence == b"\r":
             inputs.append(draft)
             record("entered.json", json.dumps(inputs).encode())
+            if rollout:
+                rollout.write(json.dumps({"type": "event_msg", "payload": {
+                    "type": "user_message", "message": draft}}) + "\n")
             if case == "restore-owner-lost":
                 expire_fixture_lease()
             if case in OLD_ENTRIES:
@@ -226,7 +285,7 @@ def worker(case):
                 # its original instance missing from the top of the viewport.
                 while len(history) < os.get_terminal_size(0).lines - 3:
                     history.append(f"• Later history item {len(history):02}")
-            else:
+            elif case != "resume-unknown":
                 if case == "reply-one-anchor":
                     history[:] = history[-2:]
                 submitted = draft
@@ -255,6 +314,12 @@ def exercise(binary, root, case):
         sys.executable, str(Path(__file__).resolve()), "--worker", case,
     ]}}}))
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(home), "WFC_STATE": str(state)}
+    if "WFC_BUNDLED_CGROUP_ROOT" in os.environ:
+        env["WFC_BUNDLED_CGROUP_ROOT"] = os.environ["WFC_BUNDLED_CGROUP_ROOT"]
+    if case in RECOVERY_CASES:
+        env["CODEX_HOME"] = str(home / "codex")
+        (home / "codex" / "sessions").mkdir(parents=True)
+        (root / "session").write_text(str(uuid.uuid4()))
     scope = "bundled-composer-fixture"
     initial_rows = 24 if case == "unicode-near-width" else 22
 
@@ -291,6 +356,17 @@ def exercise(binary, root, case):
         return terminal("read")
 
     try:
+        source_group = Path(launch["create"]["identity"]["containment"]["path"])
+        if case in RECOVERY_CASES:
+            (root / "stop-source").touch()
+            wait_for(lambda: status()["backendObservation"].get("cleanup") == "confirmed")
+            resumed = cli("resume", dispatch)
+            assert resumed["result"] == "accepted", resumed
+            assert resumed["attempt"] != attempt
+            assert resumed["session"] == (root / "session").read_text()
+            launch = status()
+            ticket, attempt = launch["create"]["ticket"], resumed["attempt"]
+            assert not source_group.exists()
         terminal("resize", cols=64, rows=initial_rows)
         size_file = root / "size.json"
         wait_for(lambda: size_file.is_file() and json.loads(size_file.read_text()) == [64, initial_rows])
@@ -304,6 +380,10 @@ def exercise(binary, root, case):
             top = before["data"]["text"].splitlines()[0]
             assert first not in before["data"]["text"] and top.startswith("  ")
         (root / "start").touch()
+        if case in RECOVERY_CASES:
+            exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status)
+            print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
+            return
         if case in (*CONTINUES, *REPLIES):
             callback_file = root / "callback.json"
             wait_for(callback_file.is_file)
@@ -379,7 +459,8 @@ def exercise(binary, root, case):
                 current = status()
                 audit = current["audit"][-1]
                 assert audit["result"] == "uncertain"
-                assert audit.get("inputResult") == (None if sent_enter else "enter-not-sent")
+                assert audit["inputResult"] == ("uncertain" if sent_enter else "enter-not-sent")
+                assert audit.get("draftResult") == (None if sent_enter else "may-remain")
                 assert not any(message["type"] in ("nudge", "continue") for message in current["messages"])
                 if case in CONTINUES:
                     assert current["state"] == "unknown" and current["round"] == 2
@@ -404,6 +485,100 @@ def exercise(binary, root, case):
         assert close["result"] == "completed" and close["cleanup"] == "confirmed", close
         assert not Path(launch["create"]["identity"]["containment"]["path"]).exists()
     print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
+
+
+def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status):
+    reminder_text = "check resumed task"
+    nudge = ("nudge", dispatch, "--text", reminder_text, "--message-id", "resumed-nudge")
+    failure = cli(*nudge, code=1)
+    prior = status()["audit"][-1]
+    submitted = case == "resume-unknown"
+    assert prior["result"] == "uncertain"
+    if submitted:
+        assert "uncertain" in failure and prior["inputResult"] == "uncertain", failure
+    else:
+        assert "enter-not-sent" in failure and prior["inputResult"] == "enter-not-sent", failure
+        assert prior["draftResult"] == "may-remain"
+        assert "Codex input sequence or viewport history could not be verified before nudge Enter" in failure
+        assert RESUMED_RESPONSE in read()["data"]["text"]
+    sequence = 2 if submitted else 1
+    assert read()["last_input"] == sequence
+    entered_file = root / "entered.json"
+    assert entered_file.exists() == submitted
+
+    (root / "publish-done").touch()
+    wait_for((root / "callback.json").exists)
+    callback = json.loads((root / "callback.json").read_text())
+    receipt, = cli("wait", "--scope", "bundled-composer-fixture", "--dispatch", dispatch, "--timeout", 2)["messages"]
+    assert receipt["attempt"] == attempt
+    assert (receipt["id"], receipt["messageId"]) == (callback["message"], callback["messageId"])
+    ack = cli("ack", callback["messageId"])
+    assert ack["state"] == "processed" and ack["message"] == callback["message"]
+    done = status()["messages"][0]
+    assert done["state"] == "processed" and done["messageId"] == callback["messageId"]
+    task = root / "next.md"
+    task.write_text("next isolated task\n")
+    follow = ("continue", dispatch, "--task", task, "--report", root / "next-report.md")
+
+    def blocked(reason):
+        error = cli(*follow, code=1)
+        assert reason in error, error
+        row = status()
+        assert [event for event in row["audit"] if event["id"] == prior["id"]] == [prior]
+        assert row["attempt"] == attempt and row["messages"] == [done]
+        assert read()["last_input"] == sequence
+
+    if submitted:
+        blocked("input is pending or uncertain")
+        assert json.loads(entered_file.read_text()) == [REMINDER_PREFIX + reminder_text]
+        return
+    occupied = "does not show a verified empty writable composer"
+    blocked(occupied)
+    (root / "foreign-draft").touch()
+    wait_for((root / "foreign-ready").exists)
+    wait_for(lambda: "foreign text" in read()["data"]["text"])
+    blocked(occupied)
+    assert "foreign text" in read()["data"]["text"]
+    (root / "switch-view").touch()
+    wait_for((root / "wrong-view").exists)
+    blocked("the visible Codex history does not match the original rollout")
+    (root / "switch-thread").touch()
+    wait_for((root / "wrong-thread").exists)
+    blocked("could not verify the original live Codex rollout")
+    (root / "restore-thread").touch()
+    wait_for((root / "thread-restored").exists)
+    rollout = root / "home" / "codex" / "sessions" / f'rollout-{(root / "session").read_text()}.jsonl'
+    history_size = rollout.stat().st_size
+    for stale, reason in [
+        (b'{"type":', "Codex rollout has an incomplete or unreadable record"),
+        ((json.dumps({"type": "event_msg", "payload": {
+            "type": "user_message", "message": REMINDER_PREFIX + reminder_text}}) + "\n").encode(),
+         "the nudge already occurs in the original Codex rollout"),
+    ]:
+        with rollout.open("ab") as history:
+            history.write(stale)
+        blocked(reason)
+        with rollout.open("r+b") as history:
+            history.truncate(history_size)
+
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        answers = list(clients.map(lambda _: cli(*follow), range(2)))
+    result, = [answer for answer in answers if not answer.get("duplicate")]
+    replay, = [answer for answer in answers if answer.get("duplicate")]
+    assert replay == {**result, "duplicate": True}
+    assert result["round"] == 2 and result["attempt"] != attempt
+    assert cli(*follow) == {**result, "duplicate": True}
+    assert "input is pending or uncertain" in cli(*nudge, code=1)
+    row = status()
+    assert row["dispatch"] == dispatch and row["backendHandle"] == ticket
+    assert row["messages"][0] == done
+    assert [event for event in row["audit"] if event["id"] == prior["id"]] == [prior]
+    assert row["audit"][-1]["recoversDraft"] == prior["id"]
+    entered, = json.loads(entered_file.read_text())
+    assert str(task) in entered and result["attempt"] in entered
+    assert read()["last_input"] == 3
+    recorded = [json.loads(line)["payload"].get("message") for line in rollout.read_text().splitlines()]
+    assert recorded.count(entered) == 1 and REMINDER_PREFIX + reminder_text not in recorded
 
 
 def ready(snapshot, case, initial_rows):
@@ -440,7 +615,16 @@ def exercise_viewport_guard(binary, root):
                      argv=[sys.executable, str(Path(__file__).resolve()), "--worker", "guard"])["nonce"]
         wait_for((root / "size.json").is_file)
         (root / "start").touch()
-        call("input", text=PASTE.decode() + "alpha beta" + END_PASTE.decode())
+
+        def empty():
+            view = call("read", styled=True)
+            return view if "model · fixture" in view["text"] else None
+
+        before = wait_for(empty)
+        assert before["guardedPaste"] is True
+        revision = before["viewportRevision"]
+        assert call("input", text=PASTE.decode() + "alpha beta" + END_PASTE.decode(),
+                    ifViewport=revision) == {"written": True, "viewportRevision": revision}
 
         def visible(text):
             view = call("read", styled=True)
@@ -450,6 +634,9 @@ def exercise_viewport_guard(binary, root):
         (root / "replace").touch()
         replaced = wait_for(lambda: visible("alphabeta"))["viewportRevision"]
         assert original != replaced
+        assert call("input", text=PASTE.decode() + "foreign" + END_PASTE.decode(),
+                    ifViewport=original) == {"written": False, "viewport_changed": True}
+        assert visible("alphabeta"), "stale guarded paste altered a foreign draft"
         assert call("input", text="\r", ifViewport=original) == {"written": False, "viewport_changed": True}
         call("resize", cols=65, rows=22)
         assert call("input", text="\r", ifViewport=replaced) == {"written": False, "viewport_changed": True}
@@ -473,7 +660,7 @@ def exercise_viewport_guard(binary, root):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--worker":
-        worker(sys.argv[2])
+        worker(sys.argv[2], sys.argv[3:])
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
         for case in sys.argv[2:] or ("viewport-guard", *CASES):
