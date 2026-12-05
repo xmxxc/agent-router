@@ -1,13 +1,16 @@
 name: Windows product candidate
 on:
   push:
-    branches: [rust-router/10-windows-native]
+    branches: [ci/qqbot-followup-windows-r3]
 
 permissions:
   contents: read
 
 env:
-  WFC_BUILD_ID: ${{ github.sha }}
+  # Keep the product identity independent of the workflow-only branch commit.
+  PRODUCT_SOURCE_SHA: 34dfbca12925435d8968d7abdce8b070f7ef81a0
+  PRODUCT_SOURCE_TREE: 6d45a53a8eba8a2c0a0cd92a1fc7f9bd6a6e1285
+  WFC_BUILD_ID: 34dfbca12925435d8968d7abdce8b070f7ef81a0
   NATIVE_INPUT_SHA: dbae2c45e4ce46d528ec276de743f6d20dd1b51f
   CARGO_BUILD_JOBS: '2'
   PYTHONUTF8: '1'
@@ -29,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.PRODUCT_SOURCE_SHA }}
           path: product
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -44,10 +47,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $commit = git rev-parse HEAD
           $tree = git rev-parse 'HEAD^{tree}'
-          if ($commit -cne $env:GITHUB_SHA) { throw "Unexpected checkout: $commit" }
+          if ($commit -cne $env:PRODUCT_SOURCE_SHA) { throw "Unexpected checkout: $commit" }
           $nativeCommit = git -C ../native-input rev-parse HEAD
           if ($nativeCommit -cne $env:NATIVE_INPUT_SHA) { throw "Unexpected native input checkout: $nativeCommit" }
-          "PRODUCT_TREE=$tree" >> $env:GITHUB_ENV
+          if ($tree -cne $env:PRODUCT_SOURCE_TREE) { throw "Unexpected product tree: $tree" }
           "Source commit $commit, tree $tree"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -73,7 +76,7 @@ jobs:
           Copy-Item -LiteralPath "target/$env:TRIPLE/release/wfc.exe" -Destination $exe
           $version = & $exe --version
           if ($version -isnot [string] -or
-              $version -cnotmatch "^wfc \S+ \(Rust, $env:TRIPLE, release, build $env:GITHUB_SHA\)$") {
+              $version -cnotmatch "^wfc \S+ \(Rust, $env:TRIPLE, release, build $env:PRODUCT_SOURCE_SHA\)$") {
             throw "Unexpected product version: $version"
           }
 
@@ -108,14 +111,18 @@ jobs:
           }
 
           [ordered]@{
-            commit = $env:GITHUB_SHA
-            tree = $env:PRODUCT_TREE
+            commit = $env:PRODUCT_SOURCE_SHA
+            workflow_commit = $env:GITHUB_SHA
+            tree = $env:PRODUCT_SOURCE_TREE
             target = $env:TRIPLE
             version = $version
             run_id = $env:GITHUB_RUN_ID
             run_attempt = $env:GITHUB_RUN_ATTEMPT
             exe = Get-FileIdentity $exe
             zip = Get-FileIdentity $zip
+            files = @(Get-ChildItem -LiteralPath $stage.FullName -Recurse -File | ForEach-Object {
+              [IO.Path]::GetRelativePath($stage.FullName, $_.FullName).Replace('\', '/')
+            } | Sort-Object -CaseSensitive)
           } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $download.FullName 'manifest.json')
       - name: Verify the manifest and extracted EXE
         id: verify
@@ -125,8 +132,8 @@ jobs:
           $download = Join-Path $root 'download'
           $unpacked = Join-Path $root 'verified product'
           $manifest = Get-Content -Raw -LiteralPath (Join-Path $download 'manifest.json') | ConvertFrom-Json
-          if ($manifest.commit -cne $env:GITHUB_SHA -or $manifest.tree -cne $env:PRODUCT_TREE -or
-              $manifest.target -cne $env:TRIPLE -or $manifest.run_id -cne $env:GITHUB_RUN_ID -or
+          if ($manifest.commit -cne $env:PRODUCT_SOURCE_SHA -or $manifest.tree -cne $env:PRODUCT_SOURCE_TREE -or
+              $manifest.workflow_commit -cne $env:GITHUB_SHA -or $manifest.target -cne $env:TRIPLE -or $manifest.run_id -cne $env:GITHUB_RUN_ID -or
               $manifest.run_attempt -cne $env:GITHUB_RUN_ATTEMPT) {
             throw 'Product manifest identity mismatch'
           }
@@ -142,6 +149,12 @@ jobs:
           $zip = Join-Path $download $env:PRODUCT_ZIP
           Assert-FileIdentity $zip $manifest.zip
           [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
+          $files = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File | ForEach-Object {
+            [IO.Path]::GetRelativePath($unpacked, $_.FullName).Replace('\', '/')
+          } | Sort-Object -CaseSensitive)
+          if (Compare-Object -ReferenceObject $manifest.files -DifferenceObject $files -CaseSensitive) {
+            throw 'Product ZIP inventory mismatch'
+          }
           $exe = Join-Path $unpacked 'wfc.exe'
           Assert-FileIdentity $exe $manifest.exe
           foreach ($required in 'README.md', 'LICENSE-WFC', 'bundled-notices/sources.json',
@@ -155,6 +168,7 @@ jobs:
           $manifest | ConvertTo-Json
           "VERIFIED_EXE=$exe" >> $env:GITHUB_ENV
       - name: Smoke-test the extracted EXE kernel
+        id: kernel-smoke
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: python tools/smoke.py $env:VERIFIED_EXE --kernel
       - name: Run the Windows product fixture on the extracted EXE
@@ -193,8 +207,9 @@ jobs:
 
           $download = Join-Path $env:PRODUCT_DIR 'download'
           [ordered]@{
-            commit = $env:GITHUB_SHA
-            tree = $env:PRODUCT_TREE
+            commit = $env:PRODUCT_SOURCE_SHA
+            workflow_commit = $env:GITHUB_SHA
+            tree = $env:PRODUCT_SOURCE_TREE
             run_id = $env:GITHUB_RUN_ID
             run_attempt = $env:GITHUB_RUN_ATTEMPT
             runner_environment = $env:RUNNER_ENVIRONMENT
@@ -202,10 +217,11 @@ jobs:
             fixture = $fixture
             native_desktop_verified = $false
           } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $download 'fixture-result.json')
-          "artifact_name=wfc-$artifactKind-windows-x64-$env:GITHUB_SHA-attempt-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
+          "artifact_name=wfc-$artifactKind-windows-x64-$env:PRODUCT_SOURCE_SHA-attempt-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "fixture_status=$($fixture.status)" >> $env:GITHUB_OUTPUT
           exit 0
       - name: Check the packaged EXE for redistributable DLL imports
+        id: pe-imports
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -217,6 +233,7 @@ jobs:
             throw 'The product imports a Visual C++ redistributable DLL'
           }
       - name: Run the unfiltered Windows workspace release tests
+        id: release-tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo +1.96.1 test --workspace --release --locked --target $env:TRIPLE --no-fail-fast
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -244,12 +261,43 @@ jobs:
           - Outer Actions ZIP SHA-256: $env:ARTIFACT_DIGEST
           - Inner product ZIP SHA-256: $($manifest.zip.sha256)
           - Extracted EXE SHA-256: $($manifest.exe.sha256)
-          - Commit: $env:GITHUB_SHA
-          - Tree: $env:PRODUCT_TREE
+          - Commit: $env:PRODUCT_SOURCE_SHA
+          - Tree: $env:PRODUCT_SOURCE_TREE
+          - Workflow commit: $env:GITHUB_SHA
           - Run: $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT
           - Windows product fixture: $env:FIXTURE_STATUS (see fixture-result.json)
 
           Release acceptance requires full independent review, a passing native fixture, and real Desktop verification of this EXE.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Retain the verified build when the hosted product fixture fails
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload-build-only
+        if: >-
+          ${{ failure() && !cancelled() && steps.verify.outcome == 'success' &&
+              steps.kernel-smoke.outcome == 'success' && steps.pe-imports.outcome == 'success' &&
+              steps.release-tests.outcome == 'success' && steps.product-fixture.outcome == 'failure' }}
+        with:
+          name: wfc-build-only-windows-x64-${{ env.PRODUCT_SOURCE_SHA }}-attempt-${{ github.run_attempt }}
+          path: |
+            product/${{ env.PRODUCT_DIR }}/download/wfc-windows-x64.zip
+            product/${{ env.PRODUCT_DIR }}/download/manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Record the build-only download identity
+        if: ${{ failure() && !cancelled() && steps.upload-build-only.outcome == 'success' }}
+        env:
+          ARTIFACT_URL: ${{ steps.upload-build-only.outputs.artifact-url }}
+          ARTIFACT_DIGEST: ${{ steps.upload-build-only.outputs.artifact-digest }}
+        run: |
+          @"
+          [Windows x64 build-only candidate download]($env:ARTIFACT_URL)
+
+          - Actions artifact SHA-256: $env:ARTIFACT_DIGEST
+          - Fixed source: $env:PRODUCT_SOURCE_SHA, tree $env:PRODUCT_SOURCE_TREE
+          - ZIP and EXE identities: manifest.json
+          - Hosted product fixture failed. Inspect its log for the failing check.
           "@ >> $env:GITHUB_STEP_SUMMARY
 
   linux-regression:
@@ -262,7 +310,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.PRODUCT_SOURCE_SHA }}
           path: product
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -281,7 +329,8 @@ jobs:
       - name: Verify sources and prepare the native build
         run: |
           test "$(uname -m)" = x86_64
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_SOURCE_TREE"
           test "$(git -C ../native-input rev-parse HEAD)" = "$NATIVE_INPUT_SHA"
           git show -s --format='product=%H tree=%T'
           sha256sum --check --strict vendor/INPUTS.sha256
@@ -303,7 +352,7 @@ jobs:
           cargo +1.96.1 build --release --locked --bin wfc
           version=$(target/release/wfc --version)
           printf '%s\n' "$version"
-          [[ "$version" == *"(Rust, x86_64-unknown-linux-gnu, release, build $GITHUB_SHA)" ]]
+          [[ "$version" == *"(Rust, x86_64-unknown-linux-gnu, release, build $PRODUCT_SOURCE_SHA)" ]]
       - name: Run the unfiltered Linux workspace release tests
         run: cargo +1.96.1 test --workspace --release --locked --no-fail-fast
       - name: Verify Linux runtime, receipts and pinned Herdr lifecycle
