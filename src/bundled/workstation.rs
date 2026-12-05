@@ -239,7 +239,7 @@ impl Scan {
 
     fn check_depth(depth: usize, diagnostic: &'static str) -> Result<()> {
         ensure!(
-            depth <= 64,
+            depth <= workstation::MAX_TREE_DEPTH,
             workstation::failure(workstation::SCAN_LIMIT, diagnostic)
         );
         Ok(())
@@ -258,15 +258,18 @@ impl Scan {
                 {
                     continue;
                 }
-                Err(error) => return Err(error).with_context(|| format!("open system mount {path}")),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("open system mount {path}"))
+                }
             };
             let identity = paths::identity(&dir.metadata()?);
             roots.push((path, dir, identity));
         }
-        let mut pending: HashSet<_> = roots.iter().map(|(_, _, identity)| *identity).collect();
+        let mut pending_roots: HashSet<_> =
+            roots.iter().map(|(_, _, identity)| *identity).collect();
         for (path, dir, identity) in roots {
-            if pending.remove(&identity) {
-                self.system_tree(&dir, identity.0, &mut pending, 0)
+            if pending_roots.remove(&identity) {
+                self.system_tree(&dir, identity.0, &mut pending_roots, 0)
                     .with_context(|| format!("scan system mount {path}"))?;
                 self.check_deadline()?;
             }
@@ -281,7 +284,7 @@ impl Scan {
         &mut self,
         dir: &File,
         device: u64,
-        pending: &mut HashSet<(u64, u64)>,
+        pending_roots: &mut HashSet<(u64, u64)>,
         depth: usize,
     ) -> Result<()> {
         use workstation::paths;
@@ -298,10 +301,10 @@ impl Scan {
             if kind.is_dir() {
                 let child = paths::child(dir, Path::new(&entry.file_name()))?;
                 // The descriptor-relative open rejects crossing onto another mount.
-                if pending.contains(&(device, entry.ino())) {
-                    pending.remove(&paths::identity(&child.metadata()?));
+                if pending_roots.contains(&(device, entry.ino())) {
+                    pending_roots.remove(&paths::identity(&child.metadata()?));
                 }
-                self.system_tree(&child, device, pending, depth + 1)?;
+                self.system_tree(&child, device, pending_roots, depth + 1)?;
             }
         }
         Ok(())

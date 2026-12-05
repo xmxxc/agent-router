@@ -1,5 +1,5 @@
 //! Deterministic content identity for a controller-frozen review directory.
-use super::{failure, paths, SCAN_LIMIT};
+use super::{failure, paths, MAX_TREE_DEPTH, SCAN_LIMIT};
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,7 +32,7 @@ impl Fingerprint {
 
     fn walk(&mut self, dir: &File, depth: usize) -> Result<()> {
         ensure!(
-            depth <= 64,
+            depth <= MAX_TREE_DEPTH,
             failure(SCAN_LIMIT, "review candidate is nested too deeply")
         );
         let mut names = Vec::new();

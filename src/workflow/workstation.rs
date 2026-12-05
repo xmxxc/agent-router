@@ -117,6 +117,7 @@ pub(crate) fn failure(category: &'static str, error: impl std::fmt::Display) -> 
 }
 
 pub(crate) const SCAN_LIMIT: &str = "workstation_scan_limit";
+pub(crate) const MAX_TREE_DEPTH: usize = 64;
 
 pub(super) fn is_preflight(category: &str) -> bool {
     matches!(
