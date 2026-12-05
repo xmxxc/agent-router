@@ -1,6 +1,6 @@
 //! Deterministic content identity for a controller-frozen review directory.
-use super::paths;
-use anyhow::{ensure, Context, Result};
+use super::{failure, paths, SCAN_LIMIT};
+use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -22,27 +22,32 @@ impl Fingerprint {
         self.hash.update(text);
     }
 
+    fn check_deadline(&self) -> Result<()> {
+        ensure!(
+            Instant::now() < self.deadline,
+            failure(SCAN_LIMIT, "review candidate check timed out")
+        );
+        Ok(())
+    }
+
     fn walk(&mut self, dir: &File, depth: usize) -> Result<()> {
-        ensure!(depth <= 64, "review candidate is nested too deeply");
+        ensure!(
+            depth <= 64,
+            failure(SCAN_LIMIT, "review candidate is nested too deeply")
+        );
         let mut names = Vec::new();
         for entry in paths::entries(dir)? {
             self.entries = self
                 .entries
                 .checked_sub(1)
-                .context("review candidate exceeds entry limit")?;
-            ensure!(
-                Instant::now() < self.deadline,
-                "review candidate check timed out"
-            );
+                .ok_or_else(|| failure(SCAN_LIMIT, "review candidate exceeds entry limit"))?;
+            self.check_deadline()?;
             let entry = entry?;
             names.push((entry.file_name(), entry.file_type()?));
         }
         names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (name, kind) in names {
-            ensure!(
-                Instant::now() < self.deadline,
-                "review candidate check timed out"
-            );
+            self.check_deadline()?;
             self.add(name.as_bytes());
             if kind.is_symlink() {
                 self.hash.update(b"L");
@@ -67,11 +72,11 @@ impl Fingerprint {
                 self.bytes = self
                     .bytes
                     .checked_sub(len)
-                    .context("review candidate exceeds size limit")?;
+                    .ok_or_else(|| failure(SCAN_LIMIT, "review candidate exceeds size limit"))?;
                 self.add(&paths::read_regular(&object, len as u64)?);
             }
         }
-        Ok(())
+        self.check_deadline()
     }
 }
 

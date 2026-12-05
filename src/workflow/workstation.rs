@@ -116,12 +116,15 @@ pub(crate) fn failure(category: &'static str, error: impl std::fmt::Display) -> 
     .into()
 }
 
+pub(crate) const SCAN_LIMIT: &str = "workstation_scan_limit";
+
 pub(super) fn is_preflight(category: &str) -> bool {
     matches!(
         category,
         "workstation_denied"
             | "workstation_stale"
             | "workstation_path_unwritable"
+            | SCAN_LIMIT
             | "workstation_unsupported"
             | "workstation_task_changed"
             | "workstation_unsubmitted"

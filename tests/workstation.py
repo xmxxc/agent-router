@@ -172,7 +172,9 @@ class Workstation(unittest.TestCase):
     def test_actual_permission_failure_is_a_preflight_result(self):
         self.reports.chmod(0o500)
         try:
-            self.refused("workstation_path_unwritable")
+            row = self.refused("workstation_path_unwritable")
+            self.assertEqual(row["create"]["startup"], "preflight")
+            self.assertIn("create a temporary file", row["create"]["diagnostic"])
         finally:
             self.reports.chmod(0o700)
         self.assertEqual(list(self.reports.iterdir()), [])
@@ -611,9 +613,27 @@ class Workstation(unittest.TestCase):
     def test_review_linked_worktree_hash_uses_its_readonly_candidate_mount(self):
         self.linked_worktree()
         self.freeze()
-        reply = self.dispatch(code=1)
-        self.assertIn(reply["create"]["category"], ("workstation_unsupported", "bundled_delegation_unavailable"))
+        reply = self.refused("bundled_delegation_unavailable" if ISOLATION else "workstation_unsupported")
         self.assertEqual(self.mounted_stage(reply), {"ok": True})
+        self.assertEqual(sorted(path.name for path in self.cwd.iterdir()), [".git", "tracked"])
+
+    @LOCAL_MOUNTS
+    def test_linked_review_tree_depth_limit_rejects_before_launch(self):
+        self.linked_worktree()
+        self.freeze()
+        path = self.tasks
+        for _ in range(65):
+            path /= "nested"
+            path.mkdir()
+        row = self.refused("workstation_scan_limit" if ISOLATION else "workstation_unsupported")
+        self.assertEqual(row["create"]["startup"], "preflight")
+        if ISOLATION:
+            self.assertIn("nested too deeply", row["create"]["diagnostic"])
+        answer = self.mounted_stage(row)
+        self.assertEqual(answer.get("category"), "workstation_scan_limit", answer)
+        self.assertIn("nested too deeply", answer["error"])
+        self.assertFalse(self.report.exists())
+        self.assertEqual(list(self.runtime.iterdir()), [])
 
     def clean_fixture(self):
         if self.live_attempted:

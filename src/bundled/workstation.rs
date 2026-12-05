@@ -4,10 +4,11 @@ use crate::workflow::{
     controller,
     workstation::{self, Grant},
 };
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::fd::AsRawFd;
 use std::os::unix::{
-    fs::{DirBuilderExt, MetadataExt},
+    fs::{DirBuilderExt, DirEntryExt, MetadataExt},
     net::{UnixListener, UnixStream},
 };
 use std::sync::{
@@ -186,7 +187,12 @@ pub(crate) fn preflight(grant: &Grant, task_binding: &Value) -> Result<()> {
     let answer = preflight()
         .map_err(|error| workstation::failure("workstation_unsupported", format!("{error:#}")))?;
     if let Some(error) = answer["error"].as_str() {
-        return Err(workstation::failure("workstation_path_unwritable", error));
+        let category = if answer["category"] == workstation::SCAN_LIMIT {
+            workstation::SCAN_LIMIT
+        } else {
+            "workstation_path_unwritable"
+        };
+        return Err(workstation::failure(category, error));
     }
     ensure!(answer["ok"] == true, "invalid workstation probe result");
     Ok(())
@@ -211,47 +217,77 @@ struct Scan {
 
 impl Scan {
     fn entry(&mut self) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .context("workstation tree exceeds entry limit")?;
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            workstation::failure(
+                workstation::SCAN_LIMIT,
+                "workstation tree exceeds entry limit",
+            )
+        })?;
+        self.check_deadline()
+    }
+
+    fn check_deadline(&self) -> Result<()> {
         ensure!(
             Instant::now() < self.deadline,
-            "workstation tree scan exceeded its deadline"
+            workstation::failure(
+                workstation::SCAN_LIMIT,
+                "workstation tree scan exceeded its deadline"
+            )
+        );
+        Ok(())
+    }
+
+    fn check_depth(depth: usize, diagnostic: &'static str) -> Result<()> {
+        ensure!(
+            depth <= 64,
+            workstation::failure(workstation::SCAN_LIMIT, diagnostic)
         );
         Ok(())
     }
 
     fn system_dirs(&mut self) -> Result<()> {
         use workstation::paths;
-        let mut seen = std::collections::HashSet::new();
-        for path in workstation::mounts::SYSTEM_DIRS {
-            match paths::root(Path::new(path)) {
-                Ok(dir) => self.system_tree(&dir, &mut seen, 0)?,
+        let mut roots = Vec::new();
+        for &path in workstation::mounts::SYSTEM_DIRS {
+            let dir = match paths::root(Path::new(path)) {
+                Ok(dir) => dir,
                 Err(error)
                     if error
                         .downcast_ref::<io::Error>()
-                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) => (),
-                Err(error) => return Err(error),
+                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error).with_context(|| format!("open system mount {path}")),
+            };
+            let identity = paths::identity(&dir.metadata()?);
+            roots.push((path, dir, identity));
+        }
+        let mut pending: HashSet<_> = roots.iter().map(|(_, _, identity)| *identity).collect();
+        for (path, dir, identity) in roots {
+            if pending.remove(&identity) {
+                self.system_tree(&dir, identity.0, &mut pending, 0)
+                    .with_context(|| format!("scan system mount {path}"))?;
+                self.check_deadline()?;
             }
         }
         Ok(())
     }
 
-    // Keep one pinned directory and iterator per ancestor, independent of
-    // tree width. Match the candidate hash's depth bound.
+    // Keep one pinned directory and iterator per ancestor. On merged-/usr
+    // hosts, separately mounted roots like /bin can also appear under /usr.
+    // Only stat a child when its inode could match one of those roots.
     fn system_tree(
         &mut self,
         dir: &File,
-        seen: &mut std::collections::HashSet<(u64, u64)>,
+        device: u64,
+        pending: &mut HashSet<(u64, u64)>,
         depth: usize,
     ) -> Result<()> {
         use workstation::paths;
-        if !seen.insert(paths::identity(&dir.metadata()?)) {
-            return Ok(());
-        }
-        ensure!(depth <= 64, "system mount is nested too deeply");
-        for entry in paths::entries(dir)? {
+        Self::check_depth(depth, "system mount is nested too deeply")?;
+        // read_dir requires a directory, and the descriptor pins the object.
+        for entry in fs::read_dir(paths::name(dir))? {
             self.entry()?;
             let entry = entry?;
             let kind = entry.file_type()?;
@@ -261,14 +297,20 @@ impl Scan {
             );
             if kind.is_dir() {
                 let child = paths::child(dir, Path::new(&entry.file_name()))?;
-                self.system_tree(&child, seen, depth + 1)?;
+                // The descriptor-relative open rejects crossing onto another mount.
+                if pending.contains(&(device, entry.ino())) {
+                    pending.remove(&paths::identity(&child.metadata()?));
+                }
+                self.system_tree(&child, device, pending, depth + 1)?;
             }
         }
         Ok(())
     }
 
     fn tree(&mut self, root: &Path, protected: Option<&Path>, writable: bool) -> Result<()> {
-        self.pinned_tree(&workstation::paths::root(root)?, root, protected, writable, 0)
+        let directory = workstation::paths::root(root)?;
+        self.pinned_tree(&directory, root, protected, writable, 0)
+            .with_context(|| format!("scan workstation mount {}", root.display()))
     }
 
     fn pinned_tree(
@@ -280,7 +322,7 @@ impl Scan {
         depth: usize,
     ) -> Result<()> {
         use workstation::paths;
-        ensure!(depth <= 64, "workstation mount is nested too deeply");
+        Self::check_depth(depth, "workstation mount is nested too deeply")?;
         for entry in paths::entries(directory)? {
             self.entry()?;
             let entry = entry?;
@@ -376,7 +418,7 @@ fn verify_mounts(grant: &Grant, task: &Value) -> Result<()> {
         );
         scratch(&path)?;
     }
-    Ok(())
+    scan.check_deadline()
 }
 
 pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
@@ -394,7 +436,10 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
             "{}",
             match result {
                 Ok(()) => json!({"ok":true}),
-                Err(error) => json!({"error":format!("{error:#}")}),
+                Err(error) => json!({
+                    "error":format!("{error:#}"),
+                    "category":error.downcast_ref::<workstation::Preflight>().map(|failure| failure.category),
+                }),
             }
         );
         return Ok(std::process::ExitCode::SUCCESS);
