@@ -27,7 +27,8 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
         "inputResult":"enter-not-sent","round":1,"attempt":attempt,"fromRound":1,
         "fromAttempt":attempt,"text":"ordinary reminder","requestKey":"original"});
     let done = json!({"dispatch":dispatch,"round":1,"attempt":attempt,"type":"done",
-        "id":17,"messageId":"m-original-done","state":"processed","statusVersion":3,"report":report});
+        "id":17,"messageId":"m-original-done","state":"processed","statusVersion":3,"report":report,
+        "scope":"input-fixture","request_key":"original-done","role":"worker"});
     let original = json!({"dispatch":dispatch,"round":1,"attempt":attempt,"role":"worker",
         "scope":"input-fixture","host":"codex","backend":"bundled","report":report,"task":task,
         "backendHandle":ticket,"create":{"result":"accepted","round":1,"attempt":attempt,
@@ -57,11 +58,63 @@ fn completed_resume_can_continue_after_a_proven_unsent_nudge() -> Result<()> {
         assert!(error.to_string().contains(recovery::PENDING_INPUT));
         assert_eq!(super::super::read_record(&path)?, blocked);
     }
-    save(state, &path, &original)?;
     let observe = |_: &Path, _: &mut Value| Ok((
         json!({"state":"running"}),
         json!({"result":"accepted","alive":true,"owned":true,"ticket":ticket}),
     ));
+    let mut duplicate = done.clone();
+    duplicate["id"] = json!(18);
+    duplicate["messageId"] = json!("m-second-done");
+    duplicate["request_key"] = json!("second-done");
+    duplicate["state"] = json!("unsent");
+    duplicate["statusVersion"] = json!(1);
+    let mut unprocessed = done.clone();
+    unprocessed["state"] = json!("received");
+    let mut wrong_scope = done.clone();
+    wrong_scope["scope"] = json!("other-scope");
+    let mut wrong_round = done.clone();
+    wrong_round["round"] = json!(2);
+    let mut wrong_attempt = done.clone();
+    wrong_attempt["attempt"] = json!("a-previous");
+    for messages in [
+        json!([done, duplicate]), json!([unprocessed]), json!([wrong_scope]),
+        json!([wrong_round]), json!([wrong_attempt]),
+    ] {
+        let mut blocked = original.clone();
+        blocked["messages"] = messages;
+        save(state, &path, &blocked)?;
+        let error = Request::parse("continue", &args)?.run_in(
+            state.clone(),
+            observe,
+            |_, _, _| panic!("an ambiguous or unprocessed completion must prevent staging"),
+            |_, _| panic!("zero-send token recovery is unrelated"),
+        ).expect_err("draft recovery must require the original processed completion");
+        assert!(error.to_string().contains("requires one processed original completion"));
+        assert_eq!(super::super::read_record(&path)?, blocked);
+    }
+    save(state, &path, &original)?;
+    let ambiguous_before_write = Request::parse("continue", &args)?.run_in(
+        state.clone(),
+        observe,
+        |_, prepare, _| {
+            let refusal = (|| -> Result<()> {
+                {
+                    let _inbox = messages::Inbox::open(state)?;
+                    write_json(&state.join("messages.json"), &json!([duplicate]), None)?;
+                }
+                prepare()
+            })().expect_err("a second completion seen under the inbox lock must prevent input");
+            assert!(refusal.to_string().contains(recovery::PENDING_INPUT));
+            (Ok(json!({"result":"definitely-not-sent","diagnostic":refusal.to_string()})), false)
+        },
+        |_, _| panic!("zero-send token recovery is unrelated"),
+    ).expect_err("ambiguous completion must refuse input");
+    assert!(ambiguous_before_write.to_string().contains(recovery::PENDING_INPUT));
+    let mut refused = super::super::read_record(&path)?;
+    assert_eq!(refused["audit"].as_array_mut().unwrap().pop().unwrap()["result"], "definitely-not-sent");
+    assert_eq!(refused, original);
+    fs::remove_file(state.join("messages.json"))?;
+    save(state, &path, &original)?;
     let failed = Request::parse("continue", &args)?.run_in(
         state.clone(), observe,
         |send, _, _| {

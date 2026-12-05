@@ -206,14 +206,14 @@ fn write_guarded_input(
     writer: &mut dyn Write,
 ) -> io::Result<bool> {
     let revision = viewport.lock().unwrap();
-    // The application may have emitted a redraw that the reader has not yet
-    // obtained. Check the nonblocking master before the guarded write.
-    if *revision != expected
-        || pty_events(fd, libc::POLLIN | libc::POLLOUT, 0).ok() != Some(libc::POLLOUT)
-    {
-        return Ok(false);
-    }
     loop {
+        // The application may have emitted a redraw while the reader waits
+        // for this lock, including during an interrupted write.
+        if *revision != expected
+            || pty_events(fd, libc::POLLIN | libc::POLLOUT, 0).ok() != Some(libc::POLLOUT)
+        {
+            return Ok(false);
+        }
         match writer.write(bytes) {
             Ok(written) if written == bytes.len() => return Ok(true),
             // A partial frame can occupy the draft. Never report it as a
@@ -704,6 +704,42 @@ mod tests {
             original,
             b"x",
             &mut short,
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_writer_checks_for_a_redraw_after_interruption() -> Result<()> {
+        struct InterruptedByRedraw<'a> {
+            slave: Option<&'a mut File>,
+            master: RawFd,
+        }
+
+        impl Write for InterruptedByRedraw<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(slave) = self.slave.take() {
+                    slave.write_all(b"redraw")?;
+                    assert_ne!(pty_events(self.master, libc::POLLIN, 1000)? & libc::POLLIN, 0);
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (master, mut slave) = test_pty()?;
+        let original = ViewportRevision::default();
+        let viewport = Mutex::new(original);
+        let mut redraw = InterruptedByRedraw { slave: Some(&mut slave), master: master.as_raw_fd() };
+        assert!(!write_guarded_input(
+            master.as_raw_fd(),
+            &viewport,
+            original,
+            b"x",
+            &mut redraw,
         )?);
         Ok(())
     }

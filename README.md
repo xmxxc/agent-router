@@ -190,11 +190,11 @@ wfc wait --scope team-a --timeout 30
 
 bundled Codex 的草稿跨越视觉行时，WFC 会短暂加宽视口以核对单行草稿。写入前的重绘若被运行时证实拦下了 Enter，当前请求会再次核对同一草稿，并在有限次数内继续。旧运行时缺少画面保护能力，或正文超过可核验的宽度或 Codex 预览上限时，命令在粘贴前终止。已证实送达的输入仍保留回执。若恢复尺寸时失权或无法确认恢复，命令和 `status --dispatch ID` 会在 `viewportRestore` 显示恢复结果。
 
-bundled Codex 提醒或续派若明确未写出首帧、账本暂时无法结算，且原待核记录仍完整，错误会附带 `noSendProof`。恢复合法写权限后，当前 owner 可用原参数加 `--no-send-proof PROOF`，把原审计结算为 `definitely-not-sent`。这一步只结算记录。缺少证明、执行身份变化、账本已有对应正文或新轮回调时，原输入继续待核。
+bundled Codex 提醒或续派若能证实首帧未向终端写入字节、账本暂时无法结算，且原待核记录仍完整，错误会附带 `noSendProof`。恢复合法写权限后，当前 owner 可用原参数加 `--no-send-proof PROOF`，把原审计结算为 `definitely-not-sent`。这一步只结算记录。缺少证明、执行身份变化、账本已有对应正文或新轮回调时，原输入继续待核。
 
 bundled Codex 的 `continue`、`nudge` 和 `reply` 若可能已粘贴、且能确认本次 Enter 未写入终端，会报告 `enter-not-sent`。`status --dispatch ID` 在续派或提醒的 `audit[].inputResult`、或回复的 `messages[].category` 中显示该结果。续派和提醒的 `draftResult: "may-remain"` 表示输入框可能仍有草稿。若 Enter 可能已写入、但提交无法确认，命令报告 `uncertain`。
 
-当前轮已有完成回报，且仅剩一条确认 Enter 未发送的提醒时，`continue` 可以恢复输入。WFC 核对运行中的 Codex 仍持有原对话日志，画面与日志中的最近回复相符，日志中没有该提醒，且输入框为空。运行中的 bundled 内核还须支持粘贴前的画面保护。若输入框仍有草稿，需在原会话中自行处理后再试。成功后，新审计的 `recoversDraft` 指向原提醒审计，原回报和 ACK 保持可查。若新指令在粘贴后仍无法确认，后续输入继续受阻。
+当前轮只有一条完成回报且 ACK 已标记为 `processed`，并且仅剩一条确认 Enter 未发送的提醒时，`continue` 可以恢复输入。WFC 核对运行中的 Codex 仍持有原对话日志、日志中没有该提醒、输入框为空，并逐行核对可见历史和最新回复。画面至少须包含两条不同的完整消息，且最新回复至少有 32 个字符，文本布局须可核验。运行中的 bundled 内核还须支持粘贴前的画面保护。若输入框仍有草稿，需在原会话中自行处理后再试。成功后，新审计的 `recoversDraft` 指向原提醒审计，原回报和 ACK 保持可查。若新指令在粘贴后仍无法确认，后续输入继续受阻。
 
 旧同文或旧拒收从滚动历史重现时，画面可能和一次实际新输入相同。此时命令会保留待核，`wfc status --dispatch ID` 的 `audit` 可以查看原轮次及诊断，重试不会再发键。若续派的 worker 已用该轮的 `--callback-ref` 成功发问或回报，可以用原 `continue` 参数重取同一输入的回执。
 

@@ -769,7 +769,7 @@ impl InputSession {
         (outcome, sent)
     }
 
-    /// The second field says whether the operation frame may have left the client.
+    /// The second field says whether the PTY may have received input bytes.
     pub(crate) fn input(
         &self,
         prior: u64,
@@ -806,30 +806,43 @@ impl InputSession {
         if let Err(error) = authorization {
             return (Err(error), sent);
         }
-        let answer = if !sent {
-            json!({"result":"definitely-not-sent","diagnostic":"bundled input frame was not sent"})
-        } else if reply["result"] == "accepted"
-            && reply["last_input"] == seq
-            && reply["data"]["written"] == true
-            && viewport.is_none_or(|revision| &reply["data"]["viewportRevision"] == revision)
-        {
-            reply
-        } else if reply["result"] == "refused" && reply["category"] == "viewport_changed" {
-            // The authenticated runtime emits this category only after the
-            // guarded frame was refused before the PTY write.
-            if viewport.is_some() && reply["last_input"] == prior {
-                json!({"result":"refused","category":"viewport_changed","last_input":prior,
-                       "diagnostic":"bundled viewport changed before the PTY write"})
-            } else {
-                json!({"result":"uncertain","diagnostic":"bundled viewport refusal did not match the input sequence"})
-            }
-        } else if reply["result"] == "refused" {
-            json!({"result":"refused","diagnostic":"bundled runtime refused the input sequence"})
-        } else {
-            json!({"result":"uncertain","diagnostic":"bundled runtime did not confirm the input frame"})
-        };
-        (Ok(answer), sent)
+        let (answer, may_have_written) = input_outcome(reply, sent, prior, seq, viewport);
+        (Ok(answer), may_have_written)
     }
+}
+
+fn input_outcome(
+    reply: Value,
+    sent: bool,
+    prior: u64,
+    seq: u64,
+    viewport: Option<&Value>,
+) -> (Value, bool) {
+    let answer = if !sent {
+        json!({"result":"definitely-not-sent","diagnostic":"bundled input frame was not sent"})
+    } else if reply["result"] == "accepted"
+        && reply["last_input"] == seq
+        && reply["data"]["written"] == true
+        && viewport.is_none_or(|revision| &reply["data"]["viewportRevision"] == revision)
+    {
+        reply
+    } else if reply["result"] == "refused" && reply["category"] == "viewport_changed" {
+        // Only the authenticated response to a guarded frame at the
+        // unchanged sequence proves that zero bytes reached the PTY.
+        if viewport.is_some() && reply["last_input"] == prior {
+            return (
+                json!({"result":"refused","category":"viewport_changed","last_input":prior,
+                    "diagnostic":"bundled viewport changed before the PTY write"}),
+                false,
+            );
+        }
+        json!({"result":"uncertain","diagnostic":"bundled viewport refusal did not match the input sequence"})
+    } else if reply["result"] == "refused" {
+        json!({"result":"refused","diagnostic":"bundled runtime refused the input sequence"})
+    } else {
+        json!({"result":"uncertain","diagnostic":"bundled runtime did not confirm the input frame"})
+    };
+    (answer, sent)
 }
 
 /// The flag authorizes withdrawing this call's intent for an exact, unsent close.
@@ -1338,6 +1351,25 @@ pub(crate) fn bind_handoff_fixture(state: &Path, previous: &Value, target: &Valu
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn guarded_input_requires_an_unchanged_sequence_to_prove_zero_bytes() {
+        let viewport = json!({"output":7,"resize":0});
+        let refusal = json!({"result":"refused","category":"viewport_changed","last_input":3});
+        let (answer, may_have_written) = input_outcome(refusal.clone(), true, 3, 4, Some(&viewport));
+        assert_eq!(answer["category"], "viewport_changed");
+        assert!(!may_have_written);
+
+        for (reply, prior, viewport) in [
+            (refusal.clone(), 2, Some(&viewport)),
+            (refusal, 3, None),
+            (json!({"result":"uncertain","last_input":4}), 3, Some(&viewport)),
+        ] {
+            let (answer, may_have_written) = input_outcome(reply, true, prior, prior + 1, viewport);
+            assert_eq!(answer["result"], "uncertain");
+            assert!(may_have_written);
+        }
+    }
 
     #[test]
     fn delegated_launch_denial_preserves_ticket_and_respects_write_fence() -> Result<()> {

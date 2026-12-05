@@ -1,4 +1,4 @@
-use super::{controller, messages, Result, NO_SEND_RECOVERY};
+use super::{controller, messages, record_scope, Result, NO_SEND_RECOVERY};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -24,7 +24,31 @@ pub(super) fn draft_nudge(row: &Value) -> Option<&Value> {
     .then_some(event)
 }
 
-const RESTORED_FIELDS: [&str; 7] = [
+pub(super) fn original_completion<'a>(
+    row: &Value,
+    scope: &str,
+    history: &'a [Value],
+) -> Option<&'a str> {
+    // Count every record that could project this round as completed, even
+    // when a second completion is still unprocessed or has the wrong scope.
+    let mut candidates = history.iter().filter(|message| {
+        message["type"] == "done"
+            && message["dispatch"] == row["dispatch"]
+            && message["attempt"] == row["attempt"]
+            && message["round"] == row["round"]
+            && message["report"] == row["report"]
+    });
+    let done = candidates.next()?;
+    if candidates.next().is_some()
+        || done["state"] != "processed"
+        || record_scope(done) != Some(scope)
+    {
+        return None;
+    }
+    done["messageId"].as_str().filter(|key| !key.is_empty())
+}
+
+const RESTORED_FIELDS: [&str; 8] = [
     "round",
     "attempt",
     "task",
@@ -32,6 +56,7 @@ const RESTORED_FIELDS: [&str; 7] = [
     "rounds",
     "executionId",
     controller::CALLBACK_REF_HASH,
+    "workstationTask",
 ];
 
 #[derive(Deserialize, Serialize)]
@@ -105,6 +130,10 @@ pub(super) fn restore(mut row: Value, proof: &str) -> Result<(Value, Value)> {
     match (event["operation"].as_str(), claims.previous) {
         (Some("continue"), Some(mut previous)) => {
             let record = row.as_object_mut().context("invalid input assignment")?;
+            ensure!(
+                !record.contains_key("workstation") || previous.contains_key("workstationTask"),
+                "zero-send proof lacks the original workstation task binding; keep the input pending"
+            );
             for name in RESTORED_FIELDS {
                 if let Some(value) = previous.remove(name) {
                     record.insert(name.to_owned(), value);
@@ -179,7 +208,8 @@ mod tests {
         let proof = "0123456789abcdef";
         let before = json!({"dispatch":"d-12345678","round":2,"attempt":"a-before",
             "scope":"synthetic","report":"first.md","rounds":[{"result":{"messageId":"original"}}],
-            "workerCallbackRefHash":"previous-reference"});
+            "workerCallbackRefHash":"previous-reference",
+            "workstation":{"fixture":"managed grant"}, "workstationTask":{"fixture":"original task"}});
         for operation in ["continue", "nudge"] {
             let mut row = before.clone();
             if operation == "continue" {
@@ -189,6 +219,7 @@ mod tests {
                 row["rounds"] = json!([]);
                 row["workerCallbackRefHash"] = json!("new-reference");
                 row["executionId"] = json!("native-launch");
+                row["workstationTask"] = json!({"fixture":"next task"});
             }
             let event = json!({"id":"i-original", "operation":operation, "result":"pending",
                 "fromRound":before["round"], "fromAttempt":before["attempt"],
@@ -210,6 +241,13 @@ mod tests {
             let mut changed = row.clone();
             changed[NO_SEND_RECOVERY]["claims"]["previous"] = json!({});
             assert!(restore(changed, proof).is_err());
+            if operation == "continue" {
+                let mut legacy = before.clone();
+                legacy.as_object_mut().unwrap().remove("workstationTask");
+                let mut pending = row.clone();
+                stage(&legacy, &mut pending, proof, 0)?;
+                assert!(restore(pending, proof).unwrap_err().to_string().contains("original workstation task binding"));
+            }
             let (mut recovered, recovered_event) = restore(row, proof)?;
             assert_eq!(recovered_event, event);
             recovered.as_object_mut().unwrap().remove("audit");

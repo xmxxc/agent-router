@@ -37,8 +37,11 @@ PREFLIGHT_ERRORS = {
 }
 CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced-after-read")
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
-RECOVERY_CASES = ("resume-recovery", "resume-unknown")
+DRAFT_RECOVERY_CASES = ("resume-recovery", "resume-response-item")
+RECOVERY_CASES = (*DRAFT_RECOVERY_CASES, "resume-unknown")
 RESUMED_RESPONSE = "Resumed turn advanced after paste. All checks passed."
+SHARED_RESPONSE_LINE = "These verification steps are identical across projects."
+RESPONSE_END = "The original task artifact is ready."
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
          *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width", *RECOVERY_CASES)
@@ -115,6 +118,17 @@ def worker(case, argv):
     deadline = time.monotonic() + 150
     rollout = None
     wrong_rollout = None
+
+    def assistant(message):
+        if case == "resume-response-item":
+            record = {"type": "response_item", "payload": {
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": message}]}}
+        else:
+            record = {"type": "event_msg", "payload": {
+                "type": "agent_message", "message": message}}
+        rollout.write(json.dumps(record) + "\n")
+
     if case in RECOVERY_CASES:
         sessions = Path(os.environ["CODEX_HOME"]) / "sessions"
         session = Path("session").read_text()
@@ -131,6 +145,8 @@ def worker(case, argv):
             return
         assert argv[-2] == session
         rollout = rollout_path.open("a", buffering=1)
+        for i in range(70):
+            assistant(f"Prior history item {i:02}")
         wrong_rollout = sessions / f"rollout-{uuid.uuid4()}.jsonl"
 
     def render():
@@ -198,11 +214,19 @@ def worker(case, argv):
             if Path("switch-view").exists() and not Path("wrong-view").exists():
                 original_history = history[:]
                 history[:] = [f"• Other thread item {i:02}" for i in range(70)] + [
-                    "", "• All checks passed.", "",
+                    "", "• A different project", f"  {SHARED_RESPONSE_LINE}", "  Different result.", "",
                 ]
                 draft = ""
                 render()
                 record("wrong-view", b"ready")
+            if Path("show-stale-view").exists() and not Path("stale-view").exists():
+                history[:] = original_history[:-2] + [""]
+                render()
+                record("stale-view", b"ready")
+            if Path("show-newest-view").exists() and not Path("newest-view").exists():
+                history[:] = original_history[:-4] + ["• Different newest response", ""]
+                render()
+                record("newest-view", b"ready")
             if Path("switch-thread").exists() and not Path("wrong-thread").exists():
                 rollout.close()
                 opening = rollout_path.read_text().splitlines()[:2]
@@ -258,11 +282,10 @@ def worker(case, argv):
         sequence += byte
         if pasting and sequence.endswith(END_PASTE):
             draft = sequence[:-len(END_PASTE)].decode()
-            if case == "resume-recovery" and draft.startswith(REMINDER_PREFIX):
+            if case in DRAFT_RECOVERY_CASES and draft.startswith(REMINDER_PREFIX):
                 # Codex progresses independently between paste and Enter.
-                history.extend([f"• {RESUMED_RESPONSE}", ""])
-                rollout.write(json.dumps({"type": "event_msg", "payload": {
-                    "type": "agent_message", "message": RESUMED_RESPONSE}}) + "\n")
+                history.extend([f"• {RESUMED_RESPONSE}", f"  {SHARED_RESPONSE_LINE}", f"  {RESPONSE_END}", ""])
+                assistant("\n".join((RESUMED_RESPONSE, SHARED_RESPONSE_LINE, RESPONSE_END)))
             if case in ("continue-draft", "draft", "reply-draft"):
                 draft = "[Pasted Content " + str(len(draft)) + " chars]"
             if case == "missing-space":
@@ -555,6 +578,14 @@ def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, 
     (root / "switch-view").touch()
     wait_for((root / "wrong-view").exists)
     wait_for(lambda: "Other thread item" in read()["data"]["text"])
+    blocked("the visible Codex history does not match the original rollout")
+    (root / "show-stale-view").touch()
+    wait_for((root / "stale-view").exists)
+    wait_for(lambda: RESUMED_RESPONSE in read()["data"]["text"] and RESPONSE_END not in read()["data"]["text"])
+    blocked("the visible Codex history does not match the original rollout")
+    (root / "show-newest-view").touch()
+    wait_for((root / "newest-view").exists)
+    wait_for(lambda: "Different newest response" in read()["data"]["text"])
     blocked("the visible Codex history does not match the original rollout")
     (root / "switch-thread").touch()
     wait_for((root / "wrong-thread").exists)

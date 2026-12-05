@@ -557,7 +557,7 @@ fn find_owned_rollout(
 pub(super) struct DraftHistory {
     binding: crate::bundled::RuntimeBinding,
     rollout: OwnedRollout,
-    latest_response: String,
+    transcript: Vec<DraftEntry>,
 }
 
 impl DraftHistory {
@@ -569,8 +569,8 @@ impl DraftHistory {
             .context("could not verify the original live Codex rollout")?;
         let bytes = rollout.stamp.2;
         rollout.file.rewind()?;
-        let latest_response = read_draft_history(&mut rollout.file, bytes, reminder)?;
-        let proof = Self { binding, rollout, latest_response };
+        let transcript = read_draft_history(&mut rollout.file, bytes, reminder)?;
+        let proof = Self { binding, rollout, transcript };
         proof.recheck(row)?;
         Ok(proof)
     }
@@ -588,29 +588,81 @@ impl DraftHistory {
     }
 
     pub(super) fn matches_viewport(&self, rows: &[&str]) -> bool {
-        // A retained rollout descriptor alone does not prove which
-        // conversation the composer is showing after an in-app switch.
-        rows.iter()
-            .rev()
-            .filter(|row| !row.is_empty())
-            .take(8)
-            .filter_map(|row| row.strip_prefix("• ").or_else(|| row.strip_prefix("  ")))
-            .any(|row| {
-                let row = row.trim();
-                // Short acknowledgments can be shared by unrelated threads.
-                row.chars().take(32).count() == 32
-                    && self.latest_response.lines().any(|text| text.contains(row))
-            })
+        matches_draft_viewport(&self.transcript, rows)
     }
 }
 
-fn read_draft_history(file: impl Read, bytes: u64, reminder: &str) -> Result<String> {
+#[derive(PartialEq, Eq)]
+struct DraftEntry {
+    assistant: bool,
+    text: String,
+}
+
+fn matches_draft_viewport(transcript: &[DraftEntry], rows: &[&str]) -> bool {
+    // A few stock acknowledgments can be identical across conversations.
+    if !transcript.last().is_some_and(|entry| {
+        let text = entry.text.trim();
+        entry.assistant && text.strip_prefix("• ").unwrap_or(text).chars().take(32).count() == 32
+    }) {
+        return false;
+    }
+    let rows: Vec<_> = rows.iter().copied().filter(|row| !row.is_empty()).collect();
+    let mut remaining = rows.as_slice();
+    let mut newest = None;
+    let mut distinct = false;
+    // The last visible entry must be the complete newest response. Every
+    // material row must agree in order, with clipping allowed at the top.
+    // Only exact plain-text rendering is supported. Other layouts fail closed.
+    for entry in transcript.iter().rev() {
+        if remaining.is_empty() {
+            return distinct;
+        }
+        let end = remaining.len();
+        let mut lines = entry
+            .text
+            .lines()
+            .rev()
+            .map(|line| line.trim_end_matches(' '))
+            .filter(|line| !line.is_empty())
+            .peekable();
+        if lines.peek().is_none() {
+            return false;
+        }
+        while let Some(line) = lines.next() {
+            let Some((&row, rest)) = remaining.split_last() else {
+                return distinct;
+            };
+            remaining = rest;
+            let matched = if lines.peek().is_some() {
+                row.strip_prefix("  ") == Some(line)
+            } else if entry.assistant {
+                row.strip_prefix("• ") == Some(line) || (line.starts_with("• ") && row == line)
+            } else {
+                row.strip_prefix(['›', '»']).and_then(|body| body.strip_prefix(' ')) == Some(line)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        // A cropped or repeated response alone cannot identify the transcript.
+        let shown = &rows[remaining.len()..end];
+        if let Some(newest) = newest {
+            distinct |= shown != newest;
+        } else {
+            newest = Some(shown);
+        }
+    }
+    distinct && remaining.is_empty()
+}
+
+fn read_draft_history(file: impl Read, bytes: u64, reminder: &str) -> Result<Vec<DraftEntry>> {
     const MAX_HISTORY: u64 = 32 * 1024 * 1024;
     const MAX_RECORD: u64 = 4 * 1024 * 1024;
     ensure!(bytes <= MAX_HISTORY, "Codex rollout exceeds the draft recovery read limit");
     let mut reader = BufReader::new(file).take(bytes);
     let mut line = Vec::new();
-    let mut latest_response = None;
+    let mut transcript = Vec::new();
+    let mut previous_event = None;
     while reader.limit() > 0 {
         line.clear();
         (&mut reader).take(MAX_RECORD + 1).read_until(b'\n', &mut line)?;
@@ -618,23 +670,71 @@ fn read_draft_history(file: impl Read, bytes: u64, reminder: &str) -> Result<Str
             .filter(|_| line.len() as u64 <= MAX_RECORD)
             .context("Codex rollout has an incomplete or unreadable record")?;
         let payload = &record["payload"];
-        if record["type"] == "event_msg" && payload["type"] == "user_message" {
-            let message = payload["message"].as_str().context("invalid Codex user message")?;
-            ensure!(message != reminder, "the nudge already occurs in the original Codex rollout");
-        } else if record["type"] == "event_msg" && payload["type"] == "agent_message" {
-            latest_response = payload["message"].as_str().map(str::to_owned);
-        } else if record["type"] == "response_item"
-            && payload["type"] == "message" && payload["role"] == "user"
-        {
-            let parts = payload["content"].as_array().context("invalid Codex user content")?;
-            let text = parts.iter().filter_map(|part| part["text"].as_str());
+        let (assistant, event, text) = match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("event_msg"), Some("user_message" | "agent_message")) => (
+                payload["type"] == "agent_message",
+                true,
+                payload["message"].as_str().context("invalid Codex message")?.to_owned(),
+            ),
+            (Some("response_item"), Some("message")) => {
+                let (assistant, kind) = match payload["role"].as_str() {
+                    Some("assistant") => (true, "output_text"),
+                    Some("user") => (false, "input_text"),
+                    _ => {
+                        previous_event = None;
+                        continue;
+                    }
+                };
+                let parts = payload["content"].as_array().context("invalid Codex message content")?;
+                let mut text = String::new();
+                let mut plain = true;
+                for part in parts {
+                    if part["type"] == kind {
+                        let part = part["text"].as_str().context("invalid Codex message text")?;
+                        ensure!(
+                            assistant || part != reminder,
+                            "the nudge already occurs in the original Codex rollout"
+                        );
+                        text.push_str(part);
+                    } else if !assistant && part["type"] == "input_image" {
+                        // An image cannot attest to any corresponding text-only viewport row.
+                        plain = false;
+                    } else {
+                        anyhow::bail!("unsupported Codex message content");
+                    }
+                }
+                if !plain {
+                    ensure!(text != reminder, "the nudge already occurs in the original Codex rollout");
+                    text.clear();
+                }
+                (assistant, false, text)
+            }
+            _ => {
+                previous_event = None;
+                continue;
+            }
+        };
+        if !assistant {
             ensure!(
-                !text.clone().any(|part| part == reminder) && text.collect::<String>() != reminder,
+                text != reminder,
                 "the nudge already occurs in the original Codex rollout"
             );
         }
+        let entry = DraftEntry { assistant, text };
+        // Coalesce adjacent copies from the two representations. Preserve
+        // repeated messages across other records or within one representation.
+        if previous_event == Some(!event) && transcript.last() == Some(&entry) {
+            previous_event = None;
+        } else {
+            transcript.push(entry);
+            previous_event = Some(event);
+        }
     }
-    latest_response.context("Codex rollout has no recent response to match to the viewport")
+    ensure!(
+        transcript.last().is_some_and(|entry| entry.assistant),
+        "Codex rollout has no recent response to match to the viewport"
+    );
+    Ok(transcript)
 }
 
 #[cfg(test)]
@@ -645,10 +745,16 @@ fn draft_recovery_requires_complete_history_without_the_nudge() -> Result<()> {
     let reply = |text| json!({"type":"response_item","payload":{"type":"message","role":"user",
         "content":[{"type":"input_text","text":text}]}});
     let response = json!({"type":"event_msg","payload":{"type":"agent_message","message":"resumed turn response"}});
+    let (start, end) = nudge.split_at("[router] ".len());
+    let with_image = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+        {"type":"input_text","text":start}, {"type":"input_image"}, {"type":"input_text","text":end}
+    ]}});
     for (suffix, absent) in [
-        (format!("{}\n{}\n", line("opening"), reply("unrelated")), true),
+        (String::new(), true),
+        (format!("{}\n{}\n", line("opening"), reply("unrelated")), false),
         (format!("{}\n", line(nudge)), false),
         (format!("{}\n", reply(nudge)), false),
+        (format!("{with_image}\n{response}\n"), false),
         (format!("{}", line("unrelated")), false),
         (String::from("broken\n"), false),
     ] {
@@ -658,6 +764,50 @@ fn draft_recovery_requires_complete_history_without_the_nudge() -> Result<()> {
             absent
         );
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn draft_recovery_matches_the_entire_latest_viewport() -> Result<()> {
+    let old = "An earlier distinct reply";
+    let common = "These verification steps are identical across projects.";
+    let first = "The original task completed.";
+    let last = "The original artifact is ready.";
+    let response = format!("{first}\n{common}\n{last}");
+    let item = |parts: Vec<&str>| json!({"type":"response_item","payload":{
+        "type":"message","role":"assistant","content":parts.into_iter()
+            .map(|text| json!({"type":"output_text","text":text})).collect::<Vec<_>>()
+    }});
+    let event = |text: &str| json!({"type":"event_msg","payload":{"type":"agent_message","message":text}});
+    let (head, tail) = response.split_at(first.len());
+    let first = format!("• {first}");
+    let middle = format!("  {common}");
+    let last = format!("  {last}");
+    for both_shapes in [false, true] {
+        let mut history = format!("{}\n{}\n", item(vec![old]), item(vec![head, tail]));
+        if both_shapes {
+            history.push_str(&format!("{}\n", event(&response)));
+        }
+        let proof = read_draft_history(history.as_bytes(), history.len() as u64, "reminder")?;
+        let old = format!("• {old}");
+        assert!(matches_draft_viewport(&proof, &[&old, "", &first, &middle, &last, ""]));
+        for wrong in [
+            vec!["• Other opening", "• Other reply", &middle, "  Other result"],
+            vec![&old, &first, &middle],
+            vec!["• Other opening", &first, &middle, &last],
+            vec![&old, &first, &middle, &last, "• Different newest response"],
+            vec![&first, &middle, &last],
+        ] {
+            assert!(!matches_draft_viewport(&proof, &wrong));
+        }
+        history.push_str(&format!("{}\n", item(vec!["A newer response in the signed rollout"])));
+        let advanced = read_draft_history(history.as_bytes(), history.len() as u64, "reminder")?;
+        assert!(!matches_draft_viewport(&advanced, &[&old, &first, &middle, &last]));
+    }
+    let generic = format!("{}\n{}\n", event("Sure"), event("Done"));
+    let transcript = read_draft_history(generic.as_bytes(), generic.len() as u64, "reminder")?;
+    assert!(!matches_draft_viewport(&transcript, &["• Sure", "• Done"]));
     Ok(())
 }
 
