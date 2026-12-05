@@ -253,20 +253,32 @@ def report_relay_evidence(direct, queue, **details):
     return 0 if status == "passed" else PLATFORM_REFUSAL_EXIT
 
 
-def queue_outcomes(cli, root, host, task, decoy):
+def queue_outcomes(cli, root, host, task, decoy, home, thread):
     state = root / "queue state"
     calls = root / "queue outcomes.jsonl"
-    opts = dict(WFC_STATE=str(state), WFC_FIXTURE_QUEUE=str(calls))
+    opts = dict(WFC_STATE=str(state), WFC_FIXTURE_QUEUE=str(calls), CODEX_HOME=str(home))
+    # Explicit queue claims use their original Codex home's socket for readback.
+    # This fixture home has a rollout and deliberately lacks the socket directory.
+    assert not (home / "app-server-control").exists(), home
 
     def publish(scope):
         return publish_done(cli, task.parent, task, host, scope, opts)
 
-    def relay(scope, **changes):
-        result = cli("relay", "--codex", "--queue", "--scope", scope, "--for", "1.2",
+    def relay(scope, duration="1.2", **changes):
+        result = cli("relay", "--codex", "--queue", "--scope", scope, "--for", duration,
                      check=False, changes=dict(opts, **changes))
-        assert result.returncode == 0, result
+        assert result.returncode == 0 and result.stdout == "", result
         assert "fixture-private-receipt" not in result.stderr, result.stderr
+        assert "队列𐐷" not in result.stderr, result.stderr
+        assert "fixture-raw-queue-diagnostic" not in result.stderr, result.stderr
         return result.stderr
+
+    def assert_missing_readback(log, message_id):
+        prefix = (f'router relay: cannot check pending ["{message_id}"] in Codex thread {thread}: '
+                  "open Windows Codex socket directory: ")
+        lines = log.splitlines()
+        assert lines and all(line.startswith(prefix) and line.endswith(("(os error 2)", "(os error 3)"))
+                             for line in lines), log
 
     def receipt_status(dispatch, message_id, state_name):
         row, = cli("status", "--dispatch", dispatch, changes=opts)["dispatches"]
@@ -287,14 +299,22 @@ def queue_outcomes(cli, root, host, task, decoy):
     assert (ack["messageId"], ack["state"]) == (message_id, "processed"), ack
 
     expected = [message_id]
-    for mode, diagnostic in [("utf8", "os error 5"), ("invalid", "not UTF-8")]:
+    for mode in ("utf8", "invalid"):
         dispatch, message_id = publish(mode)
-        result = relay(mode, WFC_FIXTURE_QUEUE_MODE=mode)
-        assert "unconfirmed" in result and diagnostic in result and message_id not in result, result
-        receipt_status(dispatch, message_id, "unknown")
-        assert not relay(mode)
-        receipt_status(dispatch, message_id, "unknown")
+        result = relay(mode, duration="3", WFC_FIXTURE_QUEUE_MODE=mode)
+        submission, _, readback = result.partition("\n")
+        prefix = "router relay: Codex queue result is unconfirmed: "
+        if mode == "utf8":
+            assert submission.startswith(prefix) and submission.endswith("(os error 5)"), result
+        else:
+            assert submission == prefix + "output is not UTF-8", result
+        assert message_id not in submission, result
+        assert_missing_readback(readback, message_id)
+        unknown = receipt_status(dispatch, message_id, "unknown")
+        assert_missing_readback(relay(mode), message_id)
         assert cli("ack", message_id, check=False, changes=opts).returncode != 0
+        after = receipt_status(dispatch, message_id, "unknown")
+        assert after["statusVersion"] == unknown["statusVersion"], after
         expected.append(message_id)
 
     deliveries = calls.read_text(encoding="utf-8").splitlines()
@@ -596,7 +616,7 @@ def main(candidate, root, queue_only=False, require_staging_job=None, direct_soc
     if direct_socket_only:
         direct = direct_sockets(cli, root, host, task, home, thread)
         return report_relay_evidence(direct, {"status": "not_run"})
-    queue_evidence = queue_outcomes(cli, root, host, task, decoy)
+    queue_evidence = queue_outcomes(cli, root, host, task, decoy, home, thread)
     for suffix in (".pending", ".json"):
         for kind in ("directory", "exclusive"):
             generation_neighbor(cli, root, task, host, suffix, kind)

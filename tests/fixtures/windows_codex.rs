@@ -75,7 +75,7 @@ fn main() {
             match env::var("WFC_FIXTURE_QUEUE_MODE").as_deref() {
                 Ok("utf8") => {
                     eprintln!(
-                        "Error: failed to start embedded app server: 拒绝访问。 (os error 5)"
+                        "Error: failed to start embedded app server: 拒绝访问。 fixture-raw-queue-diagnostic (os error 5)"
                     );
                     eprintln!("fixture-private-receipt {}", args[5]);
                     std::process::exit(1);
