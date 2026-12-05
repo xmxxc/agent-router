@@ -61,6 +61,8 @@ wfc status --active
 
 Linux 宿主派发默认使用同一可执行文件中的 bundled 后端。普通登录用户可直接派发，wfc 通过该用户的 systemd 管理器为每次派发启动一个临时 guardian 服务。派发命令返回后 worker 继续运行，关闭后 guardian 结束并释放此次服务。也可以设置 `WFC_BUNDLED_CGROUP_ROOT`，使用已授权给当前用户的可写 cgroup v2 委派子树。两种方式都要求内核支持 `cgroup.kill` 和创建、迁入子组。用户管理器或委派不可用时会显示诊断。客户端重开后，可按原派发号、attempt 和票据查询、回报和关闭。
 
+工位内的 bundled 派发若在启动前检查阶段报 `bundled_delegation_unavailable`，可由有权查询该状态目录的一方运行 `wfc status --dispatch ID`，使用错误中给出的派发号。该记录的 `create.result` 为 `definitely-not-sent`，`worker.state` 为 `not_started`，表示本次子任务尚未启动。工位应在原有回报中说明子任务需求，由已授权的宿主控制器核对项目、目标工位、任务和运行时授权后发起新的派发。宿主控制器按新派发的标识跟踪子任务，并按该子任务实际返回的消息号确认回报。
+
 宿主可选 codex、opencode 或 claude，`--launch-config` 或 `WFC_LAUNCH_CONFIG` 指向包含 env 和 hosts 的 JSON 配置。每个宿主可指定 command、runtime 参数数组及 env。完整参数见 `wfc dispatch --help`。
 
 旧 tmux 派工和消息作为只读历史保留。用 `wfc status` 或 `wfc status --dispatch ID` 查看原消息号、轮次、报告和持久回执。在线情况显示未知，已绑定的退出凭据仍可显示退出码。已退役轮次的消息不会被重新领取或确认，点名回收只提供只读预览。
@@ -141,6 +143,8 @@ bundled 回复适用于当前 Codex 会话中可识别的输入框。先在原�
 原始派工参数重复提交时沿用原派工号。已核实分配与请求的首派或重放回执包含顶层 `result`，结果为 `accepted` 时退出 0，其余启动结果退出非零。命令参数、所有者或占用记录在核验阶段即失败时，错误文本可直接写到 stderr。重放标记 `duplicate: true`，展示原启动及其会话字段。旧回执缺少原会话时省略 `hostSession`。后端启动意图前的中断可按原号和原任务内容恢复，控制器也可 `close` 并退役经证明尚未提交的 reservation。已退役派工保留原号和终态。启动意图已经登记时，读取原票据的签名证据。阶段标明挂载就绪、总控授权、实际进入 Codex 或已证实未执行，缺证据则保持 `uncertain`，启动回执的 `worker.state` 为 `unknown`。挂载检查拒绝时，控制器可在原启动票据中查看阶段和可用的数字 errno。续派、恢复和输入提交重新核对原工位。已运行的工位若到期、被撤回或 owner 换代，会由原执行组清理。已证实未执行且已确认清理时，可按原号 `close` 并记录工位释放。恢复也可凭原执行和替换票据的签名证据将替换轮次结算为 `definitely-not-sent`，同号重放沿用该结算。
 
 工位内用 `"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"` 回报。原收件箱生成可重放的数字回执。在 `wait` 和 `status` 的回执中，`reportSnapshot` 提供受控报告副本、SHA-256 和大小，读取报告时使用该副本。它也属于 scoped 回执的 canonical 正文。ACK 沿用原数值或稳定消息号，正文沿用排序、分隔符保留空格的 UTF-8 JSON。
+
+受管工位的回调只接收本轮 `done` 和 `ask`。派发受管工位需要控制器对目标 scope 的有效授权及获准的启动能力。若部署要让工位提交结构化派工请求，还需配置能验证请求来源和目标绑定的可信宿主入口。
 
 回执包含 dispatch、round、attempt、host、backend、scope、role、label 和报告绝对路径。省略 scope 会分配新值。默认 role 来自报告目录名最后一个连字符后的部分。Codex 的 git/network 开关作用于宿主参数，OpenCode 和 Claude 的回执会说明这些开关的处理结果。
 

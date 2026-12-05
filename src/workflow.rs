@@ -453,7 +453,9 @@ impl<'a> Dispatch<'a> {
                         if let Err(error) = crate::bundled::require_delegation() {
                             let failure = workstation::Preflight {
                                 category: "bundled_delegation_unavailable",
-                                diagnostic: format!("{error:#}"),
+                                diagnostic: format!(
+                                    "{error:#}. An isolated worker should report the task to its authorized host controller for dispatch."
+                                ),
                             };
                             if request.is_some() && previous.as_ref().is_some_and(|row| row["createPending"] == true) {
                                 record["create"] = json!({"result":"definitely-not-sent","category":failure.category,

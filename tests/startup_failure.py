@@ -85,6 +85,27 @@ class StartupFailure(unittest.TestCase):
         self.assertFalse(self.cli("wait", "--scope", message["scope"], "--timeout", "0", code=3)["messages"])
         return public
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux bundled delegation preflight")
+    def test_bundled_delegation_preflight_points_isolated_worker_to_host_controller(self):
+        # An empty ordinary directory is never a cgroup delegation.
+        unavailable = self.cwd / "not-a-cgroup"
+        unavailable.mkdir()
+        error = self.deploy("isolated-worker", ["/bin/false"], host="codex", code=1,
+                            extra={"WFC_BUNDLED_CGROUP_ROOT": str(unavailable)})
+        row, = self.cli("status")["dispatches"]
+        self.assertIn(f"dispatch {row['dispatch']} preflight", error)
+        create = row["create"]
+        self.assertEqual((create["result"], create["category"]),
+                         ("definitely-not-sent", "bundled_delegation_unavailable"))
+        self.assertIn("expected cgroup v2 filesystem", create["diagnostic"])
+        guidance = "An isolated worker should report the task to its authorized host controller for dispatch."
+        self.assertIn(guidance, error)
+        self.assertIn(guidance, create["diagnostic"])
+        self.assertEqual(row["worker"], {"state": "not_started", "exit_code": None, "signal": None})
+        self.assertIs(row["backendAlive"], False)
+        self.assertIsNone(row["backendHandle"])
+        self.assertFalse((self.state / "bundled").exists())
+
     def test_controlled_failures_and_completion(self):
         self.deploy("missing", [str(self.cwd / SECRET)], code=1)
         message = self.wait("missing")
