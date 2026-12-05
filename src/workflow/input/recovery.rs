@@ -3,6 +3,27 @@ use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+pub(super) const PENDING_INPUT: &str =
+    "input is pending or uncertain; verify the prior input before retrying";
+
+pub(super) fn draft_nudge(row: &Value) -> Option<&Value> {
+    let mut claims = super::assignment::unresolved_inputs(row);
+    let event = claims.next()?;
+    (claims.next().is_none()
+        && event["operation"] == "nudge"
+        && event["result"] == "uncertain"
+        && event["inputResult"] == super::backend::BUNDLED_ENTER_NOT_SENT
+        && event["id"].is_string()
+        && event["round"] == row["round"]
+        && event["attempt"] == row["attempt"]
+        && event["round"] == event["fromRound"]
+        && event["attempt"] == event["fromAttempt"]
+        && event["message"].is_null()
+        && event["inputEvidence"].is_null()
+        && event["text"].as_str().is_some_and(|text| !text.is_empty()))
+    .then_some(event)
+}
+
 const RESTORED_FIELDS: [&str; 7] = [
     "round",
     "attempt",

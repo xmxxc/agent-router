@@ -372,6 +372,7 @@ pub(super) fn unresolved_lifecycle(row: &Value) -> Option<&Value> {
     row["audit"].as_array()?.iter().rev().find(|event| {
         matches!(event["result"].as_str(), Some("pending" | "uncertain"))
             && !handoff_preflight(event)
+            && !recovered_draft(row, event)
     })
 }
 
@@ -518,12 +519,39 @@ fn attempt_lock_file(state: &Path, row: &Value) -> Result<File> {
 }
 
 pub(super) fn input_unresolved(row: &Value) -> bool {
-    row["audit"].as_array().into_iter().flatten().any(|event| {
+    unresolved_inputs(row).any(|event| {
+        event["round"] == row["round"] && event["attempt"] == row["attempt"]
+    })
+}
+
+pub(super) fn unresolved_inputs(row: &Value) -> impl Iterator<Item = &Value> {
+    row["audit"].as_array().into_iter().flatten().filter(|event| {
         matches!(event["operation"].as_str(), Some("continue" | "nudge"))
             && matches!(event["result"].as_str(), Some("pending" | "uncertain"))
-            && event["round"] == row["round"]
-            && event["attempt"] == row["attempt"]
+            && !recovered_draft(row, event)
     })
+}
+
+fn recovered_draft(row: &Value, event: &Value) -> bool {
+    event["operation"] == "nudge"
+        && event["inputResult"] == "enter-not-sent"
+        && event["id"].is_string()
+        && row["audit"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip_while(|prior| *prior != event)
+            .skip(1)
+            .any(|later| {
+                later["operation"] == "continue"
+                    && later["result"] == "accepted"
+                    && later["recoversDraft"] == event["id"]
+                    && later["fromRound"] == event["round"]
+                    && later["fromAttempt"] == event["attempt"]
+                    && later["attempt"] != event["attempt"]
+                    && event["round"].as_u64().and_then(|round| round.checked_add(1))
+                        == later["round"].as_u64()
+            })
 }
 
 #[cfg(test)]

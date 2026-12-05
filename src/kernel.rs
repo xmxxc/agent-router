@@ -198,24 +198,31 @@ fn write_pty(writer: &mut dyn Write, fd: RawFd, mut bytes: &[u8]) -> io::Result<
 }
 
 #[cfg(target_os = "linux")]
-fn write_guarded_enter(
+fn write_guarded_input(
     fd: RawFd,
     viewport: &Mutex<ViewportRevision>,
     expected: ViewportRevision,
-    write: impl FnOnce() -> io::Result<()>,
+    bytes: &[u8],
+    writer: &mut dyn Write,
 ) -> io::Result<bool> {
     let revision = viewport.lock().unwrap();
     // The application may have emitted a redraw that the reader has not yet
-    // obtained. Check the nonblocking master before writing the one Enter byte.
+    // obtained. Check the nonblocking master before the guarded write.
     if *revision != expected
         || pty_events(fd, libc::POLLIN | libc::POLLOUT, 0).ok() != Some(libc::POLLOUT)
     {
         return Ok(false);
     }
-    match write() {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-        Err(error) => Err(error),
+    loop {
+        match writer.write(bytes) {
+            Ok(written) if written == bytes.len() => return Ok(true),
+            // A partial frame can occupy the draft. Never report it as a
+            // viewport refusal, which promises that zero bytes were written.
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -278,11 +285,12 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
             // query response is one FIFO item; their bytes cannot interleave.
             let written = match request.viewport {
                 #[cfg(target_os = "linux")]
-                Some(expected) => write_guarded_enter(
+                Some(expected) => write_guarded_input(
                     write_readiness.as_raw_fd(),
                     &write_viewport,
                     expected,
-                    || pty_writer.write_all(&request.bytes),
+                    &request.bytes,
+                    &mut *pty_writer,
                 ),
                 #[cfg(not(target_os = "linux"))]
                 Some(_) => Ok(false),
@@ -484,6 +492,7 @@ fn handle(
                     output: unit.rendered_output,
                     resize: unit.writer.viewport.lock().unwrap().resize,
                 });
+                snapshot["guardedPaste"] = json!(cfg!(target_os = "linux"));
             }
             Ok(Some(snapshot))
         }
@@ -494,10 +503,13 @@ fn handle(
             let viewport = if v["ifViewport"].is_null() {
                 None
             } else {
-                ensure!(
-                    cfg!(target_os = "linux") && text == "\r",
-                    "guarded_input_requires_linux_enter"
-                );
+                let paste = text.strip_prefix("\x1b[200~")
+                    .and_then(|body| body.strip_suffix("\x1b[201~"))
+                    .is_some_and(|body| {
+                        !body.is_empty() && body.len() <= 4000 && !body.chars().any(char::is_control)
+                    });
+                ensure!(cfg!(target_os = "linux") && (text == "\r" || paste),
+                    "guarded_input_requires_linux_enter_or_paste");
                 ensure!(!unit.eof && unit.read_error.is_none(), "viewport_closed");
                 Some(serde_json::from_value(v["ifViewport"].clone())?)
             };
@@ -658,19 +670,27 @@ mod tests {
         let (mut master, mut slave) = test_pty()?;
         let original = ViewportRevision::default();
         let revision = Mutex::new(original);
-        assert!(write_guarded_enter(
+        assert!(write_guarded_input(
             master.as_raw_fd(),
             &revision,
             original,
-            || Ok(())
+            b"x",
+            &mut io::sink(),
         )?);
+        let mut short = &mut [0][..];
+        assert_eq!(
+            write_guarded_input(master.as_raw_fd(), &revision, original, b"xy", &mut short)
+                .unwrap_err().kind(),
+            io::ErrorKind::WriteZero,
+        );
         slave.write_all(b"new draft")?;
         pty_events(master.as_raw_fd(), libc::POLLIN, 1000)?;
-        assert!(!write_guarded_enter(
+        assert!(!write_guarded_input(
             master.as_raw_fd(),
             &revision,
             original,
-            || panic!("unread redraw")
+            b"x",
+            &mut short,
         )?);
         // Once the reader takes the bytes off the master, its new revision
         // continues to fence an Enter that had already been queued.
@@ -678,11 +698,12 @@ mod tests {
         master.read_exact(&mut redraw)?;
         assert_eq!(&redraw, b"new draft");
         revision.lock().unwrap().output += 1;
-        assert!(!write_guarded_enter(
+        assert!(!write_guarded_input(
             master.as_raw_fd(),
             &revision,
             original,
-            || panic!("queued redraw")
+            b"x",
+            &mut short,
         )?);
         Ok(())
     }

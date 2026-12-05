@@ -816,9 +816,8 @@ impl InputSession {
             reply
         } else if reply["result"] == "refused" && reply["category"] == "viewport_changed" {
             // The authenticated runtime emits this category only after the
-            // kernel refused without writing. Keep the proof only if the
-            // runtime still reports the exact sequence before this Enter.
-            if viewport.is_some() && text == "\r" && reply["last_input"] == prior {
+            // guarded frame was refused before the PTY write.
+            if viewport.is_some() && reply["last_input"] == prior {
                 json!({"result":"refused","category":"viewport_changed","last_input":prior,
                        "diagnostic":"bundled viewport changed before the PTY write"})
             } else {

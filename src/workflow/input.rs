@@ -165,10 +165,17 @@ impl<'a> Request<'a> {
             _ => None,
         };
         let original_unresolved = assignment::input_unresolved(&original);
+        let original_draft = match self.action {
+            Action::Continue { .. } => recovery::draft_nudge(&original),
+            Action::Nudge(_) => None,
+        };
         let initial_replay = replay_index(&original, &self.action, nudge.as_deref(), self.key)?;
         ensure!(
-            !original_unresolved || initial_replay.is_some() || self.no_send_proof.is_some(),
-            "input is pending or uncertain; verify the prior input before retrying"
+            !original_unresolved
+                || original_draft.is_some()
+                || initial_replay.is_some()
+                || self.no_send_proof.is_some(),
+            recovery::PENDING_INPUT
         );
         let (_scope, _execution) =
             lock_input(&state, &original, scope, token.as_deref(), operation)?;
@@ -287,6 +294,7 @@ impl<'a> Request<'a> {
                 let event_fields = event.as_object_mut().context("invalid input audit")?;
                 event_fields.remove("diagnostic");
                 event_fields.remove("inputResult");
+                event_fields.remove("draftResult");
                 if let Some(restore) = viewport_restore {
                     event_fields.insert("viewportRestore".into(), restore);
                 }
@@ -301,10 +309,15 @@ impl<'a> Request<'a> {
             }
             return Ok(input_response(self.dispatch, &event, true));
         }
+        let draft_nudge =
+            original_draft.filter(|event| recovery::draft_nudge(&current) == Some(event));
         ensure!(
-            !original_unresolved && !assignment::input_unresolved(&current),
-            "input is pending or uncertain; verify the prior input before retrying"
+            draft_nudge.is_some() || (!original_unresolved && !assignment::input_unresolved(&current)),
+            recovery::PENDING_INPUT
         );
+        let prior_reminder = draft_nudge
+            .and_then(|event| event["text"].as_str())
+            .map(reminder_prompt);
         ensure!(same_round, "assignment changed while waiting for input");
         ensure!(
             assignment::unresolved_resume(&current).is_none(),
@@ -349,6 +362,17 @@ impl<'a> Request<'a> {
             );
             let history =
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
+            if let Some(old) = draft_nudge {
+                ensure!(
+                    history.iter().any(|message| message["type"] == "done"
+                        && message["dispatch"] == current["dispatch"]
+                        && message["attempt"] == current["attempt"] && message["round"] == current["round"]
+                        && message["report"] == current["report"])
+                        && !recovery::history_conflicts(old, &history)?,
+                    "{} (missing current done receipt or conflicting nudge receipt)",
+                    recovery::PENDING_INPUT
+                );
+            }
             let earlier_reminders = if operation == "nudge" {
                 history
                     .iter()
@@ -368,6 +392,9 @@ impl<'a> Request<'a> {
             let mut event = json!({"id":format!("i-{}", Uuid::new_v4().simple()),
                 "operation":operation, "result":"pending", "ownerGeneration":generation,
                 "fromRound":current["round"], "fromAttempt":current["attempt"]});
+            if let Some(old) = draft_nudge {
+                event["recoversDraft"] = old["id"].clone();
+            }
             let text = match self.action {
                 Action::Continue { task, report } => {
                     ensure!(
@@ -428,7 +455,7 @@ impl<'a> Request<'a> {
                     if let Some(key) = self.key {
                         event["requestKey"] = json!(key);
                     }
-                    format!("[router] Message from the controller: {text}")
+                    reminder_prompt(text)
                 }
             };
             event["round"] = next["round"].clone();
@@ -466,6 +493,12 @@ impl<'a> Request<'a> {
             );
             let history =
                 view::merged_history(&current, messages::history(&state, self.dispatch)?)?;
+            if let Some(old) = draft_nudge {
+                ensure!(
+                    !recovery::history_conflicts(old, &history)?,
+                    recovery::PENDING_INPUT
+                );
+            }
             let mut projected = current.clone();
             projected["worker"] = worker.clone();
             view::project(&mut projected, &history, Some(true), false)?;
@@ -503,6 +536,7 @@ impl<'a> Request<'a> {
                 operation,
                 text: &text,
                 earlier_reminders,
+                prior_reminder: prior_reminder.as_deref(),
             },
             &mut prepare,
             &check_write,
@@ -589,6 +623,9 @@ impl<'a> Request<'a> {
         let enter_not_sent = answer["result"] == backend::BUNDLED_ENTER_NOT_SENT;
         if enter_not_sent {
             event["inputResult"] = json!(backend::BUNDLED_ENTER_NOT_SENT);
+            event["draftResult"] = json!("may-remain");
+        } else if outcome == "uncertain" {
+            event["inputResult"] = json!("uncertain");
         }
         if outcome == "accepted" {
             event["message"] = json!(inbox.publish_worker_input(&next, &event)?);
@@ -629,6 +666,7 @@ struct BundledSend<'a> {
     operation: &'a str,
     text: &'a str,
     earlier_reminders: usize,
+    prior_reminder: Option<&'a str>,
 }
 
 fn submit_bundled(
@@ -637,7 +675,14 @@ fn submit_bundled(
     check_write: &dyn Fn() -> Result<()>,
 ) -> (Result<Value>, bool) {
     if send.operation == "continue" {
-        backend::submit_bundled_continue(send.state, send.row, send.text, prepare, check_write)
+        backend::submit_bundled_continue(
+            send.state,
+            send.row,
+            send.text,
+            send.prior_reminder,
+            prepare,
+            check_write,
+        )
     } else {
         backend::submit_bundled_nudge(
             send.state,
@@ -705,7 +750,7 @@ fn replay_index(
         );
         return Ok(audit.iter().rposition(|event| {
             matches(event)
-                && (event["result"] == "accepted"
+                && (matches!(event["result"].as_str(), Some("accepted" | "uncertain"))
                     || (event["result"] == "pending"
                         && event["round"] == row["round"]
                         && event["attempt"] == row["attempt"]))
@@ -762,6 +807,10 @@ fn nudge_text(text: &str) -> Result<String> {
         "a trailing scroll arrow cannot be verified before sending"
     );
     Ok(text.to_owned())
+}
+
+fn reminder_prompt(text: &str) -> String {
+    format!("[router] Message from the controller: {text}")
 }
 
 pub(super) fn authorized_generation(
