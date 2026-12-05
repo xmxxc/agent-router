@@ -2,8 +2,9 @@
 use super::{wire, *};
 use crate::workflow::{
     controller,
-    workstation::{self, Grant},
+    workstation::{self, Grant, ScanLimit},
 };
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::fd::AsRawFd;
@@ -217,31 +218,20 @@ struct Scan {
 
 impl Scan {
     fn entry(&mut self) -> Result<()> {
-        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
-            workstation::failure(
-                workstation::SCAN_LIMIT,
-                "workstation tree exceeds entry limit",
-            )
-        })?;
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(ScanLimit::TreeEntries)?;
         self.check_deadline()
     }
 
     fn check_deadline(&self) -> Result<()> {
-        ensure!(
-            Instant::now() < self.deadline,
-            workstation::failure(
-                workstation::SCAN_LIMIT,
-                "workstation tree scan exceeded its deadline"
-            )
-        );
+        ensure!(Instant::now() < self.deadline, ScanLimit::TreeDeadline);
         Ok(())
     }
 
-    fn check_depth(depth: usize, diagnostic: &'static str) -> Result<()> {
-        ensure!(
-            depth <= workstation::MAX_TREE_DEPTH,
-            workstation::failure(workstation::SCAN_LIMIT, diagnostic)
-        );
+    fn check_depth(depth: usize, limit: ScanLimit) -> Result<()> {
+        ensure!(depth <= workstation::MAX_TREE_DEPTH, limit);
         Ok(())
     }
 
@@ -269,7 +259,8 @@ impl Scan {
             roots.iter().map(|(_, _, identity)| *identity).collect();
         for (path, dir, identity) in roots {
             if pending_roots.remove(&identity) {
-                self.system_tree(&dir, identity.0, &mut pending_roots, 0)
+                let (device, _) = identity;
+                self.system_tree(&dir, device, &mut pending_roots, 0)
                     .with_context(|| format!("scan system mount {path}"))?;
                 self.check_deadline()?;
             }
@@ -288,7 +279,7 @@ impl Scan {
         depth: usize,
     ) -> Result<()> {
         use workstation::paths;
-        Self::check_depth(depth, "system mount is nested too deeply")?;
+        Self::check_depth(depth, ScanLimit::SystemDepth)?;
         // read_dir requires a directory, and the descriptor pins the object.
         for entry in fs::read_dir(paths::name(dir))? {
             self.entry()?;
@@ -300,7 +291,8 @@ impl Scan {
             );
             if kind.is_dir() {
                 let child = paths::child(dir, Path::new(&entry.file_name()))?;
-                // The descriptor-relative open rejects crossing onto another mount.
+                // The entry inode is a hint. Remove an alias only after checking
+                // the device and inode of the opened child descriptor.
                 if pending_roots.contains(&(device, entry.ino())) {
                     pending_roots.remove(&paths::identity(&child.metadata()?));
                 }
@@ -325,7 +317,7 @@ impl Scan {
         depth: usize,
     ) -> Result<()> {
         use workstation::paths;
-        Self::check_depth(depth, "workstation mount is nested too deeply")?;
+        Self::check_depth(depth, ScanLimit::WorkstationDepth)?;
         for entry in paths::entries(directory)? {
             self.entry()?;
             let entry = entry?;
@@ -424,6 +416,24 @@ fn verify_mounts(grant: &Grant, task: &Value) -> Result<()> {
     scan.check_deadline()
 }
 
+fn mount_rejection(error: &anyhow::Error) -> Value {
+    let errno = error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error);
+    let mut payload = json!({"phase":"mount_rejected","errno":errno});
+    if let Some(limit) = error.downcast_ref::<ScanLimit>() {
+        payload["scanLimit"] = json!(limit);
+    }
+    payload
+}
+
+fn mount_scan_limit(evidence: &Value) -> Option<ScanLimit> {
+    if evidence["phase"] == "mount_rejected" {
+        return ScanLimit::deserialize(&evidence["scanLimit"]).ok();
+    }
+    None
+}
+
 pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
     let (binding, tail) = args.split_first().context("missing workstation grant")?;
     let (task, codex) = tail
@@ -439,10 +449,16 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
             "{}",
             match result {
                 Ok(()) => json!({"ok":true}),
-                Err(error) => json!({
-                    "error":format!("{error:#}"),
-                    "category":error.downcast_ref::<workstation::Preflight>().map(|failure| failure.category),
-                }),
+                Err(error) => {
+                    let category = if error.is::<ScanLimit>() {
+                        Some(workstation::SCAN_LIMIT)
+                    } else {
+                        error
+                            .downcast_ref::<workstation::Preflight>()
+                            .map(|failure| failure.category)
+                    };
+                    json!({"error":format!("{error:#}"),"category":category})
+                }
             }
         );
         return Ok(std::process::ExitCode::SUCCESS);
@@ -455,8 +471,7 @@ pub(crate) fn stage(args: &[OsString]) -> Result<std::process::ExitCode> {
     );
     let deadline = Instant::now() + TIMEOUT;
     if let Err(error) = verify_mounts(&grant, &task) {
-        let errno = error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
-        callback_request("stage-failed", json!({"phase":"mount_rejected","errno":errno}), deadline)?;
+        callback_request("stage-failed", mount_rejection(&error), deadline)?;
         bail!("scoped mount verification failed");
     }
     loop {
@@ -588,6 +603,9 @@ impl Callback {
                             {
                                 let result = (|| -> Result<Value> {
                                     let command = field(&data, "command")?;
+                                    if command == "stage-failed" {
+                                        return record_stage_failure(&store, &launch, &data);
+                                    }
                                     authenticate(&launch, &data, command)?;
                                     match command {
                                         "startup-gate" => {
@@ -635,36 +653,6 @@ impl Callback {
                                                 "codex-entered",
                                                 json!({"process":process}),
                                             )?;
-                                            return Ok(json!(true));
-                                        }
-                                        "stage-failed" => {
-                                            let reason = data["payload"]["phase"]
-                                                .as_str()
-                                                .context("missing startup phase")?;
-                                            ensure!(
-                                                matches!(
-                                                    reason,
-                                                    "mount_rejected"
-                                                        | "authorization_expired"
-                                                        | "authorization_rejected"
-                                                        | "codex_exec_failed"
-                                                ) && store
-                                                    .signed_optional("codex-entered")?
-                                                    .is_none()
-                                                    && store
-                                                        .signed_optional("codex-unstarted")?
-                                                        .is_none(),
-                                                "invalid startup phase"
-                                            );
-                                            let mut evidence = json!({"phase":reason});
-                                            if reason == "mount_rejected" {
-                                                if let Some(errno) = data["payload"]["errno"].as_u64()
-                                                    .filter(|errno| (1..=4095).contains(errno))
-                                                {
-                                                    evidence["errno"] = json!(errno);
-                                                }
-                                            }
-                                            store.save_signed("codex-unstarted", evidence)?;
                                             return Ok(json!(true));
                                         }
                                         _ => (),
@@ -756,6 +744,37 @@ fn authenticate(launch: &Value, data: &Value, command: &str) -> Result<()> {
     let secret = field(launch, credential(command))?;
     let supplied = field(data, "callback")?;
     store::verify(secret, b"workstation-callback", supplied)
+}
+
+fn record_stage_failure(store: &Store, launch: &Value, data: &Value) -> Result<Value> {
+    authenticate(launch, data, "stage-failed")?;
+    let payload = &data["payload"];
+    let phase = payload["phase"].as_str().context("missing startup phase")?;
+    ensure!(
+        matches!(
+            phase,
+            "mount_rejected"
+                | "authorization_expired"
+                | "authorization_rejected"
+                | "codex_exec_failed"
+        ) && store.signed_optional("codex-entered")?.is_none()
+            && store.signed_optional("codex-unstarted")?.is_none(),
+        "invalid startup phase"
+    );
+    let mut evidence = json!({"phase":phase});
+    if let Some(limit) = mount_scan_limit(payload) {
+        evidence["scanLimit"] = json!(limit);
+    }
+    if phase == "mount_rejected" {
+        if let Some(errno) = payload["errno"]
+            .as_u64()
+            .filter(|errno| (1..=4095).contains(errno))
+        {
+            evidence["errno"] = json!(errno);
+        }
+    }
+    store.save_signed("codex-unstarted", evidence)?;
+    Ok(json!(true))
 }
 
 fn broker(state: &Path, launch: &Value, data: &Value) -> Result<Value> {
@@ -914,9 +933,12 @@ pub(super) fn launch_result(store: &Store) -> Option<Value> {
         }
         (_, None, Some(unstarted), None) => {
             let phase = unstarted["phase"].as_str()?;
+            let diagnostic = mount_scan_limit(&unstarted)
+                .map(|limit| format!("{} ({limit})", workstation::SCAN_LIMIT))
+                .unwrap_or_else(|| phase.to_owned());
             Some(json!({"result":"definitely-not-sent","ticket":ticket,
                 "startup":"unstarted","category":"workstation_startup_rejected","unstarted":unstarted,
-                "diagnostic":phase,"cleanup":if proof.is_some() {"confirmed"} else {"unknown"}}))
+                "diagnostic":diagnostic,"cleanup":if proof.is_some() {"confirmed"} else {"unknown"}}))
         }
         (None, None, None, Some(info)) => {
             let reason = info["reason"].as_str()?;
@@ -950,6 +972,95 @@ pub(super) fn launch_result(store: &Store) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authenticated_mount_rejection_preserves_only_safe_scan_limit_evidence() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("wfc-scoped-scan-{}", fresh()));
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let secret = fresh();
+            let launch = json!({(STAGE_SECRET):secret,
+                (controller::WORKER_CALLBACK):"worker-callback"});
+            let private_path = root.join("private-tree");
+            let mut leaf = private_path.clone();
+            for _ in 0..=workstation::MAX_TREE_DEPTH {
+                leaf.push("nested");
+            }
+            fs::create_dir_all(leaf)?;
+            let mut scan = Scan {
+                remaining: 1_000,
+                deadline: Instant::now() + MOUNT_TIMEOUT,
+            };
+            let error = scan.tree(&private_path, None, false).unwrap_err();
+            let mut rejected = mount_rejection(&error);
+            assert_eq!(
+                rejected,
+                json!({"phase":"mount_rejected","scanLimit":"workstation_depth","errno":null})
+            );
+            rejected["diagnostic"] = json!(private_path);
+            let cases = [
+                (
+                    rejected,
+                    json!({"phase":"mount_rejected","scanLimit":"workstation_depth"}),
+                    "workstation_scan_limit (workstation mount is nested too deeply)",
+                ),
+                (
+                    json!({"phase":"mount_rejected","scanLimit":private_path}),
+                    json!({"phase":"mount_rejected"}),
+                    "mount_rejected",
+                ),
+                (
+                    json!({"phase":"mount_rejected","errno":13}),
+                    json!({"phase":"mount_rejected","errno":13}),
+                    "mount_rejected",
+                ),
+            ];
+            for (payload, evidence, diagnostic) in cases {
+                let run = root.join(fresh());
+                fs::create_dir(&run)?;
+                let store = Store {
+                    run,
+                    ticket: json!({"workstationProtocol":1,"unit":fresh(),"attempt":fresh()}),
+                    token: fresh(),
+                };
+                let send = |credential: &str| {
+                    let data = json!({"command":"stage-failed","payload":payload,
+                        "callback":store::sign(credential, b"workstation-callback")});
+                    record_stage_failure(&store, &launch, &data)
+                };
+                assert!(send("worker-callback").is_err());
+                assert!(launch_result(&store).is_none());
+                assert_eq!(send(&secret)?, true);
+                assert_eq!(store.signed("codex-unstarted")?, evidence);
+                assert!(store.signed_optional("codex-entered")?.is_none());
+                assert!(require_callback_exec(&store).is_err());
+                let receipt = launch_result(&store).context("missing signed mount rejection")?;
+                assert_eq!(receipt["unstarted"], evidence);
+                assert_eq!(receipt["diagnostic"], diagnostic);
+                assert_eq!(receipt["result"], "definitely-not-sent");
+                assert_eq!(receipt["startup"], "unstarted");
+                assert_eq!(receipt["category"], "workstation_startup_rejected");
+                assert_eq!(receipt["ticket"], store.ticket);
+                assert_eq!(receipt["cleanup"], "unknown");
+
+                let identity = json!({"guardian":store::identity(std::process::id())?,
+                    "containment":{"kind":"cgroup-v2","path":"/fixture","device":1,"inode":2}});
+                store.save_signed("starting", identity.clone())?;
+                store.save_signed(
+                    "cleanup",
+                    json!({
+                        "state":"faulted","identity":identity,"proves":"execution-empty",
+                    }),
+                )?;
+                let mut cleaned = receipt;
+                cleaned["cleanup"] = json!("confirmed");
+                assert_eq!(launch_result(&store), Some(cleaned));
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
 
     #[test]
     fn scoped_fault_before_ready_requires_verified_cleanup() -> Result<()> {
