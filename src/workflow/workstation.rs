@@ -119,6 +119,36 @@ pub(crate) fn failure(category: &'static str, error: impl std::fmt::Display) -> 
 pub(crate) const SCAN_LIMIT: &str = "workstation_scan_limit";
 pub(crate) const MAX_TREE_DEPTH: usize = 64;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScanLimit {
+    TreeEntries,
+    TreeDeadline,
+    SystemDepth,
+    WorkstationDepth,
+    CandidateDeadline,
+    CandidateDepth,
+    CandidateEntries,
+    CandidateSize,
+}
+
+impl std::fmt::Display for ScanLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TreeEntries => "workstation tree exceeds entry limit",
+            Self::TreeDeadline => "workstation tree scan exceeded its deadline",
+            Self::SystemDepth => "system mount is nested too deeply",
+            Self::WorkstationDepth => "workstation mount is nested too deeply",
+            Self::CandidateDeadline => "review candidate check timed out",
+            Self::CandidateDepth => "review candidate is nested too deeply",
+            Self::CandidateEntries => "review candidate exceeds entry limit",
+            Self::CandidateSize => "review candidate exceeds size limit",
+        })
+    }
+}
+
+impl std::error::Error for ScanLimit {}
+
 pub(super) fn is_preflight(category: &str) -> bool {
     matches!(
         category,
