@@ -225,3 +225,13 @@ after 0007, starting from `cmdbuilder.rs` blob
 `cargo test -p wfc --test cli windows_runtime_uses_the_explicit_conpty_program`.
 The public Windows product fixture also checks the executable selected by
 both `command` and `runtime` in the launch config.
+
+## 0009 retain the Unix signal number
+
+`ExitStatus::signal_number()` preserves the native number from
+`std::os::unix::process::ExitStatusExt::signal()`. Name-only statuses keep the
+existing display string and have no numeric signal. The kernel can now report
+the underlying signal without interpreting locale-specific names.
+
+Apply `vendor/patches/portable-pty/0009-retain-unix-signal-number.patch`
+after 0008.
