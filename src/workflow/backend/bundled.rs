@@ -322,9 +322,9 @@ fn terminal_worker(answer: &Value) -> Option<Value> {
         Some("closed" | "startup-aborted") => {
             Some(json!({"state":"cancelled","exit_code":null,"signal":null}))
         }
-        Some("exited" | "faulted") => {
-            Some(json!({"state":"exited","exit_code":null,"signal":null}))
-        }
+        Some("exited" | "faulted") => Some(
+            json!({"state":"exited","exit_code":proof["childExit"]["exit_code"],"signal":proof["childExit"]["signal"]}),
+        ),
         _ => None,
     }
 }
@@ -447,6 +447,26 @@ fn require_close_intent(expected: &Value, current: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_outcome_requires_natural_exit_evidence() {
+        let proof = |state| json!({"proof":{"state":state}});
+        assert_eq!(
+            terminal_worker(&proof("exited")),
+            Some(json!({"state":"exited","exit_code":null,"signal":null}))
+        );
+        let mut answer = proof("exited");
+        answer["proof"]["childExit"] = json!({"exit_code":0,"signal":null});
+        assert_eq!(
+            terminal_worker(&answer),
+            Some(json!({"state":"exited","exit_code":0,"signal":null}))
+        );
+        answer["proof"]["state"] = json!("closed");
+        assert_eq!(
+            terminal_worker(&answer),
+            Some(json!({"state":"cancelled","exit_code":null,"signal":null}))
+        );
+    }
 
     #[test]
     fn delegated_resume_rechecks_expired_owner_after_unit_lock() -> Result<()> {

@@ -305,7 +305,13 @@ fn handle(
                 "text": unit.terminal.read_text_viewport((0, 0), end, false)?,
                 "screen": format!("{:?}", unit.terminal.active_screen()?),
                 "cols": unit.cols, "rows": unit.rows, "eof": unit.eof, "read_error": unit.read_error,
-                "exit": unit.exit.as_ref().map(|s| json!({"code": s.exit_code(), "signal": s.signal()}))
+                "exit": unit.exit.as_ref().map(|s| {
+                    let mut exit = json!({"code":s.exit_code(), "signal":s.signal()});
+                    if let Some(number) = s.signal_number() {
+                        exit["signal_number"] = json!(number);
+                    }
+                    exit
+                })
             });
             if v["styled"] == true {
                 snapshot["styled"] = json!(unit.terminal.read_styled_viewport(end)?);

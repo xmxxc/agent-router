@@ -170,10 +170,13 @@ pub(super) fn publish_cleanup(
     } else {
         state
     };
-    store.save_signed(
-        "cleanup",
-        json!({"proves":"execution-empty","state":state,"identity":identity}),
-    )
+    let mut proof = json!({"proves":"execution-empty","state":state,"identity":identity});
+    if state == "exited" {
+        if let Ok(outcome) = store.signed("natural-exit") {
+            proof["childExit"] = outcome;
+        }
+    }
+    store.save_signed("cleanup", proof)
 }
 
 pub(super) enum StartupWatch {
@@ -332,7 +335,16 @@ pub fn serve(spec: &Value, store: Store) -> Result<u8> {
                 view["ok"] == true && view["result"]["read_error"].is_null(),
                 "terminal observation failed"
             );
-            if !view["result"]["exit"].is_null() {
+            let exit = &view["result"]["exit"];
+            if !exit.is_null() {
+                // The kernel uses a display code for signalled children. Keep the
+                // native signal distinct from a program returning that code.
+                let outcome = if exit["signal"].is_null() {
+                    json!({"exit_code":exit["code"], "signal":null})
+                } else {
+                    json!({"exit_code":null, "signal":exit["signal_number"]})
+                };
+                store.save_signed("natural-exit", outcome)?;
                 return Ok(10);
             }
             next_poll = Instant::now() + Duration::from_millis(200);
