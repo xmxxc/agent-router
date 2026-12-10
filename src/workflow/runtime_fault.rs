@@ -226,7 +226,12 @@ impl Observation {
                     "exited",
                     "Bundled worker exited without a completion receipt",
                     "process_exited",
-                    json!({"source":"bundled_cleanup"}),
+                    match &self.binding.exit {
+                        Some(exit) => {
+                            json!({"source":"bundled_cleanup","exitCode":exit["exit_code"],"signal":exit["signal"]})
+                        }
+                        None => json!({"source":"bundled_cleanup"}),
+                    },
                 ))
             }
             RuntimeState::Disconnected => {

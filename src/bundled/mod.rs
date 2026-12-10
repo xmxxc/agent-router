@@ -469,6 +469,7 @@ pub(crate) struct RuntimeBinding {
     service: Value,
     kernel: Value,
     pub state: RuntimeState,
+    pub exit: Option<Value>,
 }
 
 impl RuntimeBinding {
@@ -516,6 +517,7 @@ pub(crate) fn runtime_binding(state: &Path, ticket: &Value) -> Result<Option<Run
         service: ready["service"].clone(),
         kernel: ready["kernel"].clone(),
         state: RuntimeState::Exited,
+        exit: None,
     };
     match fs::symlink_metadata(target.run.join("cleanup.json")) {
         Ok(_) => {
@@ -523,6 +525,7 @@ pub(crate) fn runtime_binding(state: &Path, ticket: &Value) -> Result<Option<Run
             if !matches!(proof["state"].as_str(), Some("exited" | "faulted")) {
                 return Ok(None);
             }
+            binding.exit = proof.get("childExit").cloned();
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let Some(live) = binding.live_state() else {
