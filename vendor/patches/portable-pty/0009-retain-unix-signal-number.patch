@@ -63,7 +63,7 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
                  };
              }
          }
-@@ -233,7 +245,11 @@ impl From<std::process::ExitStatus> for ExitStatus {
+@@ -233,6 +245,10 @@ impl From<std::process::ExitStatus> for ExitStatus {
                  .map(|c| c as u32)
                  .unwrap_or_else(|| if status.success() { 0 } else { 1 });
 
@@ -75,4 +75,3 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 +        }
      }
  }
-
