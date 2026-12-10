@@ -8,7 +8,7 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
      signal: Option<String>,
 +    signal_number: Option<i32>,
  }
- 
+
  impl ExitStatus {
      /// Construct an ExitStatus from a process return code
      pub fn with_exit_code(code: u32) -> Self {
@@ -19,7 +19,7 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 +            signal_number: None,
 +        }
      }
- 
+
      /// Construct an ExitStatus from a signal name
 @@ -183,6 +188,7 @@ impl ExitStatus {
          Self {
@@ -28,7 +28,7 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 +            signal_number: None,
          }
      }
- 
+
 @@ -203,6 +209,11 @@ impl ExitStatus {
      pub fn signal(&self) -> Option<&str> {
          self.signal.as_deref()
@@ -39,12 +39,12 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 +        self.signal_number
 +    }
  }
- 
+
  impl From<std::process::ExitStatus> for ExitStatus {
 @@ -211,10 +222,10 @@ impl From<std::process::ExitStatus> for ExitStatus {
          {
              use std::os::unix::process::ExitStatusExt;
- 
+
 -            if let Some(signal) = status.signal() {
 -                let signame = unsafe { libc::strsignal(signal) };
 +            if let Some(number) = status.signal() {
@@ -66,7 +66,7 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 @@ -233,7 +245,11 @@ impl From<std::process::ExitStatus> for ExitStatus {
                  .map(|c| c as u32)
                  .unwrap_or_else(|| if status.success() { 0 } else { 1 });
- 
+
 -        ExitStatus { code, signal: None }
 +        ExitStatus {
 +            code,
@@ -75,4 +75,4 @@ index 3c04da4b315d0cfdc3f32ef889201c0b9ff12cfa..9ece7e3b1ecbe49bc29a0badfefdff26
 +        }
      }
  }
- 
+
