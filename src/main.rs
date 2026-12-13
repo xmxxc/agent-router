@@ -65,6 +65,12 @@ fn run() -> anyhow::Result<ExitCode> {
     });
     let args: Vec<_> = args.collect();
     match command.to_str() {
+        #[cfg(target_os = "linux")]
+        Some("peer") => {
+            controller::require_controller("peer")?;
+            wfc_peer::run(env::args().skip(2).collect())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some("-h" | "--help") if args.is_empty() => {
             println!("Usage: wfc [--help | --version]");
             println!("{}", workflow::DISPATCH_USAGE);
