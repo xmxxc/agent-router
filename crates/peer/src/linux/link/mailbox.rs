@@ -27,7 +27,12 @@ pub(super) fn serve(db: &mut Connection, w: &mut dyn Wire, side: bool) -> Result
             ensure!(
                 tx.query_row("select count(*) from mail where dest=?", [!side], |r| r
                     .get::<_, i64>(0))?
-                    < 256,
+                    < 256
+                    || tx.query_row(
+                        "select exists(select 1 from mail where dest=? and key=?)",
+                        params![!side, hash(&cipher)],
+                        |r| r.get::<_, bool>(0)
+                    )?,
                 "quota"
             );
             tx.execute(
@@ -61,22 +66,44 @@ pub(super) fn client(db: &mut Connection, name: &str, lease: &str, w: &mut dyn W
             device(&tx)?.card == me.card && peer(&tx, name)? == p,
             "rotated"
         );
-        let data = pending(&tx, name)?;
-        tx.commit()?;
+        // Keep each letter stable while the recipient is offline. Receipts
+        // get their own letter so a different piggyback never fills the spool.
+        let data = if receipt.is_none() {
+            pending(&tx, name)?
+        } else {
+            None
+        };
         let sent = data
             .as_ref()
             .map(|s| verify::<Event>(&me.card, s))
             .transpose()?;
         let put = if data.is_some() || receipt.is_some() {
-            Some(
-                B64.encode(
-                    pk.seal(&mut OsRng, encode(&Letter { data, receipt })?.as_bytes())
+            let body = encode(&Letter { data, receipt })?;
+            let digest = hash(encode(&(&p, &me.card, &body))?);
+            let prior: Option<String> = tx
+                .query_row(
+                    "select cipher from sealed where peer=? and digest=?",
+                    params![name, digest],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Some(if let Some(prior) = prior {
+                prior
+            } else {
+                let cipher = B64.encode(
+                    pk.seal(&mut OsRng, body.as_bytes())
                         .map_err(|_| anyhow::anyhow!("seal"))?,
-                ),
-            )
+                );
+                tx.execute(
+                    "insert into sealed values(?,?,?)",
+                    params![name, digest, cipher],
+                )?;
+                cipher
+            })
         } else {
             None
         };
+        tx.commit()?;
         w.send(encode(&Poll { put, remove })?.as_bytes())?;
         let incoming: Option<String> = decode(&w.recv()?)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

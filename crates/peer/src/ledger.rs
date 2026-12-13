@@ -16,6 +16,7 @@ CREATE INDEX IF NOT EXISTS pending ON events(peer,outbound,state,last_try,seq);
 CREATE TABLE IF NOT EXISTS origins(peer TEXT,binding TEXT,digest TEXT,PRIMARY KEY(peer,binding));
 CREATE TABLE IF NOT EXISTS chats(peer text,binding text,local text,PRIMARY KEY(peer,binding));
 CREATE TABLE IF NOT EXISTS deliveries(peer text,event text,stage text,PRIMARY KEY(peer,event));
+CREATE TABLE IF NOT EXISTS hub(singleton INTEGER PRIMARY KEY CHECK(singleton=1),pair TEXT);
 CREATE TABLE IF NOT EXISTS sealed(peer text,digest text,cipher text,PRIMARY KEY(peer,digest));
 CREATE TABLE IF NOT EXISTS audit(at INTEGER,peer TEXT,event TEXT,stage TEXT,evidence TEXT);
 PRAGMA user_version=2;COMMIT;")?;

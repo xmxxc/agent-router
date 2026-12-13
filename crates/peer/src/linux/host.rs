@@ -219,6 +219,10 @@ fn execute(e: &Event) -> Result<(Option<Job>, Option<Action>, &'static str)> {
     }
     let j = e.job.as_ref().context("missing_job")?;
     let row = status(j)?;
+    ensure!(
+        row["scope"] == e.scope.scope && row["role"] == e.scope.role,
+        "stale_assignment"
+    );
     let action = match &e.action {
         Ack { message } => {
             let result = local(&["ack", &message_arg(message)])?;
@@ -228,8 +232,24 @@ fn execute(e: &Event) -> Result<(Option<Job>, Option<Action>, &'static str)> {
             })
         }
         Reply { message, answer } => {
-            ensure!(!answer.starts_with('-') && !answer.is_empty(), "answer");
-            local(&["reply", &message_arg(message), answer])?;
+            // The wire keeps the original stable messageId. Local WFC reply
+            // accepts the numeric id of the exact question in this attempt.
+            let question = row["messages"]
+                .as_array()
+                .context("messages")?
+                .iter()
+                .find(|m| {
+                    m["type"] == "question"
+                        && m["messageId"] == json!(message)
+                        && m["dispatch"] == j.dispatch
+                        && m["round"] == j.round
+                        && m["attempt"] == j.attempt
+                })
+                .context("unknown_question")?;
+            let number = question["id"].as_u64().context("question_number")?;
+            ensure!(!answer.is_empty() && !answer.contains('\0'), "answer");
+            let r = local(&["reply", "--", &number.to_string(), answer])?;
+            ensure!(r["replied"] == number, "input_uncertain");
             None
         }
         Close => {
@@ -384,7 +404,7 @@ pub(super) fn collect(db: &Connection, name: &str, event: &str) -> Result<Value>
                     signal,
                 }
             }
-            Some("ask") => Action::Ask {
+            Some("question") => Action::Ask {
                 message,
                 question: text(msg, "question")?.into(),
             },

@@ -120,3 +120,18 @@ pub fn watch(name: &str) -> Result<()> {
         thread::sleep(Duration::from_secs(1))
     }
 }
+
+pub fn bound_controller(name: &str, event: &str) -> Result<Option<(String, Value)>> {
+    let db = open()?;
+    let e = lookup(&db, name, false, event)?;
+    let target: Option<String> = db
+        .query_row(
+            "select local from chats where peer=? and binding=?",
+            params![name, e.binding],
+            |r| r.get(0),
+        )
+        .optional()?;
+    target
+        .map(|s| Ok((e.scope.scope, serde_json::from_str(&s)?)))
+        .transpose()
+}

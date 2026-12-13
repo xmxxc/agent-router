@@ -179,6 +179,12 @@ printf 'from worker' >"$WFC_REPORT"
 "$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"
 exec /usr/bin/sleep 120
 """)
+        qa=os.environ["WFC_TEST_PEER_LIVE"]=="qa"
+        if qa:
+            import shutil
+            composer=base/"tasks"/"composer.py"
+            shutil.copyfile(Path(__file__).with_name("bundled_composer.py"),composer)
+            codex.write_text(f'#!/bin/sh\nexec /usr/bin/python3 "{composer}" --worker reply\n')
         codex.chmod(0o700)
         policy = allocation/".wfc-policy.json"
         seat = dict(id="review",scope="demo",role="review",access="implement",
@@ -188,10 +194,25 @@ exec /usr/bin/sleep 120
         policy.chmod(0o600)
         grant = self.root/"grant"
         grant.write_text(json.dumps(dict(scope=scope,expires=int(time.time())+900,
-                                        ack=True,close=True,status=True,reply=False)))
+                                        ack=True,close=True,status=True,reply=qa)))
         self.cli("b","grant","other",grant)
-        self.cli("b","listen","other",background=True)
-        self.cli("a","connect","other",background=True)
+        transport = os.environ["WFC_TEST_PEER_LIVE"]
+        if transport=="ssh":
+            self.ssh_route()
+            self.cli("a","connect","other",background=True)
+        elif transport=="relay":
+            (self.root/"r").mkdir(mode=0o700)
+            self.route("r", mode="Hub", tls=cfg("r","a"), second=cfg("r","b")["pin"])
+            self.cli("r","relay","other",background=True)
+            for side in "ab":
+                self.route(side, mode="Mailbox", tls=cfg(side,"r"))
+                self.cli(side, "connect", "other", background=True)
+        elif transport=="reverse":
+            self.cli("a","listen","other",background=True)
+            self.cli("b","connect","other",background=True)
+        else:
+            self.cli("b","listen","other",background=True)
+            self.cli("a","connect","other",background=True)
         self.until("b","ready")
         def find(side, kind, out=False):
             for _ in range(25):
@@ -208,24 +229,38 @@ exec /usr/bin/sleep 120
             self.cli("b","process","other",event,fail=True)
             accepted=find("a","accepted")
             self.assertEqual(accepted,find("b","accepted",True))
+            if qa:
+                (base/"cwd"/"start").touch()
             for _ in range(15):
                 if self.cli("b","collect","other",accepted):
                     break
                 time.sleep(.3)
-            done=find("a","done")
-            self.cli("a","process","other",done)
-            self.assertEqual(next((self.root/"a").glob("*.md")).read_text(),"from worker")
-            ack=self.cli("a","ack","other",done)
-            self.assertEqual(ack,self.cli("a","ack","other",done))
-            self.assertEqual(ack,find("b","ack"))
-            self.cli("b","process","other",ack)
-            find("a","processed")
+            if qa:
+                ask=find("a","ask")
+                answer=self.root/"answer"
+                answer.write_text("ready")
+                reply=self.cli("a","reply","other",ask,answer)
+                self.assertEqual(reply,find("b","reply"))
+                self.cli("b","process","other",reply)
+                self.cli("b","process","other",reply,fail=True)
+                entered=json.loads((base/"cwd"/"entered.json").read_text())
+                self.assertEqual(len(entered),1)
+                self.assertTrue(entered[0].endswith(": ready"))
+            else:
+                done=find("a","done")
+                self.cli("a","process","other",done)
+                self.assertEqual(next((self.root/"a").glob("*.md")).read_text(),"from worker")
+                ack=self.cli("a","ack","other",done)
+                self.assertEqual(ack,self.cli("a","ack","other",done))
+                self.assertEqual(ack,find("b","ack"))
+                self.cli("b","process","other",ack)
+                find("a","processed")
             self.cli("a","close","other",accepted)
             self.cli("b","process","other",find("b","close"))
             find("a","closed")
             self.until("b","closed")
 
-    def test_ssh(self):
+    def ssh_route(self):
         port = free_port()
         for f in ["server", "测试 client"]:
             sp.check_call(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.root / f])
@@ -252,6 +287,10 @@ AuthenticationMethods publickey
         self.start(["/usr/sbin/sshd", "-D", "-e", "-f", config])
         self.route("a", mode="Ssh", target=getpass.getuser()+"@127.0.0.1", port=port,
                    known=str(known), identity=str(self.root / "测试 client"))
+        return port, known
+
+    def test_ssh(self):
+        port, known = self.ssh_route()
         child = self.cli("a", "connect", "other", background=True)
         self.exchange()
         child.wait(timeout=6)
@@ -288,6 +327,22 @@ AuthenticationMethods publickey
         self.route("a", mode="Wss", tls=cfg("a","b"))
         self.cli("a", "connect", "other", background=True)
         self.exchange()
+
+    def test_route(self):
+        cfg=self.tls()
+        self.route("b",mode="Wss",tls=cfg("b","a"))
+        self.cli("b","listen","other",background=True)
+        dead=cfg("a","b")
+        dead["addr"]="127.0.0.1:"+str(free_port())
+        good=dict(mode="Wss",tls=cfg("a","b"))
+        path=self.root/"a"/"other.json"
+        path.write_text(json.dumps([dict(mode="Wss",tls=cfg("a","r")),good]))
+        self.cli("a","connect","other",fail=True)
+        self.assertEqual(self.cli("a","list")[0]["routeIndex"],0)
+        path.write_text(json.dumps([dict(mode="Wss",tls=dead),good]))
+        self.cli("a","connect","other",background=True)
+        self.exchange()
+        self.assertEqual(self.cli("a","list")[0]["routeIndex"],1)
 
     def test_mailbox(self):
         cfg = self.tls()

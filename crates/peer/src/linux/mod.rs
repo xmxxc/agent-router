@@ -75,6 +75,11 @@ fn invalidate(db: &Connection, name: &str) -> Result<()> {
 fn control(db: &Connection, a: &[&str]) -> Result<serde_json::Value> {
     match a {
         ["init"] => {
+            ensure!(
+                !db.query_row("select exists(select 1 from hub)", [], |r| r
+                    .get::<_, bool>(0))?,
+                "dedicated_hub"
+            );
             let d = Device::new(id(), 1);
             db.execute("insert into device values(1,?)", [encode(&d)?])?;
             Ok(json!(d.card))

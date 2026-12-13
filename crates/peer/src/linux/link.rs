@@ -566,6 +566,21 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
                 _ => bail!("route"),
             };
             tls.material()?;
+            if let Some(ref second) = other {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                ensure!(
+                    !tx.query_row("select exists(select 1 from device)", [], |r| r
+                        .get::<_, bool>(0))?,
+                    "dedicated_hub"
+                );
+                let pair = hash(encode(&(&tls.pin, second))?);
+                tx.execute("insert or ignore into hub values(1,?)", [&pair])?;
+                ensure!(
+                    tx.query_row("select pair from hub", [], |r| r.get::<_, String>(0))? == pair,
+                    "mailbox_identity_changed"
+                );
+                tx.commit()?;
+            }
             let listener = TcpListener::bind(tls.addr)?;
             let tls = Arc::new(tls);
             for incoming in listener.incoming() {
