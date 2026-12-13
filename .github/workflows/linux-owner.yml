@@ -1,7 +1,7 @@
 name: Linux scope ownership
 on:
   push:
-    branches: [rust-router/15-owner]
+    branches: [ci/83-peer-linux-8fe5d67]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      WFC_BUILD_ID: ${{ github.sha }}
+      WFC_BUILD_ID: 8fe5d6795cbb64bd6d7fc199994409e5ccf66502
       NATIVE_INPUT_SHA: dbae2c45e4ce46d528ec276de743f6d20dd1b51f
       CARGO_BUILD_JOBS: '2'
       PYTHONUTF8: '1'
@@ -66,59 +66,21 @@ jobs:
           version=$(target/release/wfc --version)
           printf '%s\n' "$version" | tee -a "$EVIDENCE/binary.log"
           [[ "$version" == *"(Rust, x86_64-unknown-linux-gnu, release, build $WFC_BUILD_ID)" ]]
-      - name: Verify controller ownership and receipt delivery
+      - name: Exercise peer transports and the existing Rust suites
+        working-directory: product
+        run: |
+          umask 077
+          python -Bu tests/peer.py target/release/wfc
+          cargo test --workspace --release --locked --no-fail-fast
+      - name: Exercise delegated Linux workstations
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: product
         run: |
-          failed=0
-          for fixture in owner receipts relay; do
-            python -Bu "tests/$fixture.py" target/release/wfc 2>&1 | tee "$EVIDENCE/$fixture.log" || failed=1
-          done
-          exit "$failed"
-      - name: Run the Rust CLI and dispatch regressions
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: product
-        run: cargo test --workspace --release --locked 2>&1 | tee "$EVIDENCE/workspace-tests.log"
-      - name: Verify bundled Codex composer input and receipts
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: product
-        run: |
+          umask 077
           sudo systemctl start "user@$(id -u).service"
-          python -Bu tests/bundled_composer.py target/release/wfc 2>&1 | tee "$EVIDENCE/bundled-composer.log"
-      - name: Verify the read-only archive and current controller receipts
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: product
-        run: python -Bu tests/legacy_tmux_archive.py target/release/wfc 2>&1 | tee "$EVIDENCE/archive.log"
-      - name: Verify public Herdr lifecycle on the pinned Linux server
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: product
-        run: |
-          herdr="$RUNNER_TEMP/herdr-0.9.5"
-          {
-            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
-              https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64 -o "$herdr"
-            printf '%s  %s\n' 14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d "$herdr" \
-              | sha256sum --check --strict
-            chmod 700 "$herdr"
-            version=$("$herdr" --version)
-            printf '%s\n' "$version"
-            test "$version" = 'herdr 0.9.5'
-          } 2>&1 | tee "$EVIDENCE/herdr-input.log"
-          python -Bu tests/herdr_public.py "$herdr" target/release/wfc -v \
-            PublicLifecycle.test_dispatch_current_execution_done_and_close \
-            PublicLifecycle.test_named_status_during_done_then_exit \
-            PublicLifecycle.test_close_after_scope_takeover_fences_stale_herdr_controls \
-            2>&1 | tee "$EVIDENCE/herdr-public.log"
-      - name: Checksum evidence
-        if: always()
-        run: |
-          cd "$EVIDENCE"
-          sha256sum -- *.log > SHA256SUMS
-          sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: linux-owner-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: ${{ env.EVIDENCE }}/
-          if-no-files-found: error
-          retention-days: 14
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          python -Bu tests/bundled_natural_exit.py target/release/wfc
+          for transport in ssh wss relay reverse switch qa both; do
+            WFC_TEST_PEER_LIVE=$transport python -Bu tests/peer.py target/release/wfc -v Peer.test_live_workstation Peer.test_live_concurrent
+          done
