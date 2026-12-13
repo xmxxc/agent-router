@@ -333,3 +333,7 @@ wfc relay --opencode-url http://127.0.0.1:4096 --opencode-session ses_example --
 `--opencode-url` 可带路径前缀。省略端口时使用 HTTP(S) 默认端口，显式端口用 `1` 到 `65535` 的十进制数字。IPv6 地址用方括号，例如 `http://[::1]:4096`。区域标识沿用 libcurl 的地址解析规则，例如 `[fe80::1%25eth0]` 和 `[fe80::1%eth0]`。CLI 在 relay 注册和领取回执前校验括号内的 IPv6 和显式端口。普通主机名和 IPv4 沿用原有地址解析规则。
 
 两个 OpenCode 参数必须成对提供，与 Codex 目标互斥。`status.waiters` 显示 OpenCode 的目标 `session`。relay 向该地址的 `/session/<id>/prompt_async` POST 一批原回执；聊天仍用原 `messageId` 确认。HTTP 2xx 确认为 `received`，明确拒连则恢复为 `unsent`。重定向、其他 HTTP 状态、超时和连接中断均保留 `unknown`。relay 直连显式目标，使用系统 TLS 信任库，按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或剩余寿命中较短者设置请求超时。Linux 可执行文件链接系统 OpenSSL，HTTPS 验证使用系统信任库。
+
+## Linux 跨机调度实验分支
+
+`wfc peer --help` 提供独立的跨节点命令。先阅读[部署与停用手册](docs/peer-linux.md)、[协议和威胁模型](docs/peer-protocol.md)及[总纲](docs/cross-machine-scheduling-v1.md)。仅用于隔离开发环境，跨平台验收和独立安全审查仍待完成。未使用 peer 时沿用本机调度与原账本语义。

@@ -42,3 +42,7 @@ Ghostty 源码包中的 pkg/README.md 带有单独的 MIT 声明。pkg/simdutf �
 uucode 0.2.0 的固定提交为 `2826a37a4562284fdacd8fa029d49509cc9bffcd`。Zig 按该包的文件清单裁掉了根 LICENSE.md 引用的两份署名。本仓在 licenses/uucode/licenses 中保留两份原文，收集器按 Zig 包哈希将它们还原到 LICENSE.md 引用的相对路径，并列入 sources.json 的 zig_materialized 条目。[Hoehrmann 署名](https://raw.githubusercontent.com/jacobsandlund/uucode/2826a37a4562284fdacd8fa029d49509cc9bffcd/licenses/LICENSE_Bjoern_Hoehrmann) · [Unicode 署名](https://raw.githubusercontent.com/jacobsandlund/uucode/2826a37a4562284fdacd8fa029d49509cc9bffcd/licenses/LICENSE_unicode)
 
 Ghostty 的 src/terminal/x11_color.zig 将 src/terminal/res/rgb.txt 嵌入终端。X.Org rgb 1.1.0 发行归档的 SHA-256 为 `fc03d7f56e5b2a617668167f8927948cce54f93097e7ccd9f056077f479ed37b`。归档内 rgb.txt 与嵌入表的空白不同，逐行拆分后的全部 782 行字段一致。licenses/xorg-rgb/COPYING 保留归档中 The Open Group 的原始文本，交付路径记在 sources.json 的 embedded_data 条目。三份署名的 SHA-256 见 vendor/INPUTS.sha256。[X.Org rgb 1.1.0 原始归档](https://www.x.org/releases/individual/app/rgb-1.1.0.tar.xz)
+
+## 跨机通信实验组件
+
+crates/peer 采用本仓 LICENSE-WFC。协议签名使用 ed25519-dalek，密文邮箱使用 RustCrypto crypto_box 的 sealed box 实现。Linux TLS 由 rustls 和 ring 提供，WebSocket 使用与本机 Codex 相同版本的 tungstenite，收发库使用 rusqlite。具体版本、依赖和校验值见 Cargo.lock，构建目标许可证由 tools/collect_notices.py 一并收集。OpenSSH 调用系统安装的 /usr/bin/ssh，不随包分发。密码边界及未验项目见 docs/peer-protocol.md。
