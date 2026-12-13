@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS device(singleton INTEGER PRIMARY KEY CHECK(singleton=
 CREATE TABLE IF NOT EXISTS peers(alias TEXT PRIMARY KEY,node TEXT UNIQUE,card TEXT,revoked INTEGER DEFAULT 0,lease TEXT,grant_json TEXT,last_seen INTEGER,error TEXT,route_index INTEGER);
 CREATE TABLE IF NOT EXISTS events(peer TEXT,outbound INTEGER,event TEXT,request TEXT,seq INTEGER,binding TEXT,body TEXT,state TEXT,expires INTEGER,receipt TEXT,last_try INTEGER DEFAULT 0,created INTEGER,PRIMARY KEY(peer,outbound,event), UNIQUE(peer,outbound,request),UNIQUE(peer,outbound,seq));
 CREATE INDEX IF NOT EXISTS pending ON events(peer,outbound,state,last_try,seq);
+CREATE TABLE IF NOT EXISTS origins(peer TEXT,binding TEXT,digest TEXT,PRIMARY KEY(peer,binding));
+CREATE TABLE IF NOT EXISTS chats(peer text,binding text,local text,PRIMARY KEY(peer,binding));
+CREATE TABLE IF NOT EXISTS deliveries(peer text,event text,stage text,PRIMARY KEY(peer,event));
+CREATE TABLE IF NOT EXISTS sealed(peer text,digest text,cipher text,PRIMARY KEY(peer,digest));
 CREATE TABLE IF NOT EXISTS audit(at INTEGER,peer TEXT,event TEXT,stage TEXT,evidence TEXT);
 PRAGMA user_version=2;COMMIT;")?;
     Ok(())
@@ -101,6 +105,12 @@ pub(crate) fn authorize(db: &Connection, name: &str, e: &Event) -> Result<()> {
                 return Ok(());
             }
             let h = history(db, name, true, &e.binding)?;
+            ensure!(
+                history(db, name, false, &e.binding)?
+                    .iter()
+                    .any(|a| matches!(a.action, Dispatch { .. }) && a.scope == e.scope),
+                "unknown_request"
+            );
             let related = |a: &Event| a.job == e.job && a.scope == e.scope;
             ensure!(
                 h.iter().any(|a| related(a) && matches!(a.action, Accepted)),
@@ -231,6 +241,29 @@ pub(crate) fn receive(db: &Connection, name: &str, s: &str) -> Result<String> {
         return Ok(receipt);
     }
     authorize(db, name, &e)?;
+    // A new wire event must not reopen an already claimed side effect.
+    use Action::*;
+    if matches!(
+        e.action,
+        Reply { .. } | Ack { .. } | Close | Done { .. } | Ask { .. }
+    ) {
+        for prior in history(db, name, false, &e.binding)? {
+            if e.job != prior.job {
+                continue;
+            }
+            match (&e.action, &prior.action) {
+                (Reply { message: a, .. }, Reply { message: b, .. })
+                | (Ack { message: a }, Ack { message: b })
+                | (Ask { message: a, .. }, Ask { message: b, .. })
+                    if a == b =>
+                {
+                    bail!("duplicate_action")
+                }
+                (Close, Close) | (Done { .. }, Done { .. }) => bail!("duplicate_action"),
+                _ => (),
+            }
+        }
+    }
     insert(
         db,
         name,

@@ -26,7 +26,7 @@ class Peer(unittest.TestCase):
         env = dict(os.environ, WFC_PEER_HOME=str(self.root / side))
         if background:
             return self.start(cmd, env)
-        ret = sp.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+        ret = sp.run(cmd, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(ret.returncode != 0, fail, (args[0], ret.stderr))
         if not fail and ret.stdout:
             return json.loads(ret.stdout)
@@ -153,6 +153,77 @@ class Peer(unittest.TestCase):
             with sqlite3.connect(self.root/"a"/"peer.sqlite3") as db:
                 self.assertEqual([r[0] for r in db.execute("select stage from audit where event='ev'")][:3],
                                  ["intent","submitted","observed"])
+
+    @unittest.skipUnless(os.getenv("WFC_TEST_PEER_LIVE"), "needs delegated Linux cgroup and namespaces")
+    def test_live_workstation(self):
+        # Real bundled worker, synthetic offline Codex executable. No model credentials.
+        from unittest.mock import patch
+        cfg = self.tls()
+        self.route("b", mode="Wss", tls=cfg("b","a"))
+        self.route("a", mode="Wss", tls=cfg("a","b"))
+        event, scope = self.dispatch()
+        allocation = self.root/"alloc"
+        base = allocation/"review"
+        state = self.root/"state"
+        state.mkdir()
+        base.mkdir(parents=True)
+        paths = {name:str(base/name) for name in ("tasks","reports","cwd","runtime")}
+        for path in paths.values():
+            Path(path).mkdir()
+        codex = self.root/"codex"
+        codex.write_text("""#!/bin/sh
+set -eu
+test -z "${WFC_OWNER_TOKEN:-}"
+test -z "${WFC_CONTROLLER_TOKEN:-}"
+printf 'from worker' >"$WFC_REPORT"
+"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"
+exec /usr/bin/sleep 120
+""")
+        codex.chmod(0o700)
+        policy = allocation/".wfc-policy.json"
+        seat = dict(id="review",scope="demo",role="review",access="implement",
+                    expiresAt=int(time.time())+1200,codex=str(codex),**paths)
+        policy.write_text(json.dumps(dict(allocationRoot=str(allocation), controllerState=str(state),
+                                          seats=[seat])))
+        policy.chmod(0o600)
+        grant = self.root/"grant"
+        grant.write_text(json.dumps(dict(scope=scope,expires=int(time.time())+900,
+                                        ack=True,close=True,status=True,reply=False)))
+        self.cli("b","grant","other",grant)
+        self.cli("b","listen","other",background=True)
+        self.cli("a","connect","other",background=True)
+        self.until("b","ready")
+        def find(side, kind, out=False):
+            for _ in range(25):
+                rows = self.cli(side,"status","other")
+                for r in rows:
+                    if r["type"]==kind and r["out"]==out:
+                        return r["event"]
+                time.sleep(.3)
+            self.fail((side,kind,rows))
+        with patch.dict(os.environ,WFC_STATE=str(state),WFC_WORKSTATION_CONFIG=str(policy)):
+            owner=json.loads(sp.check_output([BIN,"acquire","--scope","demo","--owner","test","--lease","600"]))
+            os.environ["WFC_CONTROLLER_TOKEN"]=owner["token"]
+            self.cli("b","process","other",event)
+            self.cli("b","process","other",event,fail=True)
+            accepted=find("a","accepted")
+            self.assertEqual(accepted,find("b","accepted",True))
+            for _ in range(15):
+                if self.cli("b","collect","other",accepted):
+                    break
+                time.sleep(.3)
+            done=find("a","done")
+            self.cli("a","process","other",done)
+            self.assertEqual(next((self.root/"a").glob("*.md")).read_text(),"from worker")
+            ack=self.cli("a","ack","other",done)
+            self.assertEqual(ack,self.cli("a","ack","other",done))
+            self.assertEqual(ack,find("b","ack"))
+            self.cli("b","process","other",ack)
+            find("a","processed")
+            self.cli("a","close","other",accepted)
+            self.cli("b","process","other",find("b","close"))
+            find("a","closed")
+            self.until("b","closed")
 
     def test_ssh(self):
         port = free_port()

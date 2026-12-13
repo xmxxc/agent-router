@@ -217,7 +217,7 @@ fn control(db: &Connection, a: &[&str]) -> Result<serde_json::Value> {
 pub fn run(a: Vec<String>) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
     if args == ["--help"] {
-        println!("wfc peer init | offer | add NAME FILE FINGERPRINT | rotate | update NAME FILE FINGERPRINT | grant NAME FILE | revoke NAME | list | doctor NAME | connect NAME [--detach] | serve --stdio | listen NAME | disconnect NAME | probe NAME | status NAME | wait NAME | cancel NAME EVENT | dispatch NAME REQUEST SCOPE_JSON_FILE TASK | process NAME EVENT | relay NAME");
+        println!("wfc peer init | offer | add NAME FILE FINGERPRINT | rotate | update NAME FILE FINGERPRINT | grant NAME FILE | revoke NAME | list | doctor NAME | connect NAME [--detach] | serve --stdio | listen NAME | disconnect NAME | probe NAME | status NAME | wait NAME | cancel NAME EVENT | dispatch NAME REQUEST SCOPE_JSON_FILE TASK | process NAME EVENT | relay NAME | worker NAME | collect NAME ACCEPTED_EVENT | bind NAME DISPATCH_EVENT THREAD [SOCKET] | wake NAME EVENT | watch NAME | ack NAME EVENT | query NAME ACCEPTED_EVENT | reply NAME EVENT ANSWER_FILE | close NAME ACCEPTED_EVENT | audit NAME | resolve NAME EVENT not-sent DIGEST EVIDENCE_FILE");
         return Ok(());
     }
     let mut db = open()?;
@@ -225,6 +225,7 @@ pub fn run(a: Vec<String>) -> Result<()> {
         ["connect", ..] | ["serve", ..] | ["listen", ..] | ["doctor", ..] | ["relay", ..] => {
             link::run(&mut db, &args)
         }
+        ["worker", name] => host::worker(&mut db, name),
         ["process", name, event] => host::process(&mut db, name, event),
         _ => {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

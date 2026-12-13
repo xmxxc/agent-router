@@ -12,8 +12,7 @@ pub struct Chat {
 impl Chat {
     pub fn open(name: &str, event: &str, register: bool) -> Result<Self> {
         let db = open()?;
-        db.execute_batch("create table if not exists chats(peer text,binding text,local text,primary key(peer,binding));
-create table if not exists deliveries(peer text,event text,stage text,primary key(peer,event));")?;
+
         let e = lookup(&db, name, register, event)?;
         let me = device(&db)?.card;
         let p = peer(&db, name)?;
@@ -95,5 +94,29 @@ create table if not exists deliveries(peer text,event text,stage text,primary ke
         audit(&tx, &self.name, &self.event, stage, "")?;
         tx.commit()?;
         Ok(())
+    }
+}
+pub fn watch(name: &str) -> Result<()> {
+    let db = open()?;
+    loop {
+        peer(&db, name)?;
+        let next:Option<String>=db.query_row("select e.event from events e join chats c on c.peer=e.peer and c.binding=e.binding left join deliveries d on d.event=e.event and d.peer=e.peer where e.peer=? and e.outbound=0 and e.expires>? and e.state!='retired' and json_extract(e.body,'$.action.type') in ('done','ask') and d.stage is null order by e.seq limit 1",params![name,now()],|r|r.get(0)).optional()?;
+        if let Some(event) = next {
+            let e = lookup(&db, name, false, &event)?;
+            if matches!(e.action, Action::Done { .. })
+                && db.query_row(
+                    "select state from events where peer=? and outbound=0 and event=?",
+                    params![name, event],
+                    |r| r.get::<_, String>(0),
+                )? == "ready"
+            {
+                host::process(&mut open()?, name, &event)?;
+            }
+            let status = std::process::Command::new(env::current_exe()?)
+                .args(["peer", "wake", name, &event])
+                .status()?;
+            ensure!(status.success(), "chat_pending");
+        }
+        thread::sleep(Duration::from_secs(1))
     }
 }

@@ -69,6 +69,12 @@ fn run() -> anyhow::Result<ExitCode> {
         Some("peer") => {
             controller::require_controller("peer")?;
             let words: Vec<String> = args.iter().map(|s| s.clone().into_string().map_err(|_| anyhow::anyhow!("invalid UTF-8"))).collect::<anyhow::Result<_>>()?;
+            if let [action, name] = words.as_slice() {
+                if action == "watch" {
+                    wfc_peer::watch(name)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
             if matches!(words.first().map(String::as_str), Some("bind" | "wake")) {
                 workflow::messages::relay::peer::run(&words)?;
             } else {
