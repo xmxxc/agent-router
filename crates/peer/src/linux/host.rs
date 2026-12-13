@@ -48,9 +48,12 @@ pub(super) fn control(db: &Connection, a: &[&str]) -> Result<serde_json::Value> 
         ["ack" | "reply" | "close" | "query", name, event, ..] => {
             let e = lookup(db, name, false, event)?;
             let action = match (a[0], e.action) {
-                ("ack", Action::Done { message, .. } | Action::Ask { message, .. }) => {
-                    Action::Ack { message }
-                }
+                (
+                    "ack",
+                    Action::Done { message, .. }
+                    | Action::Fault { message, .. }
+                    | Action::Ask { message, .. },
+                ) => Action::Ack { message },
                 ("reply", Action::Ask { message, .. }) => Action::Reply {
                     message,
                     answer: file(a.get(3).context("answer_file")?)?,
@@ -354,6 +357,17 @@ pub(super) fn collect(db: &Connection, name: &str, event: &str) -> Result<Value>
     let row = status(j)?;
     let (exit, signal) = outcome(&row);
     let mut ids = vec![];
+    if row["worker"]["state"] == "running" {
+        queue(
+            db,
+            name,
+            hash(encode(&(event, "started"))?),
+            e.binding.clone(),
+            e.scope.clone(),
+            e.job.clone(),
+            Action::Started,
+        )?;
+    }
     for msg in row["messages"].as_array().context("messages")? {
         if msg["attempt"] != j.attempt
             || msg["round"] != j.round
@@ -404,6 +418,12 @@ pub(super) fn collect(db: &Connection, name: &str, event: &str) -> Result<Value>
                     signal,
                 }
             }
+            _ if msg["fault"]["category"].is_string() => Action::Fault {
+                message,
+                code: text(&msg["fault"], "category")?.into(),
+                exit,
+                signal,
+            },
             Some("question") => Action::Ask {
                 message,
                 question: text(msg, "question")?.into(),

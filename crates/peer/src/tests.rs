@@ -123,7 +123,15 @@ fn sealed_and_authorized() -> Result<()> {
         digest: hash(&task),
         task,
     };
-    queue(&a, "remote", id(), id(), scope(), None, action)?;
+    queue(
+        &a,
+        "remote",
+        "dispatch".into(),
+        hash(encode(&("a", "b", "dispatch"))?),
+        scope(),
+        None,
+        action,
+    )?;
     let s = pending(&a, "remote")?.unwrap();
     let mut cipher = pk.seal(&mut OsRng, s.as_bytes()).unwrap();
     assert_eq!(sk.unseal(&cipher).unwrap(), s.as_bytes());
@@ -143,5 +151,52 @@ fn sealed_and_authorized() -> Result<()> {
     receive(&b, "remote", &s)?;
     b.execute("update peers set revoked=1", [])?;
     assert!(receive(&b, "remote", &s).is_err());
+    Ok(())
+}
+
+#[test]
+fn failed_commit_does_not_produce_receipt() -> Result<()> {
+    let (a, b) = pair()?;
+    queue(&a, "remote", id(), id(), scope(), None, Action::Probe)?;
+    let s = pending(&a, "remote")?.unwrap();
+    b.execute_batch("CREATE TRIGGER full BEFORE UPDATE OF receipt ON events BEGIN SELECT RAISE(ABORT,'simulated storage failure'); END;")?;
+    {
+        let tx = b.unchecked_transaction()?;
+        assert!(receive(&tx, "remote", &s).is_err());
+    }
+    assert_eq!(
+        b.query_row("select count(*) from events", [], |r| r.get::<_, u64>(0))?,
+        0
+    );
+    b.execute_batch("DROP TRIGGER full")?;
+    let tx = b.unchecked_transaction()?;
+    let proof = receive(&tx, "remote", &s)?;
+    tx.commit()?;
+    confirm(&a, "remote", &proof)?;
+    Ok(())
+}
+
+#[test]
+fn cross_peer_receipts_and_expired_grants() -> Result<()> {
+    let (a, b) = pair()?;
+    let (other, _) = pair()?;
+    queue(&a, "remote", id(), id(), scope(), None, Action::Probe)?;
+    let signed = pending(&a, "remote")?.unwrap();
+    let receipt = receive(&b, "remote", &signed)?;
+    assert!(confirm(&other, "remote", &receipt).is_err());
+    assert!(receive(&other, "remote", &signed).is_err());
+    let g = Grant {
+        scope: scope(),
+        expires: now() - 1,
+        reply: true,
+        ack: true,
+        close: true,
+        status: true,
+    };
+    b.execute("update peers set grant_json=?", [encode(&g)?])?;
+    assert!(grant(&b, "remote").is_err());
+    let mut e: Event = verify(&device(&a)?.card, &signed)?;
+    e.recipient += 1;
+    assert!(receive(&b, "remote", &sign(&device(&a)?.signer()?, &e)?).is_err());
     Ok(())
 }

@@ -98,6 +98,10 @@ pub(crate) fn authorize(db: &Connection, name: &str, e: &Event) -> Result<()> {
             ensure!(e.scope == g.scope, "forbidden_scope");
             if matches!(e.action, Dispatch { .. }) {
                 ensure!(
+                    e.binding == hash(encode(&(&e.from, &e.to, &e.request))?),
+                    "wrong_binding"
+                );
+                ensure!(
                     history(db, name, false, &e.binding)?.is_empty(),
                     "binding_conflict"
                 );
@@ -117,11 +121,28 @@ pub(crate) fn authorize(db: &Connection, name: &str, e: &Event) -> Result<()> {
                 h.iter().any(|a| related(a) && matches!(a.action, Accepted)),
                 "unknown_job"
             );
-            ensure!(match &e.action{
-Reply{message,..}=>g.reply&&h.iter().any(|a|related(a)&&matches!(&a.action,Ask{message:m,..} if m==message)),
-Ack{message}=>g.ack&&h.iter().any(|a|related(a)&&matches!(&a.action,Done{message:m,..}|Ask{message:m,..} if m==message)),
-Close=>g.close,Status|Reconcile=>g.status,_=>false
-},"forbidden_action")
+            let permitted = match &e.action {
+                Reply { message, .. } => {
+                    g.reply
+                        && h.iter().any(|a| {
+                            related(a)
+                                && matches!(&a.action, Ask { message: m, .. } if m == message)
+                        })
+                }
+                Ack { message } => {
+                    g.ack
+                        && h.iter().any(|a| {
+                            related(a)
+                                && matches!(&a.action,
+                        Done { message: m, .. } | Fault { message: m, .. } | Ask { message: m, .. }
+                        if m == message)
+                        })
+                }
+                Close => g.close,
+                Status | Reconcile => g.status,
+                _ => false,
+            };
+            ensure!(permitted, "forbidden_action")
         }
         _ => {
             let h = history(db, name, true, &e.binding)?;
@@ -135,7 +156,6 @@ Close=>g.close,Status|Reconcile=>g.status,_=>false
             let accepted = prior.iter().find(|a| matches!(a.action, Accepted));
             match &e.action {
                 Accepted => ensure!(accepted.is_none(), "conflict"),
-                Fault { .. } if e.job.is_none() => ensure!(accepted.is_none(), "conflict"),
                 _ => ensure!(accepted.is_some_and(|a| a.job == e.job), "unknown_job"),
             }
             match &e.action {
@@ -246,14 +266,15 @@ pub(crate) fn receive(db: &Connection, name: &str, s: &str) -> Result<String> {
     use Action::*;
     if matches!(
         e.action,
-        Reply { .. } | Ack { .. } | Close | Done { .. } | Ask { .. }
+        Reply { .. } | Ack { .. } | Close | Done { .. } | Ask { .. } | Fault { .. }
     ) {
         for prior in history(db, name, false, &e.binding)? {
             if e.job != prior.job {
                 continue;
             }
             match (&e.action, &prior.action) {
-                (Reply { message: a, .. }, Reply { message: b, .. })
+                (Fault { message: a, .. }, Fault { message: b, .. })
+                | (Reply { message: a, .. }, Reply { message: b, .. })
                 | (Ack { message: a }, Ack { message: b })
                 | (Ask { message: a, .. }, Ask { message: b, .. })
                     if a == b =>

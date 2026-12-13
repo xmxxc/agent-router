@@ -385,6 +385,7 @@ fn dial(db: &mut Connection, name: &str, lease: &str, r: Route) -> Result<()> {
                 "ssh_config"
             );
             let mut child = Command::new("/usr/bin/ssh")
+                .env_clear()
                 .env("LC_ALL", "C")
                 .args([
                     "-F",
@@ -477,19 +478,38 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
         ["connect", name, "--detach"] => {
             peer(db, name)?;
             routes(name)?;
-            let child = Command::new(env::current_exe()?)
+            let exe = env::current_exe()?;
+            let lease = claim(db, name)?;
+            let child = Command::new(exe)
+                .env("WFC_PEER_LEASE", &lease)
+                .env_remove("WFC_CONTROLLER_TOKEN")
+                .env_remove("WFC_OWNER_TOKEN")
+                .env_remove("OPENAI_API_KEY")
                 .args(["peer", "connect", name])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0)
-                .spawn()?;
+                .spawn();
+            let child = match child {
+                Ok(child) => child,
+                Err(e) => {
+                    release(db, name, &lease)?;
+                    return Err(e.into());
+                }
+            };
             println!("{}", json!({"pid":child.id()}));
             Ok(())
         }
         ["connect", name] => {
             peer(db, name)?;
-            let lease = claim(db, name)?;
+            let lease = match env::var("WFC_PEER_LEASE") {
+                Ok(lease) => {
+                    leased(db, name, &lease)?;
+                    lease
+                }
+                Err(_) => claim(db, name)?,
+            };
             let result = (|| {
                 let routes = routes(name)?;
                 let mut index = 0;
@@ -519,9 +539,14 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
                         bail!("{stage}")
                     }
                     index = (index + 1) % routes.len();
-                    thread::sleep(Duration::from_millis(
-                        delay * 1000 + rand::random::<u64>() % 500,
-                    ));
+                    for _ in 0..delay * 4 {
+                        thread::sleep(Duration::from_millis(250));
+                        let active:bool=db.query_row("select exists(select 1 from peers where alias=? and lease=? and revoked=0)",params![name,lease],|r|r.get(0))?;
+                        if !active {
+                            return Ok(());
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(rand::random::<u64>() % 500));
                     delay = (delay * 2).min(16);
                 }
             })();

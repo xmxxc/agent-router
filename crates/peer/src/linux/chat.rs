@@ -25,12 +25,17 @@ impl Chat {
         } else {
             e.check(&p, &me, now())?;
             ensure!(
-                matches!(e.action, Action::Done { .. } | Action::Ask { .. }),
+                matches!(
+                    e.action,
+                    Action::Done { .. } | Action::Fault { .. } | Action::Ask { .. }
+                ),
                 "notification_required"
             );
         }
         let msg = match &e.action {
-            Action::Done { message, .. } | Action::Ask { message, .. } => Some(message),
+            Action::Done { message, .. }
+            | Action::Fault { message, .. }
+            | Action::Ask { message, .. } => Some(message),
             _ => None,
         };
         let notice = json!({"event":event,"peer":name,"binding":e.binding,"scope":e.scope.scope,"job":e.job,"messageId":msg,"type":json!(e.action)["type"]});
@@ -100,7 +105,7 @@ pub fn watch(name: &str) -> Result<()> {
     let db = open()?;
     loop {
         peer(&db, name)?;
-        let next:Option<String>=db.query_row("select e.event from events e join chats c on c.peer=e.peer and c.binding=e.binding left join deliveries d on d.event=e.event and d.peer=e.peer where e.peer=? and e.outbound=0 and e.expires>? and e.state!='retired' and json_extract(e.body,'$.action.type') in ('done','ask') and d.stage is null order by e.seq limit 1",params![name,now()],|r|r.get(0)).optional()?;
+        let next:Option<String>=db.query_row("select e.event from events e join chats c on c.peer=e.peer and c.binding=e.binding left join deliveries d on d.event=e.event and d.peer=e.peer where e.peer=? and e.outbound=0 and e.expires>? and e.state!='retired' and json_extract(e.body,'$.action.type') in ('done','ask','fault') and d.stage is null order by e.seq limit 1",params![name,now()],|r|r.get(0)).optional()?;
         if let Some(event) = next {
             let e = lookup(&db, name, false, &event)?;
             if matches!(e.action, Action::Done { .. })

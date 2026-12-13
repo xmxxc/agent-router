@@ -156,6 +156,9 @@ enum Action {
         signal: Option<i32>,
     },
     Fault {
+        message: MessageId,
+        exit: Option<i32>,
+        signal: Option<i32>,
         code: String,
     },
     Ack {
@@ -243,7 +246,12 @@ impl Event {
                 "task"
             ),
             Probe => ensure!(self.job.is_none(), "probe"),
-            Fault { code } => ensure!(label(code), "fault"),
+            Fault {
+                code, exit, signal, ..
+            } => ensure!(
+                self.job.is_some() && label(code) && (exit.is_none() || signal.is_none()),
+                "fault"
+            ),
             _ => ensure!(self.job.is_some(), "missing_job"),
         }
         match &self.action {
@@ -261,12 +269,14 @@ impl Event {
                     && (exit.is_none() || signal.is_none()),
                 "report"
             ),
+            State { exit, signal } => ensure!(exit.is_none() || signal.is_none(), "ambiguous_exit"),
             Ask { question, .. } => ensure!(question.len() <= 4096, "question"),
             Reply { answer, .. } => ensure!(answer.len() <= 4096, "answer"),
             _ => (),
         }
         match &self.action {
             Done { message, .. }
+            | Fault { message, .. }
             | Ask { message, .. }
             | Reply { message, .. }
             | Ack { message }

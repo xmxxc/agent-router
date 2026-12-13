@@ -197,7 +197,7 @@ exec /usr/bin/sleep 120
                                         ack=True,close=True,status=True,reply=qa)))
         self.cli("b","grant","other",grant)
         transport = os.environ["WFC_TEST_PEER_LIVE"]
-        if transport=="ssh":
+        if transport in ("ssh","switch"):
             self.ssh_route()
             self.cli("a","connect","other",background=True)
         elif transport=="relay":
@@ -229,6 +229,10 @@ exec /usr/bin/sleep 120
             self.cli("b","process","other",event,fail=True)
             accepted=find("a","accepted")
             self.assertEqual(accepted,find("b","accepted",True))
+            if transport=="switch":
+                # Leave the controller offline across completion, then exchange
+                # the same dispatch via direct TLS and return ACK via the hub.
+                self.disconnect_pair()
             if qa:
                 (base/"cwd"/"start").touch()
             for _ in range(15):
@@ -247,9 +251,22 @@ exec /usr/bin/sleep 120
                 self.assertEqual(len(entered),1)
                 self.assertTrue(entered[0].endswith(": ready"))
             else:
+                if transport=="switch":
+                    self.route("a",mode="Wss",tls=cfg("a","b"))
+                    self.cli("b","listen","other",background=True)
+                    self.cli("a","connect","other",background=True)
                 done=find("a","done")
                 self.cli("a","process","other",done)
                 self.assertEqual(next((self.root/"a").glob("*.md")).read_text(),"from worker")
+                if transport=="switch":
+                    self.disconnect_pair()
+                    hub=self.tls()
+                    (self.root/"r").mkdir(mode=0o700)
+                    self.route("r",mode="Hub",tls=hub("r","a"),second=hub("r","b")["pin"])
+                    self.cli("r","relay","other",background=True)
+                    for side in "ab":
+                        self.route(side,mode="Mailbox",tls=hub(side,"r"))
+                        self.cli(side,"connect","other",background=True)
                 ack=self.cli("a","ack","other",done)
                 self.assertEqual(ack,self.cli("a","ack","other",done))
                 self.assertEqual(ack,find("b","ack"))
@@ -259,6 +276,78 @@ exec /usr/bin/sleep 120
             self.cli("b","process","other",find("b","close"))
             find("a","closed")
             self.until("b","closed")
+
+    @unittest.skipUnless(os.getenv("WFC_TEST_PEER_LIVE")=="both","explicit double workstation test")
+    def test_live_concurrent(self):
+        # One dialer, one listener, independent owner tokens, overlapping request and scope.
+        cfg=self.tls()
+        scope=dict(project="same",scope="same",seat="same",role="review",generation=1)
+        f=self.root/"scope"
+        f.write_text(json.dumps(scope))
+        for side,remote in ("ab","ba"):
+            self.route(side,mode="Wss",tls=cfg(side,remote))
+            allocation=self.root/("alloc-"+side)
+            base=allocation/"same"
+            state=self.root/("state-"+side)
+            state.mkdir()
+            base.mkdir(parents=True)
+            paths={k:str(base/k) for k in ("tasks","reports","cwd","runtime")}
+            for path in paths.values():
+                Path(path).mkdir()
+            program=self.root/("codex-"+side)
+            program.write_text(f'''#!/bin/sh
+set -eu
+test ! -e ran
+touch ran
+printf '{side}' >"$WFC_REPORT"
+"$WFC_BIN" done --report "$WFC_REPORT" --attempt "$WFC_ATTEMPT"
+exec /usr/bin/sleep 120
+''')
+            program.chmod(0o700)
+            policy=allocation/".wfc-policy.json"
+            seat=dict(id="same",scope="same",role="review",access="implement",
+                      expiresAt=int(time.time())+900,codex=str(program),**paths)
+            policy.write_text(json.dumps(dict(allocationRoot=str(allocation),controllerState=str(state),seats=[seat])))
+            policy.chmod(0o600)
+            grant=self.root/("grant-"+side)
+            grant.write_text(json.dumps(dict(scope=scope,expires=int(time.time())+600,
+                                            ack=True,close=True,status=True,reply=False)))
+            self.cli(side,"grant","other",grant)
+            env=dict(os.environ,WFC_STATE=str(state),WFC_WORKSTATION_CONFIG=str(policy),
+                     WFC_PEER_HOME=str(self.root/side))
+            owner=json.loads(sp.check_output([BIN,"acquire","--scope","same","--owner",side,"--lease","600"],env=env))
+            env["WFC_CONTROLLER_TOKEN"]=owner["token"]
+            self.start([BIN,"peer","worker","other"],env)
+            self.cli(side,"dispatch","other","same",f,f)
+        self.cli("b","listen","other",background=True)
+        self.cli("a","connect","other",background=True)
+        def inbound(side,kind):
+            for _ in range(80):
+                rows=self.cli(side,"status","other")
+                found=[r for r in rows if not r["out"] and r["type"]==kind]
+                if found:
+                    self.assertEqual(len(found),1)
+                    return found[0]
+                time.sleep(.5)
+            self.fail((side,kind,rows))
+        for side,remote in ("ab","ba"):
+            done=inbound(side,"done")
+            self.cli(side,"process","other",done["event"])
+            self.assertEqual(next((self.root/side).glob("*.md")).read_text(),remote)
+            self.cli(side,"ack","other",done["event"])
+        jobs=[]
+        for side in "ab":
+            inbound(side,"processed")
+            accepted=inbound(side,"accepted")
+            jobs.append(accepted["job"]["dispatch"])
+            self.cli(side,"close","other",accepted["event"])
+            self.assertEqual(inbound(side,"closed")["job"],accepted["job"])
+        self.assertNotEqual(*jobs)
+
+    def disconnect_pair(self):
+        self.cli("a","disconnect","other")
+        self.cli("b","disconnect","other")
+        time.sleep(.6)
 
     def ssh_route(self):
         port = free_port()
@@ -317,6 +406,25 @@ AuthenticationMethods publickey
                         cert=str(self.root/(side+".pem")), key=str(self.root/(side+".key")),
                         pin=pins[remote])
         return config
+
+    def test_detach(self):
+        cfg = self.tls()
+        self.route("b", mode="Wss", tls=cfg("b", "a"))
+        self.route("a", mode="Wss", tls=cfg("a", "b"))
+        self.cli("b", "listen", "other", background=True)
+        pid = self.cli("a", "connect", "other", "--detach")["pid"]
+        try:
+            self.cli("a", "connect", "other", "--detach", fail=True)
+            self.exchange()
+        finally:
+            self.cli("a", "disconnect", "other")
+        for _ in range(100):
+            stat = Path(f"/proc/{pid}/stat")
+            if not stat.exists() or stat.read_text().split()[2] == "Z":
+                break
+            time.sleep(.05)
+        else:
+            self.fail("detached peer still active")
 
     def test_wss(self):
         cfg = self.tls()
