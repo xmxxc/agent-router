@@ -1,3 +1,4 @@
+pub mod chat;
 use super::*;
 use serde_json::json;
 use std::{
@@ -165,9 +166,9 @@ fn control(db: &Connection, a: &[&str]) -> Result<serde_json::Value> {
         }
         ["list"] => {
             let mut q = db.prepare(
-                "select alias,node,revoked,lease is not null,last_seen,error from peers",
+                "select alias,node,revoked,lease is not null,last_seen,error,route_index,(select count(*) from events where peer=alias and state in ('sent','queued')) from peers",
             )?;
-            let rows=q.query_map([],|r|Ok(json!({"alias":r.get::<_,String>(0)?,"node":r.get::<_,String>(1)?,"revoked":r.get::<_,bool>(2)?,"leased":r.get::<_,bool>(3)?,"lastSeen":r.get::<_,Option<i64>>(4)?,"error":r.get::<_,Option<String>>(5)?})))?;
+            let rows=q.query_map([],|r|Ok(json!({"routeIndex":r.get::<_,Option<i64>>(6)?,"pending":r.get::<_,i64>(7)?,"alias":r.get::<_,String>(0)?,"node":r.get::<_,String>(1)?,"revoked":r.get::<_,bool>(2)?,"leased":r.get::<_,bool>(3)?,"lastSeen":r.get::<_,Option<i64>>(4)?,"error":r.get::<_,Option<String>>(5)?})))?;
             Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
         }
         ["probe", name] => {

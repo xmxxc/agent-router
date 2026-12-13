@@ -3,15 +3,18 @@ use super::*;
 pub(crate) fn schema(db: &Connection) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(4))?;
     let v: i64 = db.query_row("pragma user_version", [], |r| r.get(0))?;
-    ensure!(v == 0 || v == 1, "schema_version");
+    ensure!((0..=2).contains(&v), "schema_version");
+    if v == 1 {
+        db.execute_batch("BEGIN IMMEDIATE;ALTER TABLE peers ADD COLUMN route_index INTEGER;PRAGMA user_version=2;COMMIT;")?;
+    }
     db.execute_batch("PRAGMA synchronous=FULL;
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS device(singleton INTEGER PRIMARY KEY CHECK(singleton=1),data TEXT);
-CREATE TABLE IF NOT EXISTS peers(alias TEXT PRIMARY KEY,node TEXT UNIQUE,card TEXT,revoked INTEGER DEFAULT 0,lease TEXT,grant_json TEXT,last_seen INTEGER,error TEXT);
+CREATE TABLE IF NOT EXISTS peers(alias TEXT PRIMARY KEY,node TEXT UNIQUE,card TEXT,revoked INTEGER DEFAULT 0,lease TEXT,grant_json TEXT,last_seen INTEGER,error TEXT,route_index INTEGER);
 CREATE TABLE IF NOT EXISTS events(peer TEXT,outbound INTEGER,event TEXT,request TEXT,seq INTEGER,binding TEXT,body TEXT,state TEXT,expires INTEGER,receipt TEXT,last_try INTEGER DEFAULT 0,created INTEGER,PRIMARY KEY(peer,outbound,event), UNIQUE(peer,outbound,request),UNIQUE(peer,outbound,seq));
 CREATE INDEX IF NOT EXISTS pending ON events(peer,outbound,state,last_try,seq);
 CREATE TABLE IF NOT EXISTS audit(at INTEGER,peer TEXT,event TEXT,stage TEXT,evidence TEXT);
-PRAGMA user_version=1;COMMIT;")?;
+PRAGMA user_version=2;COMMIT;")?;
     Ok(())
 }
 pub(crate) fn device(db: &Connection) -> Result<Device> {

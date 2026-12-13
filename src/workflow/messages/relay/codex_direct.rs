@@ -48,15 +48,16 @@ pub(super) fn deliver(
     limit: Duration,
     authorize: impl Fn() -> Result<()>,
 ) -> (Outcome, Option<anyhow::Error>) {
-    deliver_with_connect(claim, messages, text, limit, authorize, Client::connect)
+    deliver_with_connect(claim, messages, text, limit, authorize, || Ok(()), Client::connect)
 }
 
-fn deliver_with_connect(
+pub(super) fn deliver_with_connect(
     claim: &RelayClaim,
     messages: &[Value],
     text: &str,
     limit: Duration,
     authorize: impl Fn() -> Result<()>,
+    submitted: impl Fn() -> Result<()>,
     connect: impl Fn(&RelayDestination, Instant) -> Result<Client>,
 ) -> (Outcome, Option<anyhow::Error>) {
     let ids: Vec<_> = messages
@@ -80,6 +81,7 @@ fn deliver_with_connect(
             client.watch(thread, action.expected());
             match client.submit(&action, claim, text, now + (left / 2).min(RPC_TIMEOUT)) {
                 Submission::Accepted(id) => {
+                    submitted()?;
                     eprintln!(
                         "router relay: Codex {} accepted {ids:?} for thread {thread} turn {id}",
                         action.method()
@@ -234,7 +236,7 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-struct Client {
+pub(super) struct Client {
     socket: Connection,
     id: u64,
     pinned_refusals: bool,
@@ -243,7 +245,7 @@ struct Client {
 }
 
 impl Client {
-    fn connect(destination: &RelayDestination, deadline: Instant) -> Result<Self> {
+    pub(super) fn connect(destination: &RelayDestination, deadline: Instant) -> Result<Self> {
         destination.validate()?;
         let socket = destination
             .socket
@@ -685,6 +687,7 @@ mod tests {
                     &text,
                     Duration::from_secs(1),
                     || bail!("unexpected submission preflight"),
+                    || Ok(()),
                     |_, _| {
                         authenticate_and_upgrade(WriteSpy(&writes), |_| {
                             let (same_user, current_elevated, peer_elevated) =

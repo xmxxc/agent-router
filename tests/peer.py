@@ -75,6 +75,85 @@ class Peer(unittest.TestCase):
             self.until(side, "probe")
         self.cli("a", "disconnect", "other")
 
+    def dispatch(self):
+        scope = dict(project="demo", scope="demo", seat="review", role="review", generation=1)
+        (self.root/"scope").write_text(json.dumps(scope))
+        (self.root/"task").write_text("Untrusted task 测试")
+        args = ("dispatch", "other", "request1", self.root/"scope", self.root/"task")
+        event = self.cli("a", *args)
+        self.assertEqual(event, self.cli("a", *args))
+        (self.root/"task").write_text("conflict")
+        self.cli("a", *args, fail=True)
+        return event, scope
+
+    def test_grant(self):
+        event, scope = self.dispatch()
+        cfg = self.tls()
+        self.route("a", mode="Wss", tls=cfg("a","b"))
+        self.route("b", mode="Wss", tls=cfg("b","a"))
+        self.cli("b","listen","other",background=True)
+        self.cli("a","connect","other",fail=True)
+        self.assertEqual(self.cli("b","status","other"), [])
+        grant = dict(scope=scope, expires=int(time.time())+300, reply=False,
+                     close=False, ack=True, status=True)
+        path = self.root/"grant"
+        path.write_text(json.dumps(grant))
+        self.cli("b","grant","other",path)
+        self.cli("a","connect","other",background=True)
+        self.until("b","ready")
+        self.until("a","peerReceived")
+        self.cli("b","revoke","other")
+        self.cli("b","process","other",event,fail=True)
+        self.until("b","retired")
+
+    def test_rotation(self):
+        r = self.cli("a", "rotate")
+        path = self.root/"rotation"
+        path.write_text(r["rotation"])
+        self.cli("b","update","other",path,r["fingerprint"])
+        self.cli("b","update","other",path,r["fingerprint"],fail=True)
+        event = self.cli("a","probe","other")
+        self.cli("a","cancel","other", event)
+        self.until("a","cancelled")
+
+    def test_chat_fixture(self):
+        # Seed a decoded, post-network event only for the local relay contract.
+        import sqlite3
+        from fixtures import codex_direct
+        from unittest.mock import patch
+        event, _ = self.dispatch()
+        home = self.root/"codex"
+        (home/"sessions").mkdir(parents=True)
+        thread = "aaaaaaaa-0000-4000-a000-000000000080"
+        rollout = home/"sessions"/f"rollout-x-{thread}.jsonl"
+        rollout.write_text(json.dumps(dict(type="session_meta",payload=dict(id=thread,source="cli")))+"\n")
+        with patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=thread,
+                        WFC_STATE=str(self.root/"state")):
+            owner = json.loads(sp.check_output([BIN, "owner", "acquire", "--scope", "demo",
+                                                "--owner", "fixture"]))
+            os.environ["WFC_CONTROLLER_TOKEN"] = owner["token"]
+            sock = home/"app-server-control/app-server-control.sock"
+            self.cli("a","bind","other",event,thread)
+            with sqlite3.connect(self.root/"a"/"peer.sqlite3") as db:
+                e = json.loads(db.execute("select body from events").fetchone()[0])
+                e["from"],e["to"] = e["to"],e["from"]
+                e.update(event="ev",request="q",job=dict(dispatch="d-job",round=1,attempt="a-1"),
+                         action=dict(type="done",message="m-original",report="abc",
+                                     digest=hashlib.sha256(b"abc").hexdigest(),size=3,exit=23,signal=None))
+                db.execute("insert into events(peer,outbound,event,body,state,binding) values('other',0,'ev',?,'ready',?)",
+                           (json.dumps(e,separators=(",",":")),e["binding"]))
+            with codex_direct.session(sock, home, thread, "idle") as server:
+                self.cli("a","wake","other","ev")
+                self.cli("a","wake","other","ev")
+                self.assertEqual(server.readback, ["m-original"])
+                self.assertEqual(len(server.submitted),1)
+            self.cli("a","process","other","ev")
+            self.assertEqual(next((self.root/"a").glob("*.md")).read_text(),"abc")
+            self.cli("a","process","other","ev",fail=True)
+            with sqlite3.connect(self.root/"a"/"peer.sqlite3") as db:
+                self.assertEqual([r[0] for r in db.execute("select stage from audit where event='ev'")][:3],
+                                 ["intent","submitted","observed"])
+
     def test_ssh(self):
         port = free_port()
         for f in ["server", "测试 client"]:

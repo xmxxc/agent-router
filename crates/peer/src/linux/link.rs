@@ -11,7 +11,7 @@ use std::{
 };
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 mod mailbox;
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, tag = "mode")]
 enum Route {
     Ssh {
@@ -31,7 +31,7 @@ enum Route {
         second: String,
     },
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tls {
     addr: SocketAddr,
@@ -47,17 +47,74 @@ fn route(name: &str) -> Result<Route> {
         root()?.join(format!("{name}.json")),
     )?)?)
 }
+// An ordered array is an explicit opt-in. Never append implicit routes.
+fn routes(name: &str) -> Result<Vec<Route>> {
+    ensure!(label(name), "alias");
+    let raw = file(root()?.join(format!("{name}.json")))?;
+    let v = if raw.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<Route>>(&raw)?
+    } else {
+        vec![serde_json::from_str(&raw)?]
+    };
+    ensure!(
+        (1..=8).contains(&v.len()) && v.iter().all(|r| !matches!(r, Route::Hub { .. })),
+        "routes"
+    );
+    Ok(v)
+}
 trait Wire {
     fn send(&mut self, b: &[u8]) -> Result<()>;
     fn recv(&mut self) -> Result<Vec<u8>>;
 }
 struct Pipe<R, W>(R, W);
-impl<R: Read, W: Write> Wire for Pipe<R, W> {
+fn poll(fd: i32, events: i16, until: std::time::Instant) -> std::io::Result<()> {
+    let mut p = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let ms = until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis() as i32;
+    // SAFETY: poll receives exactly one initialized descriptor, borrowed for this call.
+    match unsafe { libc::poll(&mut p, 1, ms) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => Err(std::io::ErrorKind::TimedOut.into()),
+        _ => Ok(()),
+    }
+}
+struct Deadline<'a, T>(&'a mut T, std::time::Instant);
+use std::os::fd::{AsFd, AsRawFd};
+impl<T: Read + AsRawFd> Read for Deadline<'_, T> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        poll(self.0.as_raw_fd(), libc::POLLIN, self.1)?;
+        self.0.read(b)
+    }
+}
+impl<T: Write + AsRawFd> Write for Deadline<'_, T> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        poll(self.0.as_raw_fd(), libc::POLLOUT, self.1)?;
+        self.0.write(&b[..b.len().min(4096)])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+impl<R: Read + AsRawFd, W: Write + AsRawFd> Wire for Pipe<R, W> {
     fn send(&mut self, b: &[u8]) -> Result<()> {
-        write_frame(&mut self.1, b)
+        write_frame(
+            Deadline(
+                &mut self.1,
+                std::time::Instant::now() + Duration::from_secs(12),
+            ),
+            b,
+        )
     }
     fn recv(&mut self) -> Result<Vec<u8>> {
-        read_frame(&mut self.0)
+        read_frame(Deadline(
+            &mut self.0,
+            std::time::Instant::now() + Duration::from_secs(12),
+        ))
     }
 }
 impl<S: Read + Write> Wire for WebSocket<S> {
@@ -258,7 +315,7 @@ fn direct(
                 data,
                 receipt,
             };
-            let b = exchange(w, dial, &sign(&k, &turn)?)?;
+            let b = exchange(w, dial, &sign(&k, &turn)?).map_err(network_error)?;
             let got: Turn = verify(&p, std::str::from_utf8(&b)?)?;
             ensure!(got.index == index && got.session == session, "replay");
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -278,6 +335,27 @@ fn direct(
         release(db, name, &lease)?
     }
     result
+}
+// Only an established connection with a concrete network failure is retryable.
+// EOF alone can be a policy rejection. Never use it to switch routes.
+fn network_error(error: anyhow::Error) -> anyhow::Error {
+    use std::io::ErrorKind::*;
+    let io = error.downcast_ref::<std::io::Error>().or_else(|| {
+        match error.downcast_ref::<tungstenite::Error>() {
+            Some(tungstenite::Error::Io(e)) => Some(e),
+            _ => None,
+        }
+    });
+    if io.is_some_and(|e| {
+        matches!(
+            e.kind(),
+            TimedOut | WouldBlock | ConnectionReset | NetworkUnreachable | HostUnreachable
+        )
+    }) {
+        anyhow::anyhow!("unreachable")
+    } else {
+        error
+    }
 }
 fn release(db: &Connection, name: &str, lease: &str) -> Result<()> {
     db.execute(
@@ -307,6 +385,7 @@ fn dial(db: &mut Connection, name: &str, lease: &str, r: Route) -> Result<()> {
                 "ssh_config"
             );
             let mut child = Command::new("/usr/bin/ssh")
+                .env("LC_ALL", "C")
                 .args([
                     "-F",
                     "/dev/null",
@@ -356,7 +435,9 @@ fn dial(db: &mut Connection, name: &str, lease: &str, r: Route) -> Result<()> {
             {
                 bail!("host_key")
             }
-            if msg.contains("Connection refused") || msg.contains("Connection timed out") {
+            if msg.starts_with("ssh: connect to host ")
+                && (msg.contains("Connection refused") || msg.contains("Connection timed out"))
+            {
                 bail!("unreachable")
             }
             if msg.contains("Permission denied") {
@@ -373,7 +454,7 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
     match a {
         ["doctor", name] => {
             peer(db, name)?;
-            let mode = match route(name)? {
+            let mode = match routes(name)?.remove(0) {
                 Route::Ssh {
                     identity, known, ..
                 } => {
@@ -395,7 +476,7 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
         }
         ["connect", name, "--detach"] => {
             peer(db, name)?;
-            route(name)?;
+            routes(name)?;
             let child = Command::new(env::current_exe()?)
                 .args(["peer", "connect", name])
                 .stdin(Stdio::null())
@@ -410,11 +491,20 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
             peer(db, name)?;
             let lease = claim(db, name)?;
             let result = (|| {
+                let routes = routes(name)?;
+                let mut index = 0;
                 let mut delay = 1;
                 loop {
                     leased(db, name, &lease)?;
-                    let r = dial(db, name, &lease, route(name)?);
+                    db.execute(
+                        "update peers set route_index=? where alias=? and lease=?",
+                        params![index as i64, name, lease],
+                    )?;
+                    let r = dial(db, name, &lease, routes[index].clone());
                     let Err(err) = r else { return Ok(()) };
+                    if leased(db, name, &lease).is_err() {
+                        return Ok(());
+                    }
                     let stage = match err.to_string().as_str() {
                         "unreachable" => "unreachable",
                         "host_key" => "host_key",
@@ -428,6 +518,7 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
                     if stage != "unreachable" {
                         bail!("{stage}")
                     }
+                    index = (index + 1) % routes.len();
                     thread::sleep(Duration::from_millis(
                         delay * 1000 + rand::random::<u64>() % 500,
                     ));
@@ -447,7 +538,10 @@ pub(super) fn run(db: &mut Connection, a: &[&str]) -> Result<()> {
             direct(
                 db,
                 &name,
-                &mut Pipe(std::io::stdin(), std::io::stdout()),
+                &mut Pipe(
+                    fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?),
+                    fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?),
+                ),
                 false,
                 "ssh",
                 None,

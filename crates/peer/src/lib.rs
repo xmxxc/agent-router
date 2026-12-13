@@ -290,3 +290,5 @@ mod linux;
 pub use linux::run;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+pub use linux::chat::Chat;
