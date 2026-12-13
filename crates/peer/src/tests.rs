@@ -44,7 +44,7 @@ fn signatures() -> Result<()> {
     assert!(
         decode::<Action>(br#"{"type":"dispatch","task":"a","digest":"b","command":"x"}"#).is_err()
     );
-    println!("{sig}");
+    assert_eq!(sig,"eyJhbGciOiJFZERTQSIsInR5cCI6IndmYy12MStqd3MifQ.IjQyIg.g7IQtlIWq9aYLHPCVcdlQ8rRlNHMxPj4vwW2Ylxza87DmIGTk_HWqbBfnA4Q1I3y6KKAzRCormBk3owBC2uSDg");
     Ok(())
 }
 fn pair() -> Result<(Connection, Connection)> {

@@ -68,8 +68,8 @@ fn run() -> anyhow::Result<ExitCode> {
         #[cfg(target_os = "linux")]
         Some("peer") => {
             controller::require_controller("peer")?;
-            wfc_peer::run(env::args().skip(2).collect())?;
-            Ok(ExitCode::SUCCESS)
+            wfc_peer::run(args.iter().map(|s| s.clone().into_string().map_err(|_| anyhow::anyhow!("invalid UTF-8"))).collect::<anyhow::Result<_>>()?)?;
+            return Ok(ExitCode::SUCCESS)
         }
         Some("-h" | "--help") if args.is_empty() => {
             println!("Usage: wfc [--help | --version]");
