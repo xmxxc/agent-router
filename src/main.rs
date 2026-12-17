@@ -65,6 +65,30 @@ fn run() -> anyhow::Result<ExitCode> {
     });
     let args: Vec<_> = args.collect();
     match command.to_str() {
+        #[cfg(target_os = "linux")]
+        Some("peer") => {
+            controller::require_controller("peer")?;
+            let words: Vec<String> = args.into_iter()
+                .map(|s| s.into_string().map_err(|_| anyhow::anyhow!("invalid UTF-8")))
+                .collect::<anyhow::Result<_>>()?;
+            if let [action, name, event, ..] = words.as_slice() {
+                if matches!(action.as_str(), "reply" | "ack" | "close") {
+                    workflow::messages::relay::peer::control(name, event)?;
+                }
+            }
+            if let [action, name] = words.as_slice() {
+                if action == "watch" {
+                    wfc_peer::watch(name)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            if matches!(words.first().map(String::as_str), Some("bind" | "wake")) {
+                workflow::messages::relay::peer::run(&words)?;
+            } else {
+                wfc_peer::run(words)?;
+            }
+            return Ok(ExitCode::SUCCESS)
+        }
         Some("-h" | "--help") if args.is_empty() => {
             println!("Usage: wfc [--help | --version]");
             println!("{}", workflow::DISPATCH_USAGE);

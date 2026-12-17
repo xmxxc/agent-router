@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [workspace]
-members = ["crates/ghostty-vt", "crates/herdr", "crates/legacy-state"]
+members = ["crates/peer", "crates/ghostty-vt", "crates/herdr", "crates/legacy-state"]
 
 [dependencies]
 anyhow = "1"
@@ -23,6 +23,7 @@ socket2 = "=0.6.5"
 tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wfc-peer = { path = "crates/peer" }
 curl = { version = "0.4.51", features = ["static-curl"] }
 hmac = "0.12.1"
 http = "1"
