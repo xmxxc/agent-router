@@ -9,9 +9,11 @@ description: 在本项目用 WFC 将任务派给指定编程工具，核对回�
 
 ## 派工前
 
-检查实际二进制的 `wfc --version`、`wfc dispatch --help`、`wfc relay --help`。找不到程序就说明缺少的入口。核对目标平台、当前总控线程和消息范围。R5 Windows 托管派工仅支持 bundled Codex，遇到不支持的组合明确告知，不擅自更换宿主。
+检查实际二进制的 `wfc --version`、`wfc dispatch --help`、`wfc relay --help`。找不到程序就说明缺少的入口。核对目标平台、当前总控线程和消息范围。R5 Windows 托管派工仅支持 bundled Codex。开发版支持 OpenCode 2.x 时按 README 中的 Windows 步骤检查配置，使用已确认的 hostSession 恢复，不能用 opencodeRequest 代替。遇到不支持的组合明确告知，不擅自更换宿主。
 
 ## 委派和收件
+
+Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加载的原聊天及 Desktop 自带 codex.exe。默认直投不可用时，在确认尚未发送的前提下可选择显式 `--queue`。详见 [验收边界](../../../docs/roadmap/01.md)。若外层 Job 阻止脱离，不要把启动失败当作已注册监听。
 
 为每项任务使用独立任务文件和报告路径。明确目标、允许操作、结束条件和汇报方式。不要把凭据写进任务。根据 [仓库用法](../../../README.md) 和当前版本帮助准备唯一 scope，在原聊天绑定可验证的 relay，核查状态后再承诺自动回报。
 

@@ -1,6 +1,6 @@
 # WFC 开发路线
 
-从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。先做两件能独立验证的事。[#101](https://github.com/xmxxc/agent-router/issues/101) 在普通权限的真实桌面验证原聊天能否自动续轮。[#102](https://github.com/xmxxc/agent-router/issues/102) 让 Windows 能启动并找回 OpenCode 原生会话。两条路径汇合后再做 [#103](https://github.com/xmxxc/agent-router/issues/103)。
+从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。第一阶段在 Windows 实测通过，见[现场证据与限制](01.md)。下一步可并行处理 [#104 阻塞问答](https://github.com/xmxxc/agent-router/issues/104) 和 [#105 无报告停止](https://github.com/xmxxc/agent-router/issues/105)。两项通过后再验证 #106。
 
 | 阶段 | 可观察的结果 | 工单 |
 |---|---|---|

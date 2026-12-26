@@ -179,6 +179,17 @@ def direct_delivery(cli, root, host, task, home, thread, *, explicit, detached):
         windows_unix.private_directory(private)
         if explicit:
             args += ("--codex-socket", str(endpoint))
+            if not detached:
+                # Failure before submission must leave the original receipt
+                # available for a later verified delivery, never auto-queue it.
+                missing = cli(*args, check=False, changes=opts)
+                assert missing.returncode == 1, missing
+                receipt_state("unsent")
+                with codex_direct.session(endpoint, home, thread, "unloaded") as unloaded:
+                    refused = cli(*args, check=False, changes=opts)
+                    assert refused.returncode == 1 and "not loaded" in refused.stderr, refused
+                    assert unloaded.connections and not unloaded.attempts
+                    receipt_state("unsent")
         if detached:
             args += ("--detach",)
         with codex_direct.session(endpoint, home, thread, mode) as peer, ExitStack() as cleanup:

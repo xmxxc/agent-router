@@ -15,6 +15,8 @@ pub(crate) use claude::session_start as claude_session_start;
 
 #[cfg(target_os = "linux")]
 pub(super) mod opencode;
+#[cfg(windows)]
+pub(crate) mod windows_opencode;
 #[cfg(target_os = "linux")]
 pub(super) use opencode::adoption::preserve_pending as preserve_opencode_adoption;
 
@@ -417,7 +419,10 @@ impl Options<'_> {
         }
         let a = &mut launch.argv;
         let mut ignored = Vec::new();
+        #[cfg(not(windows))]
         let mut resume_input = None;
+        #[cfg(windows)]
+        let resume_input = None;
         match self.name {
             "codex" => {
                 if resume {
@@ -453,6 +458,9 @@ impl Options<'_> {
                 }
                 a.push(brief);
             }
+            #[cfg(windows)]
+            "opencode" => windows_opencode::prepare(self, record, &mut launch, brief)?,
+            #[cfg(not(windows))]
             "opencode" => {
                 #[cfg(target_os = "linux")]
                 ensure!(

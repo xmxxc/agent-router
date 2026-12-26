@@ -48,7 +48,7 @@ pub const DISPATCH_USAGE: &str =
     "wfc dispatch --host {codex,opencode,claude} --task FILE --cwd DIR --report FILE [--backend {bundled,herdr}] [--herdr-endpoint PATH] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
 #[cfg(windows)]
 pub const DISPATCH_USAGE: &str =
-    "wfc dispatch --host codex --task FILE --cwd DIR --report FILE [--backend bundled] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
+    "wfc dispatch --host {codex,opencode} --task FILE --cwd DIR --report FILE [--backend bundled] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
 pub const STATUS_USAGE: &str = "wfc status [--dispatch ID | --active]";
 
 pub struct Dispatch<'a> {
@@ -421,8 +421,8 @@ impl<'a> Dispatch<'a> {
             #[cfg(windows)]
             {
                 ensure!(
-                    host.backend == "bundled" && host.name == "codex",
-                    "Windows managed dispatch supports --backend bundled --host codex"
+                    host.backend == "bundled" && matches!(host.name, "codex" | "opencode"),
+                    "Windows managed dispatch requires bundled Codex or OpenCode"
                 );
                 record["windowsExecution"] = json!(Uuid::new_v4().simple().to_string());
                 record["worker"] = json!({"state":"running"});
@@ -627,6 +627,10 @@ impl<'a> Dispatch<'a> {
                 }
                 let mut answer = answer?;
                 let accepted = answer["result"] == "accepted";
+                #[cfg(windows)]
+                if accepted && record["host"] == "opencode" {
+                    record["hostSession"] = record["opencodeRequest"]["id"].clone();
+                }
                 if accepted
                     || answer["result"] == "uncertain"
                     || answer["unstarted"]["group_cleanup"] == "unknown"

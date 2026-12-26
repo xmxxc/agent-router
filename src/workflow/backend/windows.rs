@@ -480,14 +480,14 @@ pub(super) fn create(
             return Ok(execution.launch_failure(&error));
         }
     };
-    let exact_program = row["launchConfig"].is_string()
+    let exact_program = (row["launchConfig"].is_string() || row["host"] == "opencode")
         && launch
             .argv
             .first()
             .is_some_and(|program| Path::new(program).is_absolute());
     let request = json!({"state":state,"dispatch":id,"attempt":row["attempt"],"round":row["round"],
         "windowsExecution":row["windowsExecution"],"cwd":row["cwd"],"argv":launch.argv,
-        "env":launch.env,"exactProgram":exact_program});
+        "env":launch.env,"exactProgram":exact_program,"opencodeRequest":row["opencodeRequest"]});
     let runtime = match process::identity(child.id(), child.as_raw_handle()) {
         Ok(identity) => identity,
         Err(e) => {
@@ -701,7 +701,8 @@ fn supervise(
                     input,
                     json!({"id":2,"generation":hello["generation"],"unit":execution.ticket["unit"],
                         "op":"spawn","cols":120,"rows":40,"cwd":request["cwd"],"argv":request["argv"],
-                        "processIdentity":true,"exactProgram":request["exactProgram"]}),
+                        "processIdentity":true,"exactProgram":request["exactProgram"],
+                        "opencodeRequest":request["opencodeRequest"]}),
                 );
                 match sent {
                     Ok(input) => Some(input),
@@ -739,6 +740,16 @@ fn supervise(
                 );
             }
             return Err(error);
+        }
+        if request["opencodeRequest"].is_object() {
+            let failure = match launch_reply["errorCategory"].as_str() {
+                Some("opencode_session_mismatch") => Some(("opencode_session_mismatch", "OpenCode session identity mismatch")),
+                Some("opencode_session_failed") => Some(("opencode_session_failed", "OpenCode session creation failed")),
+                _ => None,
+            };
+            if let Some((category, detail)) = failure {
+                return execution.write("finished.json", execution.failed(category, detail));
+            }
         }
         let system = os_error.map(io::Error::from_raw_os_error);
         let diagnostic = process::diagnostic(operation, system.as_ref());
@@ -992,7 +1003,7 @@ fn close_dispatch(state: &Path, id: &str, token: Option<&str>) -> Result<Value> 
     let current = assignment::public_record(&records, id)?.context("dispatch disappeared")?;
     ensure!(
         current["backend"] == "bundled"
-            && current["host"] == "codex"
+            && matches!(current["host"].as_str(), Some("codex" | "opencode"))
             && current["publicationDiagnostic"].is_null()
             && assignment::same_publication_identity(&selected, &current),
         "cannot verify Windows close target"

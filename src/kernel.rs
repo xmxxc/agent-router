@@ -237,6 +237,14 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     let mut cmd = CommandBuilder::new(args[0]);
     #[cfg(windows)]
     {
+        if !v["opencodeRequest"].is_null() {
+            // Use the API child's exact environment, without registry fallbacks.
+            cmd.env_clear();
+            use crate::workflow::host::windows_opencode::{create_session, SessionFailure};
+            create_session(v, &args).map_err(|e| {
+                if e.is::<SessionFailure>() { e } else { e.context(SessionFailure::Create) }
+            })?;
+        }
         // The kernel already inherits the launch configuration. Portable PTY
         // supplements its base environment from the registry on Windows.
         for (key, value) in std::env::vars_os() {
@@ -621,8 +629,14 @@ pub(super) fn run() -> Result<()> {
                     Err(error) if launch_operation.is_some() => {
                         use crate::windows_process as process;
                         let system = error.downcast_ref::<io::Error>();
+                        use crate::workflow::host::windows_opencode::SessionFailure;
+                        let category = match error.downcast_ref::<SessionFailure>() {
+                            Some(SessionFailure::Mismatch) => "opencode_session_mismatch",
+                            Some(SessionFailure::Create) => "opencode_session_failed",
+                            None => process::launch_category(system),
+                        };
                         json!({"id":id,"generation":generation,"ok":false,
-                            "errorCategory":process::launch_category(system),
+                            "errorCategory":category,
                             "osError":system.and_then(io::Error::raw_os_error),
                             "error":process::diagnostic(launch_operation.unwrap(), system)})
                     }

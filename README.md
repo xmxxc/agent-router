@@ -50,6 +50,32 @@ wfc close $run.dispatch
 
 收到回报后，将其中的 `messageId` 交给 `ack`。关闭按派发号定位此次 Job Object，已确认的回执包含 `jobActiveProcesses: 0`。启动结果不明时，`status` 保留派发证据并显示 `backendResult: uncertain`。
 
+### Windows OpenCode 原生会话（开发版）
+
+[第一阶段验收记录](docs/roadmap/01.md) 包含真实 Desktop 唤醒和两次 DeepSeek 续聊结果。当前实例通过显式队列回报。保持原聊天打开，在同一 CODEX_HOME 下把 Desktop 自带 codex.exe 所在目录放在 PATH 首位。在允许后台脱离的环境中，为每个任务选择独立 scope 并先启动 `wfc relay --codex --queue --scope SCOPE --detach --for 600`，派工时传入相同的 `--scope SCOPE`。如果 Windows Job 拒绝脱离，可在同用户的独立 PowerShell 中运行前台 `wfc relay --codex-thread UUID --queue --scope SCOPE --for 600`。使用实际发起线程的 UUID。只在确认未发出时切换投递方式。received 只说明已经领取，处理完成后原聊天还需按原号 ack。
+
+使用支持 `api --standalone session.create` 与 `run --standalone --session` 的 OpenCode 2.x，已在 2.0.12 验证。R5 安装包尚无此入口。请在允许后台进程运行的普通 PowerShell 中，使用可信项目和已配置的模型。OpenCode 沿用自身权限配置，WFC 不提供 Codex 沙箱。
+
+```powershell
+$job = wfc dispatch --host opencode --scope SCOPE --cwd . --task task.md --report reports/review.md | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "请检查派工错误及已有记录" }
+$row = (wfc status --dispatch $job.dispatch | ConvertFrom-Json).dispatches[0]
+$row | Select-Object dispatch,cwd,hostSession,worker
+```
+
+WFC 从 PATH 查找原生 opencode.exe 或 npm 的 @opencode/cli。也可用 `--launch-config` 为 hosts.opencode.command 指定绝对 exe 路径。使用 `--model provider/model#variant` 选择模型和推理档位。每次 dispatch 新建独立会话。检查 Worker 已结束且无其他写入者后，回到原机器、同一项目目录和同一 OpenCode 配置下执行以下命令。
+
+```powershell
+if (!$row.hostSession) { throw "尚无已确认的原生会话" }
+Set-Location -LiteralPath $row.cwd
+opencode session list --standalone --format json
+opencode --standalone --session $row.hostSession
+```
+
+hostSession 表示创建回执与启动已核实。任务完成另看报告及消息。opencodeRequest 是启动请求，异常启动后可能只留下空会话。opencodeProfile 是配置来源摘要，不可用作授权或恢复凭据。不要按时间选最近一条。
+
+运行 `python tests/windows_opencode.py PATH_TO_WFC_EXE` 验证错误会话与进程清理。运行 `python tests/windows_opencode_native.py PATH_TO_WFC_EXE PATH_TO_OPENCODE_EXE` 使用临时配置和本机模拟模型验证原生列表、按 ID 续聊和历史隔离。两者都不验证 Desktop 自动唤醒。
+
 ## 运行和接入 WFC
 
 直接运行 `wfc` 或 `wfc --help` 会列出工作流命令。Linux 和 Windows 支持后台派发、状态查询与按编号关闭，预留命令返回退出码 2。`wfc --version` 显示 Rust 标识、包版本、目标平台、构建类型和编译时的 `WFC_BUILD_ID`（未设置、为空或仅含空白时，使用本地构建时间的 Unix 纳秒数）。
