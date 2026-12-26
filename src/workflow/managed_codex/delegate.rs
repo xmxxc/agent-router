@@ -21,16 +21,37 @@ use std::{
 use uuid::Uuid;
 
 pub(super) fn run(args: &[&str]) -> Result<()> {
-    let (questions, args) = match args {
-        ["--questions", rest @ ..] | [rest @ .., "--questions"] => (true, rest),
-        _ => (false, args),
-    };
-    let (title, task) = match args {
-        ["--title", title, "--task", task] | ["--task", task, "--title", title] => {
-            (valid_title(title)?, Path::new(task))
+    let mut values = std::collections::BTreeMap::new();
+    let mut questions = false;
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        if flag == "--questions" {
+            ensure!(!questions, "duplicate {flag}");
+            questions = true;
+            continue;
         }
-        _ => bail!("{USAGE}"),
-    };
+        ensure!(
+            matches!(flag, "--title" | "--task" | "--model" | "--effort"),
+            "{USAGE}"
+        );
+        let value = args
+            .next()
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+            .with_context(|| format!("missing value for {flag}"))?;
+        if matches!(flag, "--model" | "--effort") {
+            ensure!(
+                !value.starts_with('-')
+                    && !value.contains(char::is_whitespace)
+                    && !value.contains(char::is_control),
+                "invalid {flag}"
+            );
+        }
+        ensure!(values.insert(flag, value).is_none(), "duplicate {flag}");
+    }
+    let title = valid_title(values.get("--title").context(USAGE)?)?;
+    let task = Path::new(values.get("--task").context(USAGE)?);
+    let model = values.get("--model").copied();
+    let effort = values.get("--effort").copied();
     let exe = executable()?;
     let state = writable_state_dir()?;
     let scope = format!("codex-{}", Uuid::new_v4().simple());
@@ -49,7 +70,7 @@ WFC: If a decision is needed, use your entire final answer to send exactly one J
             let mut task = if let Some(task) = previous.take() {
                 task
             } else {
-                Task::create(task, title, &scope, &report, questions)?
+                Task::create(task, title, &scope, &report, questions, model, effort)?
             };
             let id = task.row["dispatch"]
                 .as_str()
@@ -133,11 +154,14 @@ impl Task {
         scope: &str,
         report: &Path,
         questions: bool,
+        model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<Self> {
         let state = writable_state_dir()?;
         let controller = Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
         let metadata = json!({
             "title": title, "controller": controller.to_string(), "questions": questions,
+            "requestedModel": model, "requestedEffort": effort,
             "process": crate::windows_process::current_identity()?,
         });
         let row = Dispatch {
@@ -160,6 +184,14 @@ impl Task {
             question: None,
             reply: None,
         })
+    }
+
+    pub(super) fn requested_model(&self) -> Option<&str> {
+        self.row["codexTask"]["requestedModel"].as_str()
+    }
+
+    pub(super) fn requested_effort(&self) -> Option<&str> {
+        self.row["codexTask"]["requestedEffort"].as_str()
     }
 
     fn turn(&mut self, prompt: &str, title: &str) -> Result<()> {
@@ -231,9 +263,18 @@ impl Task {
         Ok(cancelled)
     }
 
-    pub(super) fn record_thread(&mut self, thread: Uuid) -> Result<()> {
+    pub(super) fn record_thread(
+        &mut self,
+        thread: Uuid,
+        reported_model: Option<&str>,
+    ) -> Result<()> {
         self.row["codexTask"]["threadId"] = json!(thread.to_string());
-        self.save()
+        self.row["codexTask"]["model"] = json!(reported_model);
+        self.save()?;
+        if self.requested_model().is_some() && self.requested_model() != reported_model {
+            return Err(Stop::ModelMismatch.into());
+        }
+        Ok(())
     }
 
     pub(super) fn record_turn(&mut self, turn: &str) -> Result<()> {
@@ -298,6 +339,7 @@ pub(in crate::workflow) enum Stop {
     Approval,
     Interaction,
     Changed,
+    ModelMismatch,
     Unknown,
     SupervisorLost,
 }
@@ -329,6 +371,11 @@ impl Stop {
                 "blocked",
                 "conversation_changed",
                 "The original Codex conversation advanced. The old answer was not sent.",
+            ),
+            Self::ModelMismatch => (
+                "blocked",
+                "model_mismatch",
+                "Codex did not confirm the requested model. No new turn was sent.",
             ),
             Self::Unknown => (
                 "unknown",

@@ -22,7 +22,7 @@ use uuid::Uuid;
 mod delegate;
 pub(super) use delegate::{observe, stop};
 
-pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--questions]\n    wfc codex cancel DISPATCH";
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--questions] [--model MODEL] [--effort EFFORT]\n    wfc codex cancel DISPATCH";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -97,6 +97,9 @@ fn session(
     server.task_path = task.as_ref().map(|t| t.path.clone());
     let result = (|| -> Result<()> {
         let mut params = json!({"cwd":cwd, "sandbox":"read-only", "approvalPolicy":"on-request"});
+        if let Some(model) = task.as_deref().and_then(delegate::Task::requested_model) {
+            params["model"] = json!(model);
+        }
         let response = if let Some(id) = requested {
             // Check the persisted cwd before resume can change any thread settings.
             let read = server.call(
@@ -125,7 +128,7 @@ fn session(
         );
         eprintln!("wfc codex thread {id}");
         if let Some(task) = task.as_deref_mut() {
-            task.record_thread(id)?;
+            task.record_thread(id, response["model"].as_str())?;
         }
         if let Some(name) = title {
             server.call(
@@ -137,10 +140,11 @@ fn session(
         if let Some(task) = task.as_deref() {
             task.begin_answer()?;
         }
-        let started = server.call(
-            "turn/start",
-            json!({"threadId":id.to_string(), "input":[{"type":"text","text":text}]}),
-        )?;
+        let mut turn = json!({"threadId":id.to_string(), "input":[{"type":"text","text":text}]});
+        if let Some(effort) = task.as_deref().and_then(delegate::Task::requested_effort) {
+            turn["effort"] = json!(effort);
+        }
+        let started = server.call("turn/start", turn)?;
         let first = started["turn"]["id"]
             .as_str()
             .context("missing Codex turn id")?;

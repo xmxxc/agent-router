@@ -128,7 +128,8 @@ def delegate(h):
     aid = h.command("codex", "start", "CONTROLLER-MARKER")["threadId"]
     with ThreadPoolExecutor(2) as pool, h.online("resume", aid, "BUSY-A") as parent:
         assert h.server.busy.wait(15)
-        future = pool.submit(h.command, *args, CODEX_THREAD_ID=aid, PATH=os.defpath)
+        future = pool.submit(h.command, *args, "--model", "gpt-5.4-mini", "--effort", "high",
+                             CODEX_THREAD_ID=aid, PATH=os.defpath)
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             status = h.command("status")
@@ -149,6 +150,15 @@ def delegate(h):
     assert message["type"] == "done" and message["messageId"] == row["messageId"]
     report = json.loads(Path(message["report"]).read_text(encoding="utf-8"))
     assert report["answer"] == "READY" and report["threadId"] == row["threadId"]
+    saved, = h.command("status", "--dispatch", row["dispatch"])["dispatches"]
+    native = saved["codexTask"]
+    assert Path(saved["cwd"]).samefile(h.work) and native["title"] == title
+    assert native["threadId"] == row["threadId"] and saved["worker"]["state"] == "exited"
+    assert native["requestedModel"] == native["model"] == "gpt-5.4-mini"
+    assert native["requestedEffort"] == "high"
+    worker, = [r for r in h.server.requests if "WORKER-MARKER" in str(r["input"][-1])]
+    assert (worker["model"], worker["reasoning"]["effort"]) == ("gpt-5.4-mini", "high")
+    assert all(r["model"] == "gpt-5.4" for r in h.server.requests if r is not worker)
     assert row["messageId"] in str(h.history(aid)[-1]["items"])
     child = h.command("codex", "history", row["threadId"])
     assert child["name"] == title and len(child["turns"]) == 1
@@ -230,15 +240,22 @@ def interrupted(h):
 
 def dialog(h):
     # Three simultaneous workers have independent native histories and return routes.
+    config = Path(h.env["CODEX_HOME"]) / "config.toml"
+    before = config.read_bytes()
+    cases = {
+        "A": (["--model", "gpt-5.4-mini", "--effort", "high"], "gpt-5.4-mini", "high"),
+        "B": (["--effort", "low"], "gpt-5.4", "low"),
+        "C": ([], "gpt-5.4", None),
+    }
     with ThreadPoolExecutor(6) as pool, h.online("start", "PARENT-A", turns=2) as a, \
             h.online("start", "PARENT-B", turns=2) as b, h.online("start", "PARENT-C", turns=2) as c:
         parents = dict(zip("ABC", (a, b, c)))
         ids = {key: event(pool, parent) for key, parent in parents.items()}
         jobs = {}
-        for key in parents:
+        for key, (options, _, _) in cases.items():
             task = h.work / f"{key}.md"
             task.write_text(f"DIALOG-TASK-{key}", encoding="utf-8")
-            jobs[key] = pool.submit(sp.run, [h.wfc, "codex", "delegate", "--questions",
+            jobs[key] = pool.submit(sp.run, [h.wfc, "codex", "delegate", *options, "--questions",
                                     "--title", f"Review {key}", "--task", task], cwd=h.work,
                                     env={**h.env, "CODEX_THREAD_ID": ids[key]}, capture_output=True, timeout=115)
         questions = {}
@@ -246,6 +263,9 @@ def dialog(h):
             assert event(pool, parent) == ids[key]
             row, = [r for r in h.command("status")["dispatches"] if r["codexTask"]["controller"] == ids[key]]
             assert row["status"] == "waiting-human", row
+            assert row["codexTask"]["title"] == f"Review {key}"
+            _, expected_model, _ = cases[key]
+            assert row["codexTask"]["model"] == expected_model
             msg, = h.messages(row["dispatch"])
             assert msg["question"] == f"Choose for {key}?" and msg["state"] == "received"
             questions[key] = msg
@@ -277,6 +297,13 @@ def dialog(h):
             base, ask, finish = h.history(ids[key])
             assert question["messageId"] in str(ask) and done["messageId"] in str(finish)
             assert all(q["messageId"] not in str([base, ask, finish]) for k, q in questions.items() if k != key)
+            _, expected_model, expected_effort = cases[key]
+            for marker in ("DIALOG-TASK-", "DIALOG-ANSWER-"):
+                req, = [r for r in h.server.requests if marker + key in str(r["input"][-1])]
+                assert req["model"] == expected_model
+                if expected_effort is not None:
+                    assert req["reasoning"]["effort"] == expected_effort
+    assert config.read_bytes() == before
     print("PASS three Codex question/reply/done loops, original threads, no duplicate or cross-chat answers")
 
 

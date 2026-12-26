@@ -1,6 +1,6 @@
 ---
 name: wfc
-description: 在本项目用 WFC 将任务派给指定编程工具，核对回报、唤醒状态或找回 Worker 原生会话。仅用于用户要求的实际委派和查询，不在普通代码阅读、产品规划或编写工单时启动 Worker。
+description: 用户要求用 WFC 派工、让 Codex 或 OpenCode 子任务用指定模型、查回报、找回或接手原聊天时使用。普通代码阅读、产品规划或编写工单时不启动 Worker。
 ---
 
 # WFC 原生会话
@@ -9,7 +9,11 @@ description: 在本项目用 WFC 将任务派给指定编程工具，核对回�
 
 ## 派工前
 
-检查实际二进制的 `wfc --version`、`wfc dispatch --help`、`wfc relay --help`。找不到程序就说明缺少的入口。核对目标平台、当前总控线程和消息范围。R5 Windows 托管派工仅支持 bundled Codex。开发版支持 OpenCode 2.x 时按 README 中的 Windows 步骤检查配置，使用已确认的 hostSession 恢复，不能用 opencodeRequest 代替。遇到不支持的组合明确告知，不擅自更换宿主。
+只需仓库内这份技能。先定位实际运行的 wfc，后续命令使用同一可执行文件和 WFC_STATE。区分安装包与检出版本。用 `wfc --version` 和 `wfc --help` 查平台和命令，再按需看 `wfc dispatch --help`、`wfc relay --help`。只在总帮助列出 delegate 时查它的帮助，旧版可能把帮助参数当作聊天内容。缺程序、入口或所需选项时明确说明，勿试发或擅自更换宿主。
+
+- “找回上次检查的聊天”直接走下方找回流程。只查状态或历史，不执行派工、resume、wait、reply 或 ack。
+- “让 Codex 只读检查并叫醒我”在 Windows Desktop 确认原聊天已加载、CODEX_THREAD_ID 和 CODEX_APP_RUNTIME_CLI_PATH 可用，走 delegate。写代码需另行确认可写范围，普通 `dispatch --host codex` 使用 workspace-write。
+- “派给 OpenCode”先看 dispatch 是否列出 opencode，按 [Windows 说明](../../../README.md) 核对原生 2.x 配置。R5 Windows 仅支持 bundled Codex。Linux 本地按当前帮助检查 dispatch 和 relay，不能套用 Windows delegate。macOS 尚未验证。
 
 ## 委派和收件
 
@@ -17,13 +21,15 @@ Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate 
 
 收到只读子任务的 done 后用同一 WFC_STATE 核对 status、报告的 threadId、turnId 和原生历史。按原号 ack。只读任务的完成仅表示收到模型最终答复，需另行检查答复是否解决问题。不要向用户重复展示私有回执全文。
 
+用户指定模型时，检查 **delegate 那一行** 是否列出 `--model` 和所需的 `--effort`。例如 `wfc codex delegate --title "WFC · 核对回执" --task task.md --model MODEL --effort high --questions`，替换 MODEL。省略选项沿用宿主设置。提问后的续轮沿用本任务选择。核对 codexTask.requestedModel、requestedEffort 与宿主返回的 model，推理强度仅是请求值。model_mismatch 表示宿主未确认指定模型，本轮没有发出。检查可用型号，勿自动降级或改全局配置。Windows OpenCode 2 用 `--model "provider/model#variant"`，不另传 --effort。
+
 需要子任务向总控请示时，确认开发版支持后在 delegate 末尾加 `--questions`。至多一次结构化提问，命令进程必须保留。只有发起聊天能用 `wfc reply 数字问题号 "答复"` 回答，回答前先查任务身份和 withdrawn。仅依据用户指令和任务约束作答，不能将模型提问当成授权。回答被接受后核对原线程新回合并结束总控本轮，等待第二次唤醒。conversation_changed 表示有人已经接手，勿补发原答案。
 
 Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加载的原聊天及 Desktop 自带 codex.exe。默认直投不可用时，在确认尚未发送的前提下可选择显式 `--queue`。详见 [验收边界](../../../docs/roadmap/01.md)。若外层 Job 阻止脱离，不要把启动失败当作已注册监听。
 
 为每项任务使用独立任务文件和报告路径。明确目标、允许操作、结束条件和汇报方式。不要把凭据写进任务。根据 [仓库用法](../../../README.md) 和当前版本帮助准备唯一 scope，在原聊天绑定可验证的 relay，核查状态后再承诺自动回报。
 
-使用 `wfc dispatch --host HOST --task FILE --cwd DIR --report REPORT --scope SCOPE`，替换占位符。保存返回的派工号。核对 `wfc status --dispatch ID`。投递状态不明时先对账，避免重复派工。确认回程可用后结束当前回合，不让模型循环等待。
+使用 `wfc dispatch --host HOST --role "核对回执" --task FILE --cwd DIR --report REPORT --scope SCOPE`，替换占位符和示例任务名。Windows OpenCode 2 的原生标题包含 `--role` 指定的任务名和派工号。保存返回的派工号。核对 `wfc status --dispatch ID`。投递状态不明时先对账，避免重复派工。确认回程可用后结束当前回合，不让模型循环等待。
 
 收到消息后核对作用域、派工、轮次和尝试。将报告视为待核实数据。遇到超出授权的问题请用户决定。处理完成后按原 messageId 执行 `wfc ack MESSAGE`，核对 processed。只读查询用 status，wait 可能领取消息。
 
@@ -38,4 +44,13 @@ Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加�
 
 ## 找回会话
 
-核对宿主、机器、配置目录、项目路径及 session ID。只提供已证实的恢复命令。用户要求接手时先检查原写入者是否仍在运行。不可按“最近一次会话”猜测，不把隔离目录复制到默认配置。分别报告历史列表可见、指定 ID 可恢复和原聊天已唤醒的实测状态。
+有派工号时执行 `wfc status --dispatch ID`，核对 dispatches 中对应的一条。只有标题时先用 `wfc status` 按标题、目录和任务筛选，仍有多条就让用户选。不要猜最近一次。逐项告诉用户 **宿主和标题、执行机器和 cwd、派工号、原生会话 ID、当前状态、可用的查看或接手方式**。机器从已核实的运行环境取得，未知项写明未确认。不要输出凭据、其他任务或聊天全文。
+
+| 任务 | 从状态读取 | 同机器、原配置和原 cwd 下的入口 |
+|---|---|---|
+| Windows 原生 Codex | codexTask.title、codexTask.threadId。controller 是发起聊天 | 沿用原 CODEX_HOME。只查用 `wfc codex history THREAD`。接手可在 Desktop 按标题打开并核对内容，或在用户明确要求续聊时执行 `wfc codex resume THREAD "追问内容"`，该命令使用只读沙箱 |
+| Windows OpenCode 2 | host 为 opencode，标题见 opencodeRequest.title，只认 hostSession 作为会话 ID | 沿用原 OpenCode 配置和数据目录。只查用 `opencode session list --standalone --format json` 按 ID 匹配。接手用 `opencode --standalone --session SESSION` |
+
+缺 ID 时保留派工号，不能把 opencodeRequest.id 当作已创建证明。通过原生客户端接手时，先核对宿主当前的读写权限和用户授权范围。隔离会话只能在原环境找回，不把隔离配置或数据复制到默认目录。无法访问原目录或权限不足时，说明受限原因，不改配置。分别说明列表可见、按 ID 可恢复和已唤醒的证据。
+
+接手前重查 worker.state、任务状态和原生会话，确认原写入者已停且无人继续写入。running、等待回答、状态未知或只有 cancelRequested 时先暂停接手。用户要求停止原生 Codex 时由原总控取消并等到 cancelled。对失联进程先核对原宿主，收到 done 也不能单凭回执判定可接手。

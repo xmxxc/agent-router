@@ -27,9 +27,13 @@ for line in sys.stdin:
     result = {}
     if rpc["method"] == "thread/start":
         result = dict(thread=thread, sandbox=dict(type="readOnly"))
+        if mode == "model_mismatch":
+            result["model"] = "unexpected-model"
     elif rpc["method"] == "thread/read":
         result = dict(thread=dict(thread, turns=[turn]))
     elif rpc["method"] == "turn/start":
+        if mode == "model_mismatch":
+            Path("unexpected-turn").touch()
         send(id=rpc["id"], result=dict(turn=turn))
         if mode == "missing_answer":
             turn["items"] = [dict(type="agentMessage", phase="commentary", text="working")]
@@ -63,14 +67,26 @@ def run(root):
                WFC_STATE=str(root / "state"), PYTHONUTF8="1")
     for name, text in [("app-server", SERVER), ("queue", QUEUE), ("task.md", "test")]:
         (root / name).write_text(text, encoding="utf-8")
-    for i, mode in enumerate(["approval_required", "interaction_required", "missing_answer", "turn_unknown"], 1):
-        result = sp.run([wfc, "codex", "delegate", "--title", mode, "--task", "task.md"],
+    for invalid in (["--model"], ["--effort", "--questions"], ["--model", " "],
+                    ["--effort", "low", "--effort", "high"], ["--model", "a", "--model", "b"],
+                    ["--questions", "--questions"]):
+        rejected = sp.run([wfc, "codex", "delegate", "--title", "reject", "--task", "task.md", *invalid],
+                          cwd=root, env=env, capture_output=True, timeout=5)
+        assert rejected.returncode and invalid[0].encode() in rejected.stderr, rejected.stderr
+    assert not json.loads(sp.check_output([wfc, "status"], cwd=root, env=env))["dispatches"]
+    for i, mode in enumerate(["approval_required", "interaction_required", "missing_answer", "turn_unknown",
+                              "model_mismatch"], 1):
+        options = ["--model", "requested-model"] if mode == "model_mismatch" else []
+        result = sp.run([wfc, "codex", "delegate", "--title", mode, "--task", "task.md", *options],
                         cwd=root, env={**env, "TEST_MODE": mode}, capture_output=True, timeout=15)
         assert result.returncode != 0 and result.stdout, result.stderr
         receipt = json.loads(result.stdout)
         row, = json.loads(sp.check_output([wfc, "status", "--dispatch", receipt["dispatch"]],
                                           cwd=root, env=env, timeout=5))["dispatches"]
         notice, = row["messages"]
+        if mode == "model_mismatch":
+            assert not (root / "unexpected-turn").exists()
+            assert row["codexTask"]["model"] == "unexpected-model" and receipt["turnId"] is None
         assert notice["type"] == row["status"] == ("unknown" if mode == "turn_unknown" else "blocked"), row
         assert notice["kind"] == receipt["kind"] == mode and notice["state"] == "received"
         assert notice["runtimeEvidence"]["turnId"] == receipt["turnId"]

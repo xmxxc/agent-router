@@ -10,6 +10,8 @@ Windows 开发版支持 [WFC 托管 Codex 聊天](docs/roadmap/01-5.md)。用 `w
 
 给上述命令加 `--questions` 可让子任务中途请示一次。原聊天用 `wfc reply 数字问题号 "答复"` 继续同一子会话，完成时再唤醒。运行中从发起聊天执行 `wfc codex cancel 派工号` 请求取消。接手前先确认停止状态。
 
+Windows 开发版可为单个只读任务指定模型和推理强度。例如 `wfc codex delegate --title "WFC · 核对回执" --task task.md --model MODEL --effort high --questions`，将 MODEL 换成该宿主支持的模型 ID。两个选项均可单独使用，省略时沿用宿主设置。先在 `wfc --help` 的 delegate 行确认支持。用 `wfc status --dispatch 派工号` 查看 codexTask 中的 requestedModel、requestedEffort 和宿主确认的 model。详情见[单次选模](docs/roadmap/02-5.md#单次选模)。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。

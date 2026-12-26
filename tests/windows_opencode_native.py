@@ -46,14 +46,14 @@ def verify(binary, exe, root, port):
 
     sessions = {}
     try:
-        for n in range(2):
+        for n, role in enumerate(("Review receipts", "Check session history")):
             task = root / f"task-{n}.md"
             task.write_text(f"Session identity probe {n}", encoding="utf-8")
-            row = wfc("dispatch", "--host", "opencode", "--cwd", root, "--task", task,
+            row = wfc("dispatch", "--host", "opencode", "--role", role, "--cwd", root, "--task", task,
                       "--report", root / f"report{n}.md", "--launch-config", cfg, "--model", "mock/local")
-            sessions[row["dispatch"]] = row["hostSession"]
-        assert len(sessions) == len(set(sessions.values())) == 2
-        for dispatch, session in sessions.items():
+            sessions[row["dispatch"]] = (row["hostSession"], role)
+        assert len(sessions) == len({session for session, _ in sessions.values()}) == 2
+        for dispatch, (session, role) in sessions.items():
             for _ in range(100):
                 row = wfc("status", "--dispatch", dispatch)["dispatches"][0]
                 if row["worker"]["state"] == "exited":
@@ -61,10 +61,13 @@ def verify(binary, exe, root, port):
                 time.sleep(.1)
             assert row["worker"]["exit_code"] == 0 and row["hostSession"] == session
             listing = json.loads(run(exe, "session", "list", "--standalone", "--format", "json"))
-            assert any(item["id"] == session and dispatch in item["title"] for item in listing)
+            assert row["host"] == "opencode" and Path(row["cwd"]).samefile(root)
+            title = row["opencodeRequest"]["title"]
+            assert role in title and dispatch in title
+            assert any(item["id"] == session and item["title"] == title for item in listing)
             marker = "FOLLOWUP-" + dispatch
             run(exe, "run", "--standalone", "--session", session, "--model", "mock/local", marker)
-        for dispatch, session in sessions.items():
+        for dispatch, (session, _) in sessions.items():
             data = json.loads(run(exe, "session", "export", "--standalone", session))
             history = json.dumps(data["messages"])
             assert f"(dispatch {dispatch})" in history
