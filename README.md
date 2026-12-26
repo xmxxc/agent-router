@@ -1,5 +1,7 @@
 # agent-router
 
+开发接手请先看[四阶段路线与验收](docs/roadmap/README.md)和 [GitHub 总纲 #100](https://github.com/xmxxc/agent-router/issues/100)。路线中尚未通过现场验收的能力仅为开发目标。
+
 Rust 版 `wfc` 在同一个可执行文件中提供命令行和终端内核。上层通过私有标准输入输出协议启动终端、写入按键、调整大小、读取当前画面并关闭进程。编译需要本仓、Rust 1.96.1、Zig 0.16.0、Python 3.12 和平台链接器。首次构建会取回 Cargo 和 Zig 的固定依赖。
 
 ## Linux x64
