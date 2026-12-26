@@ -1,5 +1,5 @@
-//! Windows OpenCode runs one standalone command per turn. Only the runtime's
-//! identity-checked cleanup receipt authorizes a stop notification.
+//! Recover Windows stop notices from the bundled runtime or a native Codex
+//! task, using the execution identity and the current assignment generation.
 use super::{generations::Generations, Assignment, Inbox, Message, MessageKind};
 use crate::workflow::{backend::windows, valid_id};
 use anyhow::Result;
@@ -66,9 +66,15 @@ impl Inbox {
         {
             return Ok(());
         }
-        let Some(stop) = windows::opencode_exit(&self.dir, row) else {
-            return Ok(());
+        let native = crate::workflow::managed_codex::stop(row);
+        let opencode = if native.is_none() {
+            windows::opencode_exit(&self.dir, row)
+        } else {
+            None
         };
+        if native.is_none() && opencode.is_none() {
+            return Ok(());
+        }
         let Ok(assignment) = Assignment::deserialize(row) else {
             return Ok(());
         };
@@ -80,7 +86,7 @@ impl Inbox {
             "runtime:{id}:{}:{}:windows-stop:{}",
             worker.round,
             worker.attempt,
-            row["windowsExecution"].as_str().unwrap()
+            row["windowsExecution"].as_str().unwrap_or("codex")
         );
         if self.prior(id, &key).is_some()
             || self.messages.iter().any(|m| {
@@ -90,6 +96,29 @@ impl Inbox {
         {
             return Ok(());
         }
+        if let Some(stop) = native {
+            let (tag, kind, detail) = stop.detail();
+            let task = &row["codexTask"];
+            let evidence = json!({"source":"codex_app_server","threadId":task["threadId"],
+                "turnId":task["turnId"],"supervisor":task["process"]});
+            let mut message = Message::new(self.next_id()?, worker, Some(key));
+            message.additional_fields = Map::from_iter([
+                ("type".into(), json!(tag)),
+                ("kind".into(), json!(kind)),
+                ("host".into(), json!("codex")),
+                ("message".into(), json!(detail)),
+                (
+                    "fault".into(),
+                    json!({"category":kind,"kind":kind,"diagnostic":detail,
+                    "requiresDecision":true,"evidence":evidence}),
+                ),
+                ("runtimeEvidence".into(), evidence),
+                ("executionId".into(), row["attempt"].clone()),
+            ]);
+            self.publish(message)?;
+            return Ok(());
+        }
+        let Some(stop) = opencode else { return Ok(()) };
         // A normal question keeps the supervisor alive. Confirmed cleanup
         // means there is no process left that could start an answer.
         self.stage_withdrawal(&worker, "WFC supervisor exited before starting the answer")?;

@@ -223,6 +223,8 @@ pub fn project(row: &mut Value, history: &[Value], alive: Option<bool>, named: b
                     "unknown"
                 }
                 Some("running") => "running",
+                #[cfg(windows)]
+                Some("blocked") if row["codexTask"].is_object() => "blocked",
                 Some("cancelled" | "not_started") => "cancelled",
                 #[cfg(windows)]
                 Some("exited")

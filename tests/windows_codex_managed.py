@@ -74,7 +74,7 @@ trust_level="trusted"
     before = config.read_bytes()
 
     # Asking for usage must work without a configured executable or a model.
-    for action in ("start", "resume", "history", "delegate"):
+    for action in ("start", "resume", "history", "delegate", "cancel"):
         for flag in ("--help", "-h"):
             help_result = sp.run([wfc, "codex", action, flag], cwd=tree,
                                  env={**env, "CODEX_APP_RUNTIME_CLI_PATH": ""},

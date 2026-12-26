@@ -20,9 +20,9 @@ use std::{
 use uuid::Uuid;
 
 mod delegate;
-pub(crate) use delegate::worker;
+pub(super) use delegate::{observe, stop};
 
-pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE";
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE\n    wfc codex cancel DISPATCH";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -34,13 +34,19 @@ pub fn run(args: &[OsString]) -> Result<()> {
     if matches!(
         args.as_slice(),
         ["-h" | "--help"]
-            | ["start" | "resume" | "history" | "delegate", "-h" | "--help"]
+            | [
+                "start" | "resume" | "history" | "delegate" | "cancel",
+                "-h" | "--help"
+            ]
             | ["resume", _, "-h" | "--help"]
     ) {
         println!("{USAGE}");
         return Ok(());
     }
     controller::require_controller("codex")?;
+    if let ["cancel", id] = args.as_slice() {
+        return delegate::cancel(id);
+    }
     if args.first() == Some(&"delegate") {
         return delegate::run(&args[1..]);
     }
@@ -80,7 +86,7 @@ fn session(
     prompt: Option<&str>,
     title: Option<&str>,
     additional_turns: u32,
-    report: Option<&Path>,
+    mut task: Option<&mut delegate::Task>,
 ) -> Result<()> {
     let cwd = env::current_dir()?;
     let mut owner = requested
@@ -88,6 +94,7 @@ fn session(
         .map(lock_thread)
         .transpose()?;
     let mut server = Server::start()?;
+    server.task_path = task.as_ref().map(|t| t.path.clone());
     let result = (|| -> Result<()> {
         let mut params = json!({"cwd":cwd, "sandbox":"read-only", "approvalPolicy":"on-request"});
         let response = if let Some(id) = requested {
@@ -114,6 +121,9 @@ fn session(
             "Codex did not confirm read-only sandbox"
         );
         eprintln!("wfc codex thread {id}");
+        if let Some(task) = task.as_deref_mut() {
+            task.record_thread(id)?;
+        }
         if let Some(name) = title {
             server.call(
                 "thread/name/set",
@@ -128,22 +138,25 @@ fn session(
         let first = started["turn"]["id"]
             .as_str()
             .context("missing Codex turn id")?;
-        server.completed(id, Some(first))?;
-        if let Some(report) = report {
+        if let Some(task) = task.as_deref_mut() {
+            task.record_turn(first)?;
+        }
+        server.completed(id, Some(first), task.is_none())?;
+        if let Some(task) = task {
             let read = server.call(
                 "thread/read",
                 json!({"threadId":id.to_string(),"includeTurns":true}),
             )?;
             verify(&read["thread"], &cwd, Some(id))?;
             delegate::save_report(
-                report,
+                task.report(),
                 &read["thread"],
                 first,
                 title.context("missing task title")?,
             )?;
         }
         for _ in 0..additional_turns {
-            server.completed(id, None)?;
+            server.completed(id, None, true)?;
         }
         Ok(())
     })();
@@ -197,6 +210,7 @@ fn emit(value: &Value) -> Result<()> {
 }
 
 struct Server {
+    task_path: Option<PathBuf>,
     child: Child,
     job: Job,
     messages: Receiver<Result<Value>>,
@@ -269,6 +283,7 @@ impl Server {
             }
         });
         let mut server = Self {
+            task_path: None,
             child,
             job,
             messages,
@@ -305,15 +320,41 @@ impl Server {
 
     fn receive(&self, deadline: Instant) -> Result<Value> {
         ensure!(Instant::now() < deadline, "Codex app-server timed out");
-        let msg = self
-            .messages
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("Codex app-server stopped or timed out")??;
+        let msg = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "Codex app-server timed out");
+            let wait = if self.task_path.is_some() {
+                left.min(Duration::from_millis(250))
+            } else {
+                left
+            };
+            match self.messages.recv_timeout(wait) {
+                Ok(value) => break value?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(path) = &self.task_path {
+                        ensure!(
+                            super::read_record(path)?["codexTask"]["cancelRequested"] != true,
+                            "Codex task cancelled"
+                        );
+                    }
+                }
+                Err(e) => return Err(e).context("Codex app-server stopped or timed out"),
+            }
+        };
         // Never synthesize an approval, credential or answer for a server request.
         if msg.get("id").is_some() && msg.get("method").is_some() {
-            bail!(
-                "Codex requires interaction ({}), resume manually",
-                msg["method"]
+            let stop = match msg["method"].as_str() {
+                Some(
+                    "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+                    | "item/permissions/requestApproval"
+                    | "execCommandApproval"
+                    | "applyPatchApproval",
+                ) => delegate::Stop::Approval,
+                _ => delegate::Stop::Interaction,
+            };
+            return Err(
+                anyhow::Error::new(stop).context("Codex requires interaction, resume manually")
             );
         }
         Ok(msg)
@@ -351,7 +392,7 @@ impl Server {
         }
     }
 
-    fn completed(&mut self, id: Uuid, first: Option<&str>) -> Result<()> {
+    fn completed(&mut self, id: Uuid, first: Option<&str>, print: bool) -> Result<()> {
         let deadline = Instant::now() + TURN_TIMEOUT;
         let id = id.to_string();
         let mut target = first.map(str::to_owned);
@@ -377,7 +418,13 @@ impl Server {
                 Some("turn/completed")
                     if target.is_some() && turn["id"].as_str() == target.as_deref() =>
                 {
-                    emit(&json!({"threadId":id,"turnId":target,"status":turn["status"]}))?;
+                    if print {
+                        emit(&json!({"threadId":id,"turnId":target,"status":turn["status"]}))?;
+                    }
+                    if turn["status"] == "failed" {
+                        return Err(anyhow::Error::new(delegate::Stop::Failed)
+                            .context("Codex turn ended with status failed"));
+                    }
                     ensure!(
                         turn["status"] == "completed",
                         "Codex turn ended with status {}",

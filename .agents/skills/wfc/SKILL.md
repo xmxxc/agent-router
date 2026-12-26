@@ -13,7 +13,7 @@ description: 在本项目用 WFC 将任务派给指定编程工具，核对回�
 
 ## 委派和收件
 
-Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate --help` 确认用法。支持时优先在目标项目根目录执行 `wfc codex delegate --title "WFC · 任务名" --task FILE`。任务写为 UTF-8，要求只读、直接回复结论，不让模型再调用 done。此命令自动绑定当前聊天和独立 scope，使用 Desktop 自带程序回队列。保留命令进程，核实 relay 已注册并出现子线程后结束总控回合，避免阻塞等待自己。失败时查终端诊断，当前版本尚无失败自动回报。详见[2.5 规格](../../../docs/roadmap/02-5.md)。
+Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate --help` 确认用法。支持时优先在目标项目根目录执行 `wfc codex delegate --title "WFC · 任务名" --task FILE`。任务写为 UTF-8，要求只读、直接回复结论，不让模型再调用 done。此命令自动绑定当前聊天和独立 scope，使用 Desktop 自带程序回队列。保留命令进程，核实 relay 已注册并出现子线程后结束总控回合，避免阻塞等待自己。异常通知按 kind 核对原生历史，approval_required 不可自动授权。取消只用原总控执行 `wfc codex cancel ID`。若监督进程本身中断，回原聊天按 scope 恢复 relay 或直接 wait 领取，不要重派。详见[2.5 规格](../../../docs/roadmap/02-5.md)。
 
 收到只读子任务的 done 后用同一 WFC_STATE 核对 status、报告的 threadId、turnId 和原生历史。按原号 ack。只读任务的完成仅表示收到模型最终答复，需另行检查答复是否解决问题。不要向用户重复展示私有回执全文。
 

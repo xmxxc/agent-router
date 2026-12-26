@@ -62,6 +62,8 @@ pub struct Dispatch<'a> {
     scope: Option<&'a str>,
     owner_token: Option<&'a str>,
     worker: &'a [OsString],
+    #[cfg(windows)]
+    codex_task: Option<Value>,
 }
 
 impl<'a> Dispatch<'a> {
@@ -175,6 +177,8 @@ impl<'a> Dispatch<'a> {
             scope: string("--scope")?,
             owner_token: string("--owner-token")?,
             worker,
+            #[cfg(windows)]
+            codex_task: None,
         })
     }
 
@@ -313,6 +317,12 @@ impl<'a> Dispatch<'a> {
         record["created"] = json!(std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64());
+        #[cfg(windows)]
+        if let Some(task) = &self.codex_task {
+            ensure!(!managed, "native Codex delegation requires an unowned scope");
+            record["codexTask"] = task.clone();
+            record["worker"] = json!({"state":"running"});
+        }
         #[cfg(target_os = "linux")]
         if let Some(request) = &request {
             record["workstationRequest"] = json!(request);
@@ -541,6 +551,8 @@ impl<'a> Dispatch<'a> {
             #[cfg(not(target_os = "linux"))]
             let _ledger = messages::lock_for_publish(&state)?;
             let managed = authorize()?;
+            #[cfg(windows)]
+            ensure!(!managed || self.codex_task.is_none(), "Codex task scope changed owner");
             // Raw commands on unowned scopes can still act as controllers,
             // including dispatching their own workers.
             let callback = (managed || launch.is_some())
@@ -566,6 +578,13 @@ impl<'a> Dispatch<'a> {
             };
             #[cfg(not(target_os = "linux"))]
             let pending = assignment::reserve(&records, &dispatch, &record)?;
+            #[cfg(windows)]
+            if self.codex_task.is_some() {
+                // The caller already owns the foreground relay. Publish before
+                // starting the native thread, including for a failed first turn.
+                fs::rename(&pending, records.join(format!("{dispatch}.json")))?;
+                return Ok(record);
+            }
             #[cfg(target_os = "linux")]
             let claim = || -> Result<()> {
                 let Some(grant) = workstation::on_row(&record)? else { return Ok(()) };
@@ -1122,6 +1141,10 @@ fn observe_dispatch(
     #[cfg(not(target_os = "linux"))]
     let _ = dir;
     let tmux_history = assignment::tmux_history(record);
+    #[cfg(windows)]
+    if record["codexTask"].is_object() {
+        managed_codex::observe(record);
+    }
     if tmux_history {
         record["historyOnly"] = json!(true);
         record["tmuxAlive"] = Value::Null;

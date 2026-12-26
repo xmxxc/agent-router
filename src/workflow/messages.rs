@@ -2072,6 +2072,12 @@ impl<'a> Done<'a> {
     }
 
     fn run_callback(self, scoped: bool) -> Result<Value> {
+        let dispatch = env::var("WFC_DISPATCH")
+            .context("run done inside a dispatched worker (WFC_DISPATCH)")?;
+        self.run_for(scoped, dispatch)
+    }
+
+    pub(super) fn run_for(self, scoped: bool, dispatch: String) -> Result<Value> {
         let report = if scoped {
             self.report.to_owned()
         } else {
@@ -2083,13 +2089,21 @@ impl<'a> Done<'a> {
         };
         ensure!(report.to_str().is_some(), "report path must be UTF-8");
         let state = writable_state_dir()?;
-        let dispatch = env::var("WFC_DISPATCH")
-            .context("run done inside a dispatched worker (WFC_DISPATCH)")?;
         ensure!(valid_id(&dispatch), "invalid dispatch ID");
         let token = controller::token(self.owner_token);
         let check = || {
             let (inbox, assignment, row) =
                 Assignment::open_for_callback(&state, &dispatch, self.attempt, self.reference)?;
+            #[cfg(windows)]
+            if let Some(task) = row.get("codexTask") {
+                ensure!(
+                    task["process"] == crate::windows_process::current_identity()?
+                        && task["settling"] == true
+                        && task["cancelRequested"] != true
+                        && row["worker"]["state"] == "running",
+                    "only the native Codex supervisor can finalize this task"
+                );
+            }
             assignment.authorize_callback(
                 &state,
                 token.as_deref(),
@@ -2262,6 +2276,8 @@ impl<'a> Ask<'a> {
         let check = || -> Result<_> {
             let (inbox, assignment, row) =
                 Assignment::open_for_callback(&state, &dispatch, attempt, self.reference)?;
+            #[cfg(windows)]
+            ensure!(row.get("codexTask").is_none(), "native Codex owns this task");
             if self.attempt == Some("") && controller::worker_callback().is_some() {
                 return Err(controller::invalid_worker_callback("ask").into());
             }

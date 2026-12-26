@@ -356,7 +356,7 @@ impl<'a> Relay<'a> {
             #[cfg(windows)]
             if let Some(dispatch) = &until {
                 if super::history(&state, dispatch)?.iter().any(|row| {
-                    row["type"] == "done" && row["delivered"] == true
+                    row["to"] == "controller" && row["delivered"] == true
                 }) {
                     return Ok(());
                 }
@@ -785,7 +785,7 @@ impl Pending {
                 if claim.version == message.delivery.status_version
                     && claim.scope == message_scope
                     && (!cfg!(windows) || claim.destination.rollout == channel.rollout)
-                    && assignments.permits(&inbox.dir.join("dispatches"), &message.worker)
+                    && assignments.permits(&inbox.dir.join("dispatches"), &message.worker, &channel.target)
                 {
                     let batch = pending.batches.entry(claim.client_id.clone())
                         .or_insert_with(|| Some((claim.clone(), Vec::new())));
@@ -826,7 +826,7 @@ fn plan_batch(
             || blocked_scopes.contains(m.worker.scope()) {
             continue;
         }
-        if !assignments.permits(&dispatches, &m.worker) {
+        if !assignments.permits(&dispatches, &m.worker, &channel.target) {
             continue;
         }
         let view = m.view_at(State::Unknown, m.delivery.next_version()?);
@@ -912,6 +912,8 @@ fn argument_size(text: &str) -> usize {
 }
 
 struct AssignmentProof {
+    #[cfg(windows)]
+    codex_controller: Option<String>,
     stamps: Option<GenerationStamps>,
     identity: Option<(String, u64)>,
     damaged: bool,
@@ -954,8 +956,12 @@ impl ScopeAssignments {
         self.namespace_current(state)
     }
 
-    fn permits(&self, dir: &Path, worker: &Identity) -> bool {
+    fn permits(&self, dir: &Path, worker: &Identity, _target: &str) -> bool {
         if let Some(proof) = self.proofs.get(&worker.dispatch) {
+            #[cfg(windows)]
+            if proof.codex_controller.as_ref().is_some_and(|id| id != _target) {
+                return false;
+            }
             if worker.refusal(&proof.boundary).is_some()
                 || proof.damaged
                 || !proof
@@ -1050,6 +1056,12 @@ fn scope_assignments(
                         .map(|(attempt, round)| (attempt.to_owned(), round))
                 });
                 AssignmentProof {
+                    #[cfg(windows)]
+                    codex_controller: generations.assigned().and_then(|row| {
+                        row.get("codexTask").map(|task| {
+                            task["controller"].as_str().unwrap_or_default().to_owned()
+                        })
+                    }),
                     stamps: stamps.filter(|_| unchanged),
                     identity,
                     damaged: !unchanged || generations.damaged,
@@ -1211,7 +1223,7 @@ mod tests {
 
             let delivery = transport_lock(&state, Some(scope))?.context("missing relay lock")?;
             assert!(proof.namespace_current(&state)?);
-            assert!(proof.permits(&dir, &worker));
+            assert!(proof.permits(&dir, &worker, "controller"));
             assert!(!proof.current_before_claim(&state, || false)?);
             assert!(!state.join("messages.lock").exists());
             drop(delivery);

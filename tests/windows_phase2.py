@@ -24,7 +24,11 @@ class BusyModel(Model):
                 self.send_error(408)
                 return
         latest = str(request["input"][-1])
-        super().respond(request, "B" if "Use A or B?" in latest else "READY")
+        try:
+            super().respond(request, "B" if "Use A or B?" in latest else "READY")
+        except ConnectionError:
+            if "BUSY-A" not in latest:
+                raise
 
 
 class Harness:
@@ -147,14 +151,75 @@ def delegate(h):
     assert "WORKER-MARKER" in str(h.server.requests[-1]["input"])
     h.confirm(row["messageId"])
     task.write_text("WFC-FAIL-FIXTURE", encoding="utf-8")
-    failed = sp.run([h.wfc, *args], cwd=h.work, env={**h.env, "CODEX_THREAD_ID": aid},
-                    capture_output=True, timeout=40)
-    assert failed.returncode and b"turn ended with status" in failed.stderr, failed.stderr
+    with ThreadPoolExecutor(1) as pool, h.online("resume", aid, "EXPECT-FAULT") as parent:
+        assert event(pool, parent) == aid
+        failed = sp.run([h.wfc, *args], cwd=h.work, env={**h.env, "CODEX_THREAD_ID": aid},
+                        capture_output=True, timeout=40)
+        assert failed.returncode and b"turn ended with status" in failed.stderr, failed.stderr
+        fault = json.loads(failed.stdout)
+        assert event(pool, parent) == aid
+    failed_row, = h.command("status", "--dispatch", fault["dispatch"])["dispatches"]
+    assert failed_row["status"] == "failed" and failed_row["codexTask"]["controller"] == aid
+    assert failed_row["codexTask"]["threadId"] == fault["threadId"] != aid
+    assert failed_row["codexTask"]["turnId"] == fault["turnId"]
+    notice, = failed_row["messages"]
+    assert notice["type"] == "exited" and notice["kind"] == "turn_failed"
+    assert notice["state"] == "received" and notice["messageId"] in str(h.history(aid)[-1])
+    assert "WFC-FAIL-FIXTURE" in str(h.history(fault["threadId"]))
+    h.confirm(notice["messageId"])
+    h.relay(aid, fault["scope"], 1)
+    assert len(h.messages(fault["dispatch"])) == 1
     status = h.command("status")
     assert not status["waiters"] and not status["undelivered"]
-    assert len(h.history(aid)) == 3
+    assert len(h.history(aid)) == 5
     assert len(list((h.root / "state/codex-reports").glob("*.json"))) == 1
     print("PASS named Codex delegate, busy original wake, ACK, resume and no false done on failure")
+
+
+def interrupted(h):
+    aid = h.command("codex", "start", "CONTROLLER")["threadId"]
+    other = h.command("codex", "start", "UNRELATED")["threadId"]
+    task = h.work / "paused.md"
+    task.write_text("BUSY-A", encoding="utf-8")
+    args = [h.wfc, "codex", "delegate", "--task", task, "--title", "Pause"]
+    for mode in ("lost", "cancel"):
+        h.server.busy.clear()
+        h.server.release.clear()
+        with sp.Popen(args, cwd=h.work, env={**h.env, "CODEX_THREAD_ID": aid},
+                      stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+            try:
+                assert h.server.busy.wait(15)
+                live, = [row for row in h.command("status")["dispatches"] if row["status"] == "online"]
+                dispatch = live["dispatch"]
+                native = live["codexTask"]
+                assert native["threadId"] != aid and native["turnId"] and native["controller"] == aid
+                if mode == "lost":
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    h.relay(other, live["scope"], 2)
+                    lost, = h.messages(dispatch)
+                    assert lost["state"] == "unsent", lost
+                    receipt, = h.command("wait", "--dispatch", dispatch, "--timeout", "2")["messages"]
+                    assert receipt["kind"] == "supervisor_lost" and receipt["type"] == "unknown"
+                    assert receipt["runtimeEvidence"]["turnId"] == native["turnId"]
+                    h.confirm(receipt["messageId"])
+                else:
+                    rejected = sp.run([h.wfc, "codex", "cancel", dispatch], cwd=h.work,
+                                      env={**h.env, "CODEX_THREAD_ID": native["threadId"]},
+                                      capture_output=True, timeout=5)
+                    assert rejected.returncode and b"original controller" in rejected.stderr, rejected.stderr
+                    result = h.command("codex", "cancel", dispatch, CODEX_THREAD_ID=aid)
+                    assert result["cancelRequested"] is True
+                    proc.wait(timeout=10)
+                h.relay(aid, live["scope"], 1)
+                final, = h.command("status", "--dispatch", dispatch)["dispatches"]
+                assert final["status"] == ("cancelled" if mode == "cancel" else "unknown"), final
+                assert len(final["messages"]) == (0 if mode == "cancel" else 1)
+            finally:
+                h.server.release.set()
+                if proc.poll() is None:
+                    proc.kill()
+    print("PASS interrupted native task keeps thread, one unknown notice, owner-only cancel stays quiet")
 
 
 def batch(h):
@@ -256,6 +321,7 @@ if __name__ == "__main__":
     mode.add_argument("--question", type=Path, metavar="OPENCODE_EXE")
     mode.add_argument("--stop", type=Path, metavar="OPENCODE_EXE")
     mode.add_argument("--delegate", action="store_true")
+    mode.add_argument("--interrupted", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wfc phase2 ") as tmp, ThreadingHTTPServer(
             ("127.0.0.1", 0), BusyModel) as server:
@@ -265,7 +331,9 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             harness = Harness(Path(tmp), args.wfc.resolve(strict=True), server)
-            if args.delegate:
+            if args.interrupted:
+                interrupted(harness)
+            elif args.delegate:
                 delegate(harness)
             elif args.question:
                 question(harness, args.question.resolve(strict=True))
