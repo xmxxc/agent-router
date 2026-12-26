@@ -8,7 +8,7 @@
 | [一阶段补充 · 1.5](01-5.md) | Windows 自动建 Codex 原生会话，定向唤醒、查历史和重启续聊 | 本地开发版，关联 #100 |
 | [二 · 唤醒](02.md) | 提问能回答，停止有交代，重复事件不刷屏 | [#104](https://github.com/xmxxc/agent-router/issues/104) [#105](https://github.com/xmxxc/agent-router/issues/105) [#106](https://github.com/xmxxc/agent-router/issues/106) |
 | [二阶段补充 · 2.5](02-5.md) | 一条命令派给 Codex，原聊天收件，侧栏可接手 | [#111](https://github.com/xmxxc/agent-router/issues/111) [#112](https://github.com/xmxxc/agent-router/issues/112) [#113](https://github.com/xmxxc/agent-router/issues/113) [#114](https://github.com/xmxxc/agent-router/issues/114) |
-| [三 · 日常使用](03.md) | 加入 Claude Code，实测能否减少人工干预 | [#107](https://github.com/xmxxc/agent-router/issues/107) [#108](https://github.com/xmxxc/agent-router/issues/108) [#109](https://github.com/xmxxc/agent-router/issues/109) |
+| [三 · 日常使用](03.md) | 用 Codex 与 OpenCode 验证接手、受控写入和多轮问答 | [#107](https://github.com/xmxxc/agent-router/issues/107) [#108](https://github.com/xmxxc/agent-router/issues/108) [#109](https://github.com/xmxxc/agent-router/issues/109) [#116](https://github.com/xmxxc/agent-router/issues/116) [#117](https://github.com/xmxxc/agent-router/issues/117) |
 | [四 · SSH，暂停](04.md) | 在 Linux 完成，回到原 Windows 聊天 | [#110](https://github.com/xmxxc/agent-router/issues/110) |
 
 ## 下次只有半小时

@@ -12,8 +12,16 @@ description: 用户要求用 WFC 派工、让 Codex 或 OpenCode 子任务用指
 只需仓库内这份技能。先定位实际运行的 wfc，后续命令使用同一可执行文件和 WFC_STATE。区分安装包与检出版本。用 `wfc --version` 和 `wfc --help` 查平台和命令，再按需看 `wfc dispatch --help`、`wfc relay --help`。只在总帮助列出 delegate 时查它的帮助，旧版可能把帮助参数当作聊天内容。缺程序、入口或所需选项时明确说明，勿试发或擅自更换宿主。
 
 - “找回上次检查的聊天”直接走下方找回流程。只查状态或历史，不执行派工、resume、wait、reply 或 ack。
-- “让 Codex 只读检查并叫醒我”在 Windows Desktop 确认原聊天已加载、CODEX_THREAD_ID 和 CODEX_APP_RUNTIME_CLI_PATH 可用，走 delegate。写代码需另行确认可写范围，普通 `dispatch --host codex` 使用 workspace-write。
+- “让 Codex 只读检查并叫醒我”在 Windows Desktop 确认原聊天已加载、CODEX_THREAD_ID 和 CODEX_APP_RUNTIME_CLI_PATH 可用，走 delegate。明确允许写代码时，核对当前 Git 工作树与授权范围，见下方可写派工。普通 `dispatch --host codex` 使用 workspace-write。
 - “派给 OpenCode”先看 dispatch 是否列出 opencode，按 [Windows 说明](../../../README.md) 核对原生 2.x 配置。R5 Windows 仅支持 bundled Codex。Linux 本地按当前帮助检查 dispatch 和 relay，不能套用 Windows delegate。macOS 尚未验证。
+
+## 可写派工和权限
+
+只有用户已授权修改这个工作区且 delegate 帮助支持时，才在目标 Git 工作树根目录加 `--workspace-write`。例如 `wfc codex delegate --title "WFC · 修复回归" --task task.md --workspace-write --max-questions 2`。优先独立工作树。任务文件写明范围、验证和结束条件，不能把提示词当作文件级权限。核对 codexTask.requestedSandbox、sandbox 和停止原因，收到 done 后检查实际 diff 和测试。手动 resume 仍只读。
+
+- project_trust_required 表示启动前无法确认主仓库已有信任。停止派工，不改项目配置或全局信任。
+- sandbox_mismatch 表示宿主未确认请求的权限。approval_required 表示需要人工审批。两者都不能通过切换到全权限模式或自动同意来处理。
+- OpenCode 接收任务文件路径。先核对宿主能读取这份任务、写报告并提交回执。若受限，向用户说明缺失的具体能力，不自动放开整个 shell。turn_stopped 时查原历史判断原因。
 
 ## 委派和收件
 
@@ -23,7 +31,7 @@ Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate 
 
 用户指定模型时，检查 **delegate 那一行** 是否列出 `--model` 和所需的 `--effort`。例如 `wfc codex delegate --title "WFC · 核对回执" --task task.md --model MODEL --effort high --questions`，替换 MODEL。省略选项沿用宿主设置。提问后的续轮沿用本任务选择。核对 codexTask.requestedModel、requestedEffort 与宿主返回的 model，推理强度仅是请求值。model_mismatch 表示宿主未确认指定模型，本轮没有发出。检查可用型号，勿自动降级或改全局配置。Windows OpenCode 2 用 `--model "provider/model#variant"`，不另传 --effort。
 
-需要子任务向总控请示时，确认开发版支持后在 delegate 末尾加 `--questions`。至多一次结构化提问，命令进程必须保留。只有发起聊天能用 `wfc reply 数字问题号 "答复"` 回答，回答前先查任务身份和 withdrawn。仅依据用户指令和任务约束作答，不能将模型提问当成授权。回答被接受后核对原线程新回合并结束总控本轮，等待第二次唤醒。conversation_changed 表示有人已经接手，勿补发原答案。
+需要子任务向总控请示时，按实际需要选择 `--questions`（一次）或 `--max-questions N`（1 到 8 次），默认不开启。保留命令进程。每次按新问题号回答，即便文本相同也不复用旧答复。question_limit 时交由人工检查原会话。只有发起聊天能用 `wfc reply 数字问题号 "答复"` 回答，回答前先查任务身份和 withdrawn。仅依据用户指令和任务约束作答，不能将模型提问当成授权。回答被接受后核对原线程新回合并结束总控本轮，等待下一次唤醒。conversation_changed 表示有人已经接手，勿补发原答案。
 
 Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加载的原聊天及 Desktop 自带 codex.exe。默认直投不可用时，在确认尚未发送的前提下可选择显式 `--queue`。详见 [验收边界](../../../docs/roadmap/01.md)。若外层 Job 阻止脱离，不要把启动失败当作已注册监听。
 

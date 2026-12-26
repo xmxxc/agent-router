@@ -2259,13 +2259,20 @@ impl<'a> Ask<'a> {
     }
 
     #[cfg(windows)]
-    pub(super) fn codex_question(dispatch: &str, attempt: &str, question: &str) -> Result<Value> {
+    pub(super) fn codex_question(
+        dispatch: &str,
+        attempt: &str,
+        turn: &str,
+        question: &str,
+    ) -> Result<Value> {
+        // Replaying one turn is idempotent, but a later turn can ask the same question.
+        let key = format!("codex-ask:{dispatch}:{attempt}:{turn}");
         Ask {
             question,
             attempt: Some(attempt),
             csv: None,
             reference: None,
-            key: None,
+            key: Some(&key),
             owner_token: None,
         }
         .run_for(false, dispatch.to_owned())

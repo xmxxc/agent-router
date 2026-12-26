@@ -21,9 +21,11 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         messages = request["messages"]
         users = [m for m in messages if m["role"] == "user"]
-        if request.get("tools") and messages[-1]["role"] == "user":
+        read_task = (messages[-1]["role"] == "tool" and
+                     "Ask the controller to choose A or B." in str(messages[-1]))
+        if request.get("tools") and (messages[-1]["role"] == "user" or read_task):
             answer = "[router] Answer to question" in str(users[-1]) and ": B" in str(users[-1])
-            action = "finish" if answer else "ask"
+            action = "finish" if answer else ("ask" if read_task else "read")
             args = json.dumps({"command": f"python callback.py {action}", "description": action})
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_" + action,
                      "type": "function", "function": {"name": "shell", "arguments": args}}]}
@@ -42,7 +44,9 @@ from pathlib import Path
 import os, subprocess, sys
 def callback(*args):
     subprocess.run([os.environ["WFC_BIN"], *args, "--attempt", os.environ["WFC_ATTEMPT"]], check=True)
-if sys.argv[1] == "ask":
+if sys.argv[1] == "read":
+    print(Path("task.md").read_text(encoding="utf-8"))
+elif sys.argv[1] == "ask":
     callback("ask", "Use A or B?", "--options", "A,B")
     callback("ask", "Use A or B?", "--options", "A,B")
 else:
@@ -70,7 +74,8 @@ def exercise(binary, exe, root, port, on_question, base_env):
     scope = (base_env or {}).get("WFC_SCOPE", "question")
     env.update(WFC_STATE=(base_env or {}).get("WFC_STATE", str(root / "wfc")), OPENCODE_DISABLE_MODELS_FETCH="1",
                OPENCODE_DISABLE_DEFAULT_PLUGINS="1", OPENCODE_CONFIG_CONTENT=json.dumps({
-                   "permission": {"*": "deny", "shell": {"*": "deny", "python callback.py ask": "allow",
+                   "permission": {"*": "deny", "shell": {"*": "deny", "python callback.py read": "allow",
+                                                          "python callback.py ask": "allow",
                                                           "python callback.py finish": "allow"}},
                    "enabled_providers": ["mock"], "provider": {"mock": provider}}))
     cfg = root / "launch.json"

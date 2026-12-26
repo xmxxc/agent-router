@@ -24,6 +24,10 @@ class BusyModel(Model):
                 self.send_error(408)
                 return
         latest = str(request["input"][-1])
+        if any(token in latest for token in ("MULTI-BEGIN", "MULTI-FIRST")):
+            return super().respond(request, json.dumps({"wfcQuestion": "Confirm next step?"}))
+        if "MULTI-SECOND" in latest:
+            return super().respond(request, "MULTI-DONE")
         if "DIALOG-TASK-" in latest:
             marker = latest.split("DIALOG-TASK-", 1)[1][0]
             return super().respond(request, json.dumps({"wfcQuestion": f"Choose for {marker}?"}))
@@ -307,48 +311,115 @@ def dialog(h):
     print("PASS three Codex question/reply/done loops, original threads, no duplicate or cross-chat answers")
 
 
-def takeover(h):
+def multi(h, single=False):
+    task = h.work / "multi.md"
+    task.write_text("MULTI-BEGIN", encoding="utf-8")
+    answers = ("MULTI-FIRST",) if single else ("MULTI-FIRST", "MULTI-SECOND")
+    options = ["--questions"] if single else ["--max-questions", "2"]
+    with ThreadPoolExecutor(1) as pool, h.online("start", "MULTI-PARENT", turns=len(answers)+1) as parent:
+        aid = event(pool, parent)
+        env = {**h.env, "CODEX_THREAD_ID": aid}
+        args = [h.wfc, "codex", "delegate", "--title", "Two decisions", "--task", task,
+                *options, "--model", "gpt-5.4-mini", "--effort", "high"]
+        with sp.Popen(args, cwd=h.work, env=env, stdout=sp.PIPE) as proc:
+            try:
+                questions = []
+                for answer in answers:
+                    assert event(pool, parent) == aid
+                    row, = h.command("status")["dispatches"]
+                    current = h.messages(row["dispatch"])[-1]
+                    assert current["type"] == "question" and current["question"] == "Confirm next step?"
+                    assert current["state"] == "received"
+                    if questions:
+                        assert current["id"] != questions[0]["id"]
+                        stale = sp.run([h.wfc, "reply", str(questions[0]["id"]), "STALE"],
+                                       cwd=h.work, env=env, capture_output=True, timeout=10)
+                        assert stale.returncode
+                    questions.append(current)
+                    h.command("reply", str(current["id"]), answer, CODEX_THREAD_ID=aid)
+                assert event(pool, parent) == aid
+                out, _ = proc.communicate(timeout=15)
+                receipt = json.loads(out)
+                final, = h.command("status", "--dispatch", receipt["dispatch"])["dispatches"]
+                assert final["codexTask"]["questionCount"] == final["codexTask"]["maxQuestions"] == len(answers)
+                if single:
+                    assert proc.returncode and receipt["kind"] == "question_limit"
+                    q, reply, notice = final["messages"]
+                    assert q["state"] == "processed" and reply["inputResult"] == "accepted"
+                    assert notice["type"] == "blocked" and notice["kind"] == "question_limit"
+                    h.confirm(notice["messageId"])
+                    print("PASS --questions still stops at one question without a false done")
+                    return
+                assert proc.returncode == 0
+                thread = receipt["threadId"]
+                assert thread == row["codexTask"]["threadId"]
+                q1, r1, q2, r2, done = h.messages(receipt["dispatch"])
+                assert q1["state"] == q2["state"] == "processed"
+                assert r1["inputResult"] == r2["inputResult"] == "accepted"
+                assert done["type"] == "done" and done["messageId"] == receipt["messageId"]
+                turns = h.history(thread)
+                assert len(turns) == 3 and "MULTI-DONE" in str(turns[-1]) and "STALE" not in str(turns)
+                child_requests = [r for r in h.server.requests if r["model"] == "gpt-5.4-mini"]
+                assert len(child_requests) == 3
+                assert all(r["reasoning"]["effort"] == "high" for r in child_requests)
+                h.confirm(done["messageId"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    print("PASS two identical questions, distinct replies, one native thread and one completion")
+
+
+def takeover(h, *, writable=False, revoke=None):
     task = h.work / "question.md"
     task.write_text("DIALOG-TASK-H", encoding="utf-8")
     with ThreadPoolExecutor(1) as pool, h.online("start", "KEEP-HISTORY", turns=2) as parent:
         aid = event(pool, parent)
         env = {**h.env, "CODEX_THREAD_ID": aid}
-        with sp.Popen([h.wfc, "codex", "delegate", "--title", "Hand off", "--task", task, "--questions"],
+        options = ["--workspace-write"] if writable else []
+        with sp.Popen([h.wfc, "codex", "delegate", "--title", "Hand off", "--task", task, "--questions", *options],
                       cwd=h.work, env=env, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
             try:
                 assert event(pool, parent) == aid
-                row, = h.command("status")["dispatches"]
+                row, = [r for r in h.command("status")["dispatches"] if r["codexTask"]["controller"] == aid]
                 thread = row["codexTask"]["threadId"]
                 question, = h.messages(row["dispatch"])
-                h.command("codex", "resume", thread, "USER-TOOK-OVER")
+                if revoke:
+                    revoke()
+                else:
+                    h.command("codex", "resume", thread, "USER-TOOK-OVER")
                 result = sp.run([h.wfc, "reply", str(question["id"]), "OBSOLETE"], env=env,
                                 cwd=h.work, capture_output=True, timeout=10)
                 assert result.returncode, result.stdout
                 assert event(pool, parent) == aid and proc.wait(timeout=10) != 0
                 q, reply, stop = h.messages(row["dispatch"])
                 assert q["withdrawn"] and reply["inputResult"] == "not-submitted", reply
-                assert stop["kind"] == "conversation_changed"
+                assert stop["kind"] == ("project_trust_required" if revoke else "conversation_changed")
                 turns = h.history(thread)
-                assert len(turns) == 2 and "USER-TOOK-OVER" in str(turns) and "OBSOLETE" not in str(turns)
+                assert "OBSOLETE" not in str(turns)
+                if revoke:
+                    assert len(turns) == 1
+                else:
+                    assert len(turns) == 2 and "USER-TOOK-OVER" in str(turns)
                 h.confirm(stop["messageId"])
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    print("PASS manual takeover withdraws the old question without writing a stale reply")
+    print("PASS stale reply withheld after", "trust revocation" if revoke else "manual takeover")
 
 
-def cancel_question(h):
+def cancel_question(h, *, writable=False):
     aid = h.command("codex", "start", "PARENT")["threadId"]
     task = h.work / "pending.md"
     task.write_text("DIALOG-TASK-Q", encoding="utf-8")
+    options = ["--workspace-write"] if writable else []
     with h.online("resume", aid, "BUSY-A"), sp.Popen(
-            [h.wfc, "codex", "delegate", "--title", "Pending", "--task", task, "--questions"],
+            [h.wfc, "codex", "delegate", "--title", "Pending", "--task", task, "--questions", *options],
             env={**h.env, "CODEX_THREAD_ID": aid}, cwd=h.work, stderr=sp.DEVNULL) as proc:
         try:
             assert h.server.busy.wait(15)
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                rows = h.command("status")["dispatches"]
+                rows = [r for r in h.command("status")["dispatches"] if r["codexTask"]["controller"] == aid]
                 if rows and rows[0]["status"] == "waiting-human":
                     break
                 time.sleep(0.1)
@@ -466,6 +537,8 @@ if __name__ == "__main__":
     mode.add_argument("--delegate", action="store_true")
     mode.add_argument("--interrupted", action="store_true")
     mode.add_argument("--dialog", action="store_true")
+    mode.add_argument("--multi", action="store_true")
+    mode.add_argument("--question-limit", action="store_true")
     mode.add_argument("--takeover", action="store_true")
     mode.add_argument("--cancel-question", action="store_true")
     args = parser.parse_args()
@@ -477,7 +550,9 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             harness = Harness(Path(tmp), args.wfc.resolve(strict=True), server)
-            if args.cancel_question:
+            if args.multi or args.question_limit:
+                multi(harness, args.question_limit)
+            elif args.cancel_question:
                 cancel_question(harness)
             elif args.takeover:
                 takeover(harness)

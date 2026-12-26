@@ -20,9 +20,10 @@ use std::{
 use uuid::Uuid;
 
 mod delegate;
+mod workspace;
 pub(super) use delegate::{observe, stop};
 
-pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--questions] [--model MODEL] [--effort EFFORT]\n    wfc codex cancel DISPATCH";
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--workspace-write] [--questions | --max-questions N] [--model MODEL] [--effort EFFORT]\n    wfc codex cancel DISPATCH";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -97,6 +98,22 @@ fn session(
     server.task_path = task.as_ref().map(|t| t.path.clone());
     let result = (|| -> Result<()> {
         let mut params = json!({"cwd":cwd, "sandbox":"read-only", "approvalPolicy":"on-request"});
+        if task.as_deref().is_some_and(delegate::Task::workspace_write) {
+            // Codex can persist trust when opening a writable thread. Check before
+            // both start and resume, never by opening a trial writable thread.
+            let config = server.call(
+                "config/read",
+                json!({"cwd":cwd,"includeLayers":true,"excludeOrigins":true}),
+            )?;
+            if !workspace::trusted(&config, &cwd) {
+                return Err(delegate::Stop::TrustRequired.into());
+            }
+            params["sandbox"] = json!("workspace-write");
+            params["config"] = json!({"sandbox_workspace_write": {
+                "network_access": false, "writable_roots": [],
+                "exclude_tmpdir_env_var": true, "exclude_slash_tmp": true
+            }});
+        }
         if let Some(model) = task.as_deref().and_then(delegate::Task::requested_model) {
             params["model"] = json!(model);
         }
@@ -122,13 +139,14 @@ fn session(
         if owner.is_none() {
             owner = Some(lock_thread(id)?);
         }
-        ensure!(
-            response["sandbox"]["type"] == "readOnly",
-            "Codex did not confirm read-only sandbox"
-        );
         eprintln!("wfc codex thread {id}");
         if let Some(task) = task.as_deref_mut() {
-            task.record_thread(id, response["model"].as_str())?;
+            task.record_thread(id, &response)?;
+        } else {
+            ensure!(
+                response["sandbox"]["type"] == "readOnly",
+                "Codex did not confirm read-only sandbox"
+            );
         }
         if let Some(name) = title {
             server.call(

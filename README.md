@@ -12,6 +12,16 @@ Windows 开发版支持 [WFC 托管 Codex 聊天](docs/roadmap/01-5.md)。用 `w
 
 Windows 开发版可为单个只读任务指定模型和推理强度。例如 `wfc codex delegate --title "WFC · 核对回执" --task task.md --model MODEL --effort high --questions`，将 MODEL 换成该宿主支持的模型 ID。两个选项均可单独使用，省略时沿用宿主设置。先在 `wfc --help` 的 delegate 行确认支持。用 `wfc status --dispatch 派工号` 查看 codexTask 中的 requestedModel、requestedEffort 和宿主确认的 model。详情见[单次选模](docs/roadmap/02-5.md#单次选模)。
 
+### Windows 开发版的可写派工与多轮问答
+
+在已获准写入的 Git 工作树根目录中，先看 `wfc --help` 的 delegate 行。默认只读。以下示例会修改当前工作树，最多请示两次。
+
+```powershell
+wfc codex delegate --title "WFC · 修复回归" --task task.md --workspace-write --max-questions 2
+```
+
+任务文件写清允许改动的文件和验收条件。文件清单是给模型的指示，写入权限以工作区为单位。WFC 只接受已有的主仓库信任，启动与续轮都会核对。不会代替用户通过审批。选项、限制及验收见[第三阶段](docs/roadmap/03.md)。仅需问一次时仍可用 `--questions`，两个问答选项不能同时使用。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。

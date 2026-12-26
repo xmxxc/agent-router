@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub(super) fn run(args: &[&str]) -> Result<()> {
     let mut values = std::collections::BTreeMap::new();
     let mut questions = false;
+    let mut workspace_write = false;
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         if flag == "--questions" {
@@ -30,8 +31,16 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
             questions = true;
             continue;
         }
+        if flag == "--workspace-write" {
+            ensure!(!workspace_write, "duplicate {flag}");
+            workspace_write = true;
+            continue;
+        }
         ensure!(
-            matches!(flag, "--title" | "--task" | "--model" | "--effort"),
+            matches!(
+                flag,
+                "--title" | "--task" | "--model" | "--effort" | "--max-questions"
+            ),
             "{USAGE}"
         );
         let value = args
@@ -50,18 +59,33 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
     }
     let title = valid_title(values.get("--title").context(USAGE)?)?;
     let task = Path::new(values.get("--task").context(USAGE)?);
-    let model = values.get("--model").copied();
-    let effort = values.get("--effort").copied();
+    let limit = match values.get("--max-questions") {
+        Some(value) => {
+            ensure!(!questions, "choose --questions or --max-questions");
+            value
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (1..=8).contains(n))
+                .context("--max-questions requires 1 to 8")?
+        }
+        None => u8::from(questions),
+    };
+    let options = json!({
+        "title": title, "questions": limit > 0, "maxQuestions": limit, "questionCount": 0,
+        "requestedSandbox": if workspace_write { "workspaceWrite" } else { "readOnly" },
+        "requestedModel": values.get("--model"), "requestedEffort": values.get("--effort"),
+    });
     let exe = executable()?;
     let state = writable_state_dir()?;
     let scope = format!("codex-{}", Uuid::new_v4().simple());
     let report = state.join("codex-reports").join(format!("{scope}.json"));
     let mut task_text = fs::read_to_string(task).context("read Codex task")?;
     ensure!(!task_text.trim().is_empty(), "empty Codex task");
-    if questions {
-        task_text.push_str(r#"
-
-WFC: If a decision is needed, use your entire final answer to send exactly one JSON object {"wfcQuestion":"your question"}. No code fence. End the turn and wait. The next message is the controller's answer. Then finish the task and reply normally. Do not ask for or grant permissions via this channel."#);
+    if limit > 0 {
+        task_text.push_str(&format!(
+            "\n\nWFC: You may ask at most {limit} questions in this task, one per turn. "
+        ));
+        task_text.push_str(r#"If a decision is needed, use your entire final answer to send exactly one JSON object {"wfcQuestion":"your question"}. No code fence. End the turn and wait. The next message is the controller's answer. When finished reply normally. Do not ask for or grant permissions via this channel."#);
     }
     let mut previous: Option<Task> = None;
     let (row, run) = loop {
@@ -70,7 +94,7 @@ WFC: If a decision is needed, use your entire final answer to send exactly one J
             let mut task = if let Some(task) = previous.take() {
                 task
             } else {
-                Task::create(task, title, &scope, &report, questions, model, effort)?
+                Task::create(task, &scope, &report, options.clone())?
             };
             let id = task.row["dispatch"]
                 .as_str()
@@ -148,22 +172,11 @@ pub(super) struct Task {
 }
 
 impl Task {
-    fn create(
-        task: &Path,
-        title: &str,
-        scope: &str,
-        report: &Path,
-        questions: bool,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<Self> {
+    fn create(task: &Path, scope: &str, report: &Path, mut metadata: Value) -> Result<Self> {
         let state = writable_state_dir()?;
         let controller = Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
-        let metadata = json!({
-            "title": title, "controller": controller.to_string(), "questions": questions,
-            "requestedModel": model, "requestedEffort": effort,
-            "process": crate::windows_process::current_identity()?,
-        });
+        metadata["controller"] = json!(controller.to_string());
+        metadata["process"] = crate::windows_process::current_identity()?;
         let row = Dispatch {
             role: Some("codex"),
             host: None,
@@ -190,6 +203,10 @@ impl Task {
         self.row["codexTask"]["requestedModel"].as_str()
     }
 
+    pub(super) fn workspace_write(&self) -> bool {
+        self.row["codexTask"]["requestedSandbox"] == "workspaceWrite"
+    }
+
     pub(super) fn requested_effort(&self) -> Option<&str> {
         self.row["codexTask"]["requestedEffort"].as_str()
     }
@@ -210,7 +227,10 @@ impl Task {
         if let Some(question) = &self.question {
             let dispatch = self.row["dispatch"].as_str().context("missing dispatch")?;
             let attempt = self.row["attempt"].as_str().context("missing attempt")?;
-            messages::Ask::codex_question(dispatch, attempt, question)?;
+            let turn = self.row["codexTask"]["turnId"]
+                .as_str()
+                .context("missing question turn")?;
+            messages::Ask::codex_question(dispatch, attempt, turn, question)?;
         }
         Ok(())
     }
@@ -263,15 +283,40 @@ impl Task {
         Ok(cancelled)
     }
 
-    pub(super) fn record_thread(
-        &mut self,
-        thread: Uuid,
-        reported_model: Option<&str>,
-    ) -> Result<()> {
+    pub(super) fn record_thread(&mut self, thread: Uuid, response: &Value) -> Result<()> {
+        let reported_model = response["model"].as_str();
+        let model_changed = self.reply.is_some()
+            && (reported_model.is_none()
+                || self.row["codexTask"]["model"].as_str() != reported_model);
+        let policy = &response["sandbox"];
         self.row["codexTask"]["threadId"] = json!(thread.to_string());
         self.row["codexTask"]["model"] = json!(reported_model);
+        self.row["codexTask"]["sandbox"] = policy["type"].clone();
         self.save()?;
-        if self.requested_model().is_some() && self.requested_model() != reported_model {
+        let confirmed = if self.workspace_write() {
+            let cwd = env::current_dir()?.canonicalize()?;
+            policy["type"] == "workspaceWrite"
+                && response["approvalPolicy"] == "on-request"
+                && response["cwd"]
+                    .as_str()
+                    .filter(|p| Path::new(p).is_absolute())
+                    .and_then(|p| Path::new(p).canonicalize().ok())
+                    .is_some_and(|p| p == cwd)
+                && policy["networkAccess"] == false
+                && policy["excludeTmpdirEnvVar"] == true
+                && policy["excludeSlashTmp"] == true
+                && policy["writableRoots"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        } else {
+            policy["type"] == "readOnly"
+        };
+        if !confirmed {
+            return Err(Stop::SandboxMismatch.into());
+        }
+        if model_changed
+            || (self.requested_model().is_some() && self.requested_model() != reported_model)
+        {
             return Err(Stop::ModelMismatch.into());
         }
         Ok(())
@@ -340,6 +385,9 @@ pub(in crate::workflow) enum Stop {
     Interaction,
     Changed,
     ModelMismatch,
+    SandboxMismatch,
+    TrustRequired,
+    QuestionLimit,
     Unknown,
     SupervisorLost,
 }
@@ -375,7 +423,22 @@ impl Stop {
             Self::ModelMismatch => (
                 "blocked",
                 "model_mismatch",
-                "Codex did not confirm the requested model. No new turn was sent.",
+                "Codex did not confirm the expected model. No new turn was sent.",
+            ),
+            Self::SandboxMismatch => (
+                "blocked",
+                "sandbox_mismatch",
+                "Codex did not confirm the requested sandbox. No new turn was sent.",
+            ),
+            Self::TrustRequired => (
+                "blocked",
+                "project_trust_required",
+                "Open an already trusted Git worktree root. WFC will not add project trust.",
+            ),
+            Self::QuestionLimit => (
+                "blocked",
+                "question_limit",
+                "Codex reached the question limit. Review the original thread.",
             ),
             Self::Unknown => (
                 "unknown",
@@ -450,9 +513,22 @@ pub(super) fn save_report(task: &mut Task, thread: &Value, turn: &str) -> Result
                     .map(str::trim)
                     .filter(|q| !q.is_empty() && q.len() <= 2048 && !q.contains(char::is_control))
                     .ok_or(Stop::Interaction)?;
-                if task.reply.is_some() || value.as_object().is_none_or(|v| v.len() != 1) {
+                if value.as_object().is_none_or(|v| v.len() != 1) {
                     return Err(Stop::Interaction.into());
                 }
+                let meta = &mut task.row["codexTask"];
+                let count = meta["questionCount"]
+                    .as_u64()
+                    .context("missing question count")?;
+                if count
+                    >= meta["maxQuestions"]
+                        .as_u64()
+                        .context("missing question limit")?
+                {
+                    return Err(Stop::QuestionLimit.into());
+                }
+                meta["questionCount"] = json!(count + 1);
+                task.save()?;
                 task.question = Some(question.to_owned());
                 return Ok(());
             }
