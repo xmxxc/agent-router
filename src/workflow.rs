@@ -1,4 +1,6 @@
 pub mod controller;
+#[cfg(windows)]
+pub mod managed_codex;
 mod git_snapshot;
 pub mod messages;
 use anyhow::{ensure, Context, Result};
@@ -658,6 +660,15 @@ impl<'a> Dispatch<'a> {
                         format!("could not publish launch evidence for {dispatch}; retaining its pending assignment")
                     })?;
                     assignment::finish_publication(&pending)?;
+                    // A fast OpenCode run may have finished before the launch
+                    // record became visible. A failed notice must not make
+                    // an accepted dispatch look safe to retry.
+                    #[cfg(windows)]
+                    if accepted && record["host"] == "opencode" {
+                        if let Err(error) = messages::publish_windows_stop(&state, &dispatch) {
+                            eprintln!("wfc: {dispatch} accepted, stop check pending: {error}");
+                        }
+                    }
                 }
                 ensure!(
                     accepted,
@@ -1273,6 +1284,7 @@ fn status_with_history(
                 .filter(|m| {
                     m["legacyArchiveOnly"] != true
                         && m["legacyDeliveryHeld"] != true
+                        && m["withdrawn"] != true
                         && m["to"] == "controller"
                         && (m["state"] == "unsent" || m["state"] == "unknown")
                         && boundary

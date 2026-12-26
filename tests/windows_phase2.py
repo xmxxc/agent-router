@@ -1,0 +1,225 @@
+"""Windows phase 2. Real Codex app-server and queue, loopback-only Responses API."""
+import argparse
+import json
+import os
+import subprocess as sp
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from windows_codex_managed import Model
+
+
+class BusyModel(Model):
+    def respond(self, request):
+        # Keep the first busy turn open until the test has submitted two waves.
+        if "BUSY-A" in str(request["input"]) and not self.server.busy.is_set():
+            self.server.busy.set()
+            if not self.server.release.wait(45):
+                self.send_error(408)
+                return
+        latest = str(request["input"][-1])
+        super().respond(request, "B" if "Use A or B?" in latest else "READY")
+
+
+class Harness:
+    def __init__(self, root, wfc, server):
+        self.root, self.wfc, self.server = root, wfc, server
+        exe = Path(os.environ["CODEX_APP_RUNTIME_CLI_PATH"]).resolve(strict=True)
+        home = root / "home"
+        home.mkdir()
+        self.work = root / "work"
+        self.work.mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.upper().startswith(("CODEX_", "WFC_", "OPENAI_", "OPENCODE_", "GIT_"))}
+        self.env.update(CODEX_HOME=str(home), WFC_STATE=str(root / "state"),
+                        CODEX_APP_RUNTIME_CLI_PATH=str(exe),
+                        PATH=str(exe.parent) + os.pathsep + self.env["PATH"],
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+        (home / "config.toml").write_text(f"""model_provider="localtest"
+model="gpt-5.4"
+[model_providers.localtest]
+name="localtest"
+base_url="http://127.0.0.1:{server.server_port}/v1"
+wire_api="responses"
+[features]
+daemon_auto_start=false
+plugins=false
+remote_plugin=false
+""", encoding="utf-8")
+
+    def command(self, *args, **changes):
+        result = sp.run([self.wfc, *args], cwd=self.work, env={**self.env, **changes},
+                        capture_output=True, timeout=45)
+        assert result.returncode == 0, (args, result.stderr)
+        return json.loads(result.stdout)
+
+    def report(self, scope, name):
+        path = self.work / (name + ".md")
+        path.write_text(name, encoding="utf-8")
+        row = self.command("dispatch", "--scope", scope, "--cwd", self.work, "--role", "test",
+                           "--task", path, "--report", path, "--", sys.executable, "-c", "pass")
+        receipt = self.command("done", "--attempt", row["attempt"], "--report", path,
+                               WFC_DISPATCH=row["dispatch"])
+        return row["dispatch"], receipt["messageId"]
+
+    def messages(self, dispatch):
+        return self.command("status", "--dispatch", dispatch)["dispatches"][0]["messages"]
+
+    def relay(self, thread, scope, seconds=6):
+        sp.run([self.wfc, "relay", "--codex-thread", thread, "--queue",
+                "--scope", scope, "--for", str(seconds)],
+               env=self.env, cwd=self.work, check=True, timeout=seconds + 15)
+
+    @contextmanager
+    def online(self, *args, turns=1):
+        wait = ["--wait-next"] if turns == 1 else ["--wait-turns", str(turns)]
+        with sp.Popen([self.wfc, "codex", *args, *wait], cwd=self.work,
+                      env=self.env, stdout=sp.PIPE) as proc:
+            try:
+                yield proc
+            finally:
+                self.server.release.set()
+                if proc.poll() is None:
+                    proc.kill()
+
+    def history(self, thread):
+        return self.command("codex", "history", thread)["turns"]
+
+    def confirm(self, mid):
+        first = self.command("ack", mid)
+        again = self.command("ack", mid)
+        assert first["messageId"] == again["messageId"] == mid
+        assert first["state"] == again["state"] == "processed"
+        assert first["statusVersion"] == again["statusVersion"]
+        assert not first["duplicate"] and again["duplicate"]
+
+
+def event(pool, proc):
+    line = pool.submit(proc.stdout.readline).result(timeout=40)
+    assert line, proc.poll()
+    row = json.loads(line)
+    assert row["status"] == "completed"
+    return row["threadId"]
+
+
+def batch(h):
+    aid = h.command("codex", "start", "READY-A")["threadId"]
+    with (ThreadPoolExecutor(4) as pool, h.online("start", "READY-B") as b,
+          h.online("resume", aid, "BUSY-A") as a):
+        bid = event(pool, b)
+        assert aid != bid and h.server.busy.wait(15)
+        group = [h.report("alpha", "A1"), h.report("alpha", "A2")]
+        other = h.report("beta", "B1")
+        h.relay(aid, "alpha", 3)
+        for dispatch, mid in group:
+            receipt, = h.messages(dispatch)
+            assert receipt["messageId"] == mid and receipt["state"] == "unsent", receipt
+        group.append(h.report("alpha", "A3"))
+        with ThreadPoolExecutor(2) as relays:
+            sends = [relays.submit(h.relay, tid, scope) for tid, scope in [(aid, "alpha"), (bid, "beta")]]
+            h.server.release.set()
+            assert event(pool, a) == aid
+            for send in sends:
+                send.result(timeout=25)
+        assert event(pool, a) == aid and event(pool, b) == bid
+        assert a.wait(timeout=10) == b.wait(timeout=10) == 0
+    for tid, count, expected, excluded in [(aid, 3, group, [other]), (bid, 2, [other], group)]:
+        turns = h.history(tid)
+        assert len(turns) == count
+        wake = str(turns[-1]["items"])
+        for dispatch, mid in expected:
+            assert mid in wake and mid not in str(turns[:-1])
+            msg, = h.messages(dispatch)
+            assert msg["state"] == "received" and msg["messageId"] == mid
+            h.confirm(mid)
+        assert all(mid not in str(turns) for _, mid in excluded)
+    assert len(h.server.requests) == 5
+    print("PASS busy A: 2+1 messages in one wake, B: one independent wake, four idempotent ACKs")
+
+
+def question(h, opencode):
+    from windows_question_native import verify
+
+    work = h.root / "worker"
+    work.mkdir()
+    scope = "phase2-ask"
+    with ThreadPoolExecutor(1) as pool, h.online("start", "READY-Q", turns=2) as controller:
+        thread = event(pool, controller)
+
+        def on_question(root, env, number, dispatch):
+            msg, = h.messages(dispatch)
+            assert msg["id"] == number and msg["state"] == "unsent"
+            h.relay(thread, scope)
+            assert event(pool, controller) == thread
+            saved = h.history(thread)
+            assert len(saved) == 2 and msg["messageId"] in str(saved[-1]["items"])
+            # Only this controlled fixture maps an exact response to a WFC reply.
+            answers = [i["text"] for i in saved[-1]["items"] if i["type"] == "agentMessage"]
+            assert answers == ["B"], answers
+            assert h.messages(dispatch)[0]["state"] == "received"
+
+        dispatch = verify(h.wfc, opencode, work, on_question, {**h.env, "WFC_SCOPE": scope})
+        question, reply, done = h.messages(dispatch)
+        assert question["state"] == "processed" and done["state"] == "unsent"
+        h.relay(thread, scope)
+        assert event(pool, controller) == thread and controller.wait(timeout=10) == 0
+        turns = h.history(thread)
+        assert len(turns) == 3 and done["messageId"] in str(turns[-1]["items"])
+        assert question["messageId"] not in str(turns[-1]["items"])
+        h.confirm(done["messageId"])
+    print("PASS OpenCode ask -> original Codex chooses B -> original OpenCode done -> same Codex ACK")
+
+
+def stop(h, opencode):
+    from windows_stop import verify_native
+
+    work = h.root / "worker"
+    work.mkdir()
+    scope = "phase2-stop"
+    with ThreadPoolExecutor(1) as pool, h.online("start", "READY-STOP") as controller:
+        thread = event(pool, controller)
+        dispatch = verify_native(h.wfc, opencode, work, h.env, scope)
+        msg, = h.messages(dispatch)
+        assert msg["state"] == "unsent" and msg["kind"] == "turn_stopped"
+        h.relay(thread, scope)
+        assert event(pool, controller) == thread and controller.wait(timeout=10) == 0
+        turns = h.history(thread)
+        assert len(turns) == 2
+        wake = str(turns[-1]["items"])
+        assert msg["messageId"] in wake and "missing_report" in wake
+        h.confirm(msg["messageId"])
+        h.relay(thread, scope, 2)
+        receipt, = h.messages(dispatch)
+        assert receipt["state"] == "processed" and receipt["messageId"] == msg["messageId"]
+    print("PASS OpenCode turn without report -> one original Codex wake, processed after relay restart")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wfc", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--question", type=Path, metavar="OPENCODE_EXE")
+    mode.add_argument("--stop", type=Path, metavar="OPENCODE_EXE")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="wfc phase2 ") as tmp, ThreadingHTTPServer(
+            ("127.0.0.1", 0), BusyModel) as server:
+        server.busy = threading.Event()
+        server.release = threading.Event()
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            harness = Harness(Path(tmp), args.wfc.resolve(strict=True), server)
+            if args.question:
+                question(harness, args.question.resolve(strict=True))
+            elif args.stop:
+                stop(harness, args.stop.resolve(strict=True))
+            else:
+                batch(harness)
+        finally:
+            server.release.set()
+            server.shutdown()

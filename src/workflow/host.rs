@@ -227,7 +227,9 @@ pub(super) fn worker_brief(record: &Value, opening: &str) -> Result<String> {
     let task = record["task"].as_str().context("missing task")?;
     let report = record["report"].as_str().context("missing report")?;
     let dispatch = record["dispatch"].as_str().context("missing dispatch")?;
-    let decision = if record["backend"] == "bundled" {
+    let decision = if cfg!(windows) && record["backend"] == "bundled" && record["host"] == "opencode" {
+        "If you need a decision, run & $env:WFC_BIN ask \"<question>\" --options \"A,B\" --attempt $env:WFC_ATTEMPT in PowerShell (omit --options for free text). End your turn immediately without reporting or calling done. Continue only when the answer arrives as your next message."
+    } else if record["backend"] == "bundled" {
         "If a decision is required, describe the blocker in your report so the controller can review it."
     } else {
         "If you need a decision, run \"$WFC_BIN\" ask \"<question>\" [--options a,b] --attempt \"$WFC_ATTEMPT\" and end your turn. The answer arrives as your next message."

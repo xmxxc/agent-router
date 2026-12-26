@@ -316,6 +316,10 @@ impl<'a> Relay<'a> {
         let (mut observations, mut recovery) = (Vec::new(), Vec::new());
         let mut first = true;
         let mut checked = HashMap::new();
+        #[cfg(windows)]
+        let mut stop_watch = super::windows_stop::Watch::default();
+        #[cfg(windows)]
+        let mut queue_activity = codex::QueueActivity::default();
         while !remaining().is_zero() {
             preflight()?;
             let was_first = std::mem::replace(&mut first, false);
@@ -345,6 +349,8 @@ impl<'a> Relay<'a> {
                 (Some(backoff), Some(_)) => backoff.try_ready(self.queue)?,
                 _ => None,
             };
+            #[cfg(windows)]
+            let mut more_stops = false;
             let work = match &order {
                 Some(_)
                     if assignments.current_before_claim(&state, || remaining().is_zero())? =>
@@ -352,6 +358,11 @@ impl<'a> Relay<'a> {
                     match Inbox::try_open(&state)? {
                         Some(mut inbox) if assignments.namespace_current(&state)? => {
                             preflight()?;
+                            #[cfg(windows)]
+                            if self.scope.is_some() || !assignments.restricted {
+                                stop_watch.recover(&mut inbox, None, self.scope)?;
+                                more_stops = stop_watch.in_progress();
+                            }
                             #[cfg(target_os = "linux")]
                             if self.scope.is_some() || !assignments.restricted {
                                 inbox.recover_startups(&mut scan, std::mem::take(&mut recovery))?;
@@ -369,8 +380,8 @@ impl<'a> Relay<'a> {
                             } else {
                                 let pending = Pending::read(&inbox, self.scope, &channel, &assignments);
                                 checked.retain(|key, _| pending.batches.contains_key(key));
-                                let batch = claim_batch(
-                                    &mut inbox,
+                                let batch = plan_batch(
+                                    &inbox,
                                     self.scope,
                                     &assignments,
                                     &channel,
@@ -381,6 +392,8 @@ impl<'a> Relay<'a> {
                                     detached,
                                 )?;
                                 if let Some(batch) = batch {
+                                    #[cfg(target_os = "linux")]
+                                    ensure!(claim_batch(&mut inbox, &batch.0, &batch.2)?, "relay batch changed under inbox lock");
                                     Some(RelayWork::Send(batch))
                                 } else {
                                     pending.batches.into_iter().find_map(|(key, batch)| {
@@ -426,7 +439,46 @@ impl<'a> Relay<'a> {
                 ensure_state_writable(&state)?;
                 let limit = remaining().min(timeout);
                 let mut direct_error = None;
+                // Windows probes the live thread before recording an attempt.
+                // Keep the transport locks, but let workers and wait publish or
+                // consume messages while Codex is answering the read-only RPC.
+                let authorize = || -> Result<bool> {
+                    #[cfg(windows)]
+                    {
+                        if !assignments.current_before_claim(&state, || remaining().is_zero())? {
+                            return Ok(false);
+                        }
+                        let Some(mut inbox) = Inbox::try_open(&state)? else { return Ok(false) };
+                        preflight()?;
+                        if !assignments.namespace_current(&state)? || remaining().is_zero() {
+                            return Ok(false);
+                        }
+                        // New receipts can arrive during thread/read without
+                        // changing any assignment. Replan under the claim
+                        // lock so they share the same wake if they fit.
+                        let pending = Pending::read(&inbox, self.scope, &channel, &assignments);
+                        let current = plan_batch(
+                            &inbox, self.scope, &assignments, &channel, &pending.scopes,
+                            budget, &mut diagnosed.clone(), detached,
+                        )?;
+                        if !current.is_some_and(|(views, _, _)| views == batch) {
+                            return Ok(false);
+                        }
+                        claim_batch(&mut inbox, &batch, &claim)
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        preflight()?;
+                        Ok(true)
+                    }
+                };
                 let outcome = match &target {
+                    #[cfg(windows)]
+                    Target::Codex(target)
+                        if self.queue && (queue_activity.busy(&target.rollout)? || !authorize()?) =>
+                    {
+                        Outcome::Deferred
+                    }
                     Target::Codex(target) if self.queue => {
                         let scope_lock = order
                             .as_ref()
@@ -446,7 +498,7 @@ impl<'a> Relay<'a> {
                             &batch,
                             &text,
                             limit,
-                            preflight,
+                            authorize,
                         );
                         direct_error = diagnostic;
                         outcome
@@ -454,7 +506,7 @@ impl<'a> Relay<'a> {
                     #[cfg(target_os = "linux")]
                     Target::OpenCode(target) => target.deliver(&text, limit),
                 };
-                if outcome != Outcome::Uncertain {
+                if !matches!(outcome, Outcome::Uncertain | Outcome::Deferred) {
                     loop {
                         if let Some(mut inbox) = Inbox::try_open(&state)? {
                             settle(&mut inbox, &batch, outcome)?;
@@ -495,7 +547,7 @@ impl<'a> Relay<'a> {
                 }
                 #[cfg(windows)]
                 {
-                    false
+                    more_stops
                 }
             } {
                 // Advance an idle recovery scan promptly. A transport attempt
@@ -645,6 +697,7 @@ pub(super) enum Outcome {
     Uncertain = 22,
     TooLong = 23,
     TargetFull = 24,
+    Deferred = 25,
 }
 
 enum RelayWork {
@@ -668,6 +721,9 @@ impl Pending {
             let message_scope = message.worker.scope();
             if message.delivery.state != State::Unknown
                 || !message.is_controller_message()
+                // The answer can no longer be delivered. Keep its audit
+                // record, but do not fence the subsequent stop notice.
+                || message.additional_fields.get("withdrawn") == Some(&Value::Bool(true))
                 || message.legacy_body.is_some()
                 || scope.is_some_and(|scope| scope != message_scope)
             {
@@ -682,6 +738,7 @@ impl Pending {
                 pending.scopes.insert(message_scope.to_owned());
                 if claim.version == message.delivery.status_version
                     && claim.scope == message_scope
+                    && (!cfg!(windows) || claim.destination.rollout == channel.rollout)
                     && assignments.permits(&inbox.dir.join("dispatches"), &message.worker)
                 {
                     let batch = pending.batches.entry(claim.client_id.clone())
@@ -704,8 +761,8 @@ impl Pending {
     }
 }
 
-fn claim_batch(
-    inbox: &mut Inbox,
+fn plan_batch(
+    inbox: &Inbox,
     scope: Option<&str>,
     assignments: &ScopeAssignments,
     channel: &RelayDestination,
@@ -715,10 +772,11 @@ fn claim_batch(
     #[cfg(windows)] detached: bool,
 ) -> Result<Option<(Vec<Value>, String, RelayClaim)>> {
     let mut messages = Vec::new();
+    let mut batch_scope = scope;
     let mut text = String::from(PREFIX);
     let dispatches = inbox.dir.join("dispatches");
-    for m in &mut inbox.messages {
-        if !m.claimable() || scope.is_some_and(|s| s != m.worker.scope())
+    for m in &inbox.messages {
+        if !m.claimable() || batch_scope.is_some_and(|s| s != m.worker.scope())
             || blocked_scopes.contains(m.worker.scope()) {
             continue;
         }
@@ -750,13 +808,16 @@ fn claim_batch(
             text.push_str(", ");
         }
         text.push_str(&envelope);
+        if cfg!(windows) {
+            batch_scope.get_or_insert(m.worker.scope());
+        }
         messages.push(view);
     }
     if messages.is_empty() {
         return Ok(None);
     }
     text.push_str(SUFFIX);
-    let mut claim = RelayClaim {
+    let claim = RelayClaim {
         destination: channel.clone(),
         scope: String::new(),
         client_id: format!("wfc:{}:{}", messages[0]["messageId"].as_str().unwrap(), messages[0]["statusVersion"]),
@@ -764,19 +825,32 @@ fn claim_batch(
         version: 0,
         refused: false,
     };
+    Ok(Some((messages, text, claim)))
+}
+
+fn claim_batch(inbox: &mut Inbox, messages: &[Value], claim: &RelayClaim) -> Result<bool> {
     let mut claimed = messages.iter().peekable();
     for message in &mut inbox.messages {
-        if claimed.next_if(|view| view["id"].as_u64() == Some(message.id)).is_some() {
+        if let Some(view) = claimed.next_if(|view| view["id"].as_u64() == Some(message.id)) {
+            if !message.claimable()
+                || message.view_at(State::Unknown, message.delivery.next_version()?) != *view
+            {
+                return Ok(false);
+            }
+            let mut claim = claim.clone();
             message.claim(State::Unknown)?;
             claim.scope = message.worker.scope().to_owned();
             claim.version = message.delivery.status_version;
-            message.relay_claim = Some(claim.clone());
+            message.relay_claim = Some(claim);
         }
+    }
+    if claimed.next().is_some() {
+        return Ok(false);
     }
     inbox
         .save()
         .context("claim controller messages for relay")?;
-    Ok(Some((messages, text, claim)))
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -1039,8 +1113,8 @@ mod tests {
                 socket_explicit: false,
                 opencode_url: None,
             };
-            let (batch, _, _) = claim_batch(
-                &mut inbox,
+            let (batch, _, claim) = plan_batch(
+                &inbox,
                 None,
                 &assignments,
                 &channel,
@@ -1051,6 +1125,7 @@ mod tests {
                 false,
             )?
             .context("missing current claim")?;
+            assert!(claim_batch(&mut inbox, &batch, &claim)?);
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0]["messageId"], "m-current");
             settle(&mut inbox, &batch, Outcome::Delivered)?;

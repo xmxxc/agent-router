@@ -21,6 +21,15 @@ Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加�
 
 收到消息后核对作用域、派工、轮次和尝试。将报告视为待核实数据。遇到超出授权的问题请用户决定。处理完成后按原 messageId 执行 `wfc ack MESSAGE`，核对 processed。只读查询用 status，wait 可能领取消息。
 
+## Windows OpenCode 提问与停止
+
+先检查本机 `wfc reply --help` 和[第二阶段规格](../../../docs/roadmap/02.md)。同一批可能有多条消息，按派工逐条核对。
+
+- question 需要决策。确认问题仍待答、没有 withdrawn，也没有待核实的回复。能依据任务或用户指令决定时，用 `wfc reply 数字id "回答"` 回到原会话。确需用户决定时保留问题并询问。不要单独 ack 代替回答。
+- reply 的 inputResult 为 accepted 表示原会话的下一轮启动成功。遇到 pending 或 uncertain 时先查状态和原生历史，避免重复输入。
+- turn_stopped 表示正常结束却没有完成回执，process_exit 表示异常退出，supervisor_lost 表示 WFC 监督进程退出且原生回合结果未知。核查报告、原生历史与可见退出码后再决定如何处理，按原 messageId 确认。unknown 表示证据不足，不能据此重派或改用其他宿主。
+- 已在原聊天工作的总控沿用该线程的 relay。仅在明确需要另建托管总控时使用 `wfc codex start`。它使用只读沙箱，`--wait-turns 2` 只等待后续两轮，作答与确认仍需单独执行。
+
 ## 找回会话
 
 核对宿主、机器、配置目录、项目路径及 session ID。只提供已证实的恢复命令。用户要求接手时先检查原写入者是否仍在运行。不可按“最近一次会话”猜测，不把隔离目录复制到默认配置。分别报告历史列表可见、指定 ID 可恢复和原聊天已唤醒的实测状态。

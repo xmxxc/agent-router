@@ -46,7 +46,7 @@ pub(super) fn deliver(
     messages: &[Value],
     text: &str,
     limit: Duration,
-    authorize: impl Fn() -> Result<()>,
+    authorize: impl Fn() -> Result<bool>,
 ) -> (Outcome, Option<anyhow::Error>) {
     deliver_with_connect(claim, messages, text, limit, authorize, Client::connect)
 }
@@ -56,7 +56,7 @@ fn deliver_with_connect(
     messages: &[Value],
     text: &str,
     limit: Duration,
-    authorize: impl Fn() -> Result<()>,
+    authorize: impl Fn() -> Result<bool>,
     connect: impl Fn(&RelayDestination, Instant) -> Result<Client>,
 ) -> (Outcome, Option<anyhow::Error>) {
     let ids: Vec<_> = messages
@@ -66,13 +66,17 @@ fn deliver_with_connect(
     let thread = &claim.destination.target;
     let deadline = end_at(limit);
     let mut crossed_boundary = false;
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<Outcome> {
         let mut client = connect(&claim.destination, deadline)?;
         let mut turn_id = None;
         let mut reconnected = false;
         for attempt in 0..2 {
-            let action = client.action(&claim.destination, deadline)?;
-            authorize()?;
+            let Some(action) = client.action(&claim.destination, deadline)? else {
+                return Ok(Outcome::Deferred);
+            };
+            if !authorize()? {
+                return Ok(Outcome::Deferred);
+            }
             let now = Instant::now();
             let left = deadline.saturating_duration_since(now);
             ensure!(!left.is_zero(), "delivery window expired before submission");
@@ -123,7 +127,7 @@ fn deliver_with_connect(
                     eprintln!(
                         "router relay: Codex read back {ids:?} in thread {thread} turn {found}"
                     );
-                    return Ok(());
+                    return Ok(Outcome::Delivered);
                 }
                 Ok(None) => (),
                 Err(error) if !reconnected && Instant::now() < deadline => {
@@ -145,7 +149,7 @@ fn deliver_with_connect(
     })();
 
     match outcome {
-        Ok(()) => (Outcome::Delivered, None),
+        Ok(outcome) => (outcome, None),
         Err(error) => {
             let (outcome, status) = if crossed_boundary {
                 (
@@ -168,6 +172,10 @@ fn deliver_with_connect(
 
 pub(super) fn reconcile(claim: &RelayClaim, budget: Duration) -> Result<bool> {
     let deadline = end_at(budget.min(RPC_TIMEOUT));
+    #[cfg(windows)]
+    if claim.destination.mode == RelayMode::Queue && codex::queue_received(claim)? {
+        return Ok(true);
+    }
     let mut client = Client::connect(&claim.destination, deadline)?;
     client.verify(&claim.destination, deadline)?;
     Ok(client.readback(claim, None, deadline)?.is_some())
@@ -292,16 +300,17 @@ impl Client {
         Ok(snapshot)
     }
 
-    fn action(&mut self, dest: &RelayDestination, deadline: Instant) -> Result<Action> {
+    fn action(&mut self, dest: &RelayDestination, deadline: Instant) -> Result<Option<Action>> {
         let snapshot = self.verify(dest, deadline)?;
         match snapshot["status"]["type"].as_str() {
+            Some("active") if cfg!(windows) => Ok(None),
             Some("active") => {
                 let (turns, _) = self.turns(&dest.target, None, deadline)?;
                 if let Some(turn) = turns.iter().find(|turn| turn["status"] == "inProgress") {
                     return turn["id"]
                         .as_str()
                         .filter(|id| !id.is_empty())
-                        .map(|id| Action::Steer(id.to_owned()))
+                        .map(|id| Some(Action::Steer(id.to_owned())))
                         .context("active thread has no identifiable turn");
                 }
                 ensure!(
@@ -321,9 +330,9 @@ impl Client {
                     current["status"]["type"] == "idle",
                     "original thread is not idle and has no identifiable active turn"
                 );
-                Ok(Action::Start)
+                Ok(Some(Action::Start))
             }
-            Some("idle") => Ok(Action::Start),
+            Some("idle") => Ok(Some(Action::Start)),
             Some("notLoaded") => bail!("original thread is not loaded by this app-server"),
             _ => bail!("app-server did not report a deliverable thread status"),
         }
@@ -603,7 +612,7 @@ fn matches_text(items: &Value, expected_hash: &str) -> bool {
 mod tests {
     use super::*;
     use crate::workflow::messages::relay::{
-        claim_batch,
+        claim_batch, plan_batch,
         codex_socket::{authenticate_and_upgrade, WindowsPeer},
         scope_assignments, settle, Inbox, State,
     };
@@ -665,8 +674,8 @@ mod tests {
                 (Some((true, true, true)), false, "requires a non-elevated"),
                 (None, false, "SIO_AF_UNIX_GETPEERPID unavailable"),
             ] {
-                let (batch, text, claim) = claim_batch(
-                    &mut inbox,
+                let (batch, text, claim) = plan_batch(
+                    &inbox,
                     Some("fixture"),
                     &assignments,
                     &destination,
@@ -677,6 +686,7 @@ mod tests {
                     false,
                 )?
                 .context("original receipt could not be claimed again")?;
+                assert!(claim_batch(&mut inbox, &batch, &claim)?);
                 assert_eq!(batch[0]["messageId"], "m-original");
                 let writes = Cell::new(0);
                 let (outcome, error) = deliver_with_connect(

@@ -138,9 +138,9 @@ def foreground_relay(binary, cwd, env, scope):
 
 def direct_delivery(cli, root, host, task, home, thread, *, explicit, detached):
     scope = "direct"
-    mode = "idle" if detached else "busy"
-    method, turn = (("turn/start", codex_direct.NEW) if detached
-                    else ("turn/steer", codex_direct.ACTIVE))
+    # Busy-to-idle and restart coverage lives in windows_wake.py.
+    mode = "idle"
+    method, turn = "turn/start", codex_direct.NEW
     route = "explicit" if explicit else "default"
     run = "detached" if detached else "foreground"
     state = root / f"{route} {run} state"
@@ -332,6 +332,29 @@ def queue_outcomes(cli, root, host, task, decoy, home, thread):
     assert len(deliveries) == len(expected)
     for delivery, expected_id in zip(deliveries, expected):
         assert expected_id in delivery and "队列𐐷" in delivery
+
+    # A private app-server can leave only the original native history for
+    # recovery. Neither a quote, an assistant reply nor another chat counts.
+    rollout, = (home / "sessions").glob(f"rollout-*-{thread}.jsonl")
+    sibling_id = str(uuid.uuid4())
+    sibling = rollout.with_name(f"rollout-fixture-{sibling_id}.jsonl")
+
+    def append(path, event, **payload):
+        with path.open("a", encoding="utf-8") as out:
+            print(json.dumps(dict(type=event, payload=payload)), file=out)
+
+    payload = deliveries[-1]
+    append(sibling, "session_meta", id=sibling_id)
+    append(sibling, "event_msg", type="user_message", message=payload)
+    append(rollout, "event_msg", type="agent_message", message=payload)
+    append(rollout, "event_msg", type="user_message", message="quote " + payload)
+    assert_missing_readback(relay(mode), message_id)
+    receipt_status(dispatch, message_id, "unknown")
+    append(rollout, "event_msg", type="user_message", message=payload)
+    assert "read back pending" in relay(mode)
+    receipt_status(dispatch, message_id, "received")
+    assert calls.read_text(encoding="utf-8").splitlines() == deliveries
+    sibling.unlink()
     assert not decoy.exists()
     assert not list(state.glob("wfc-queue-*"))
     assert not cli("status", changes=opts)["waiters"]

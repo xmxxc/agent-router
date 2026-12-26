@@ -238,6 +238,10 @@ fn spawn(v: &Value, tx: mpsc::SyncSender<Event>, prepared: Option<PtyPair>) -> R
     #[cfg(windows)]
     {
         if !v["opencodeRequest"].is_null() {
+            // Keep one Job-owned worker alive between OpenCode CLI turns.
+            cmd = CommandBuilder::new(std::env::current_exe()?);
+            cmd.arg("--windows-opencode-turns");
+            cmd.arg(args[0]);
             // Use the API child's exact environment, without registry fallbacks.
             cmd.env_clear();
             use crate::workflow::host::windows_opencode::{create_session, SessionFailure};

@@ -36,6 +36,119 @@ pub(super) struct Controller {
     pub(super) rollout: PathBuf,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct QueueActivity(Option<(super::Stamp, bool)>);
+
+#[cfg(windows)]
+impl QueueActivity {
+    pub(super) fn busy(&mut self, rollout: &std::path::Path) -> Result<bool> {
+        let stamp = super::Stamp::at(rollout)?.context("missing Codex rollout")?;
+        if let Some((previous, busy)) = self.0 {
+            if previous == stamp {
+                return Ok(busy);
+            }
+        }
+        let busy = queue_busy(rollout)?;
+        self.0 = Some((stamp, busy));
+        Ok(busy)
+    }
+}
+
+// Desktop and managed Codex can expose a queue without a control socket.
+// Look for the latest native turn boundary, starting with the end of the
+// rollout so a long-running chat doesn't need a full replay on every poll.
+#[cfg(windows)]
+fn queue_busy(rollout: &std::path::Path) -> Result<bool> {
+    let mut file = super::super::open_relay_file(fs::OpenOptions::new().read(true)).open(rollout)?;
+    let len = file.metadata()?.len();
+    let mut window = 64 * 1024;
+    let mut line = Vec::new();
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(io::SeekFrom::Start(start))?;
+        let mut reader = BufReader::new((&file).take(len - start));
+        if start > 0 {
+            reader.skip_until(b'\n')?;
+        }
+        let mut busy = None;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let Ok(text) = std::str::from_utf8(&line) else { continue };
+            if !text.contains("\"event_msg\"") {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            if event["type"] == "event_msg" {
+                match event["payload"]["type"].as_str() {
+                    Some("task_started") => busy = Some(true),
+                    Some("task_complete" | "turn_aborted") => busy = Some(false),
+                    _ => (),
+                }
+            }
+        }
+        if let Some(busy) = busy {
+            return Ok(busy);
+        }
+        if start == 0 {
+            // Older producers have no turn events. Keep native queue semantics.
+            return Ok(false);
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+// A queue command may have succeeded even though its result was lost and the
+// private app-server has no socket. Only a complete native user event with the
+// original serialized batch counts. Absence is never evidence of non-delivery.
+#[cfg(windows)]
+pub(super) fn queue_received(claim: &super::RelayClaim) -> Result<bool> {
+    use crate::workflow::messages::body_hash;
+
+    let dest = &claim.destination;
+    let rollout = dest.rollout.as_deref().context("missing original Codex rollout")?;
+    let file = super::super::open_relay_file(fs::OpenOptions::new().read(true)).open(rollout)?;
+    let len = file.metadata()?.len();
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(file);
+    reader.by_ref().take(4 * 1024 * 1024).read_until(b'\n', &mut line)?;
+    let meta: Value = serde_json::from_slice(&line).context("missing original session metadata")?;
+    ensure!(
+        meta["type"] == "session_meta" && meta["payload"]["id"] == dest.target,
+        "Codex rollout identity changed"
+    );
+    // Bound local recovery work. Older or incomplete entries remain eligible
+    // for the normal app-server queue and turn-history checks.
+    let start = len.saturating_sub(4 * 1024 * 1024);
+    if start > reader.stream_position()? {
+        reader.seek(io::SeekFrom::Start(start))?;
+        reader.skip_until(b'\n')?;
+    }
+    let mut tail = reader.take(4 * 1024 * 1024);
+    loop {
+        line.clear();
+        if tail.read_until(b'\n', &mut line)? == 0 {
+            return Ok(false);
+        }
+        if !line.ends_with(b"\n")
+            || !std::str::from_utf8(&line).is_ok_and(|text| text.contains("\"user_message\""))
+        {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_slice::<Value>(&line) {
+            let item = &event["payload"];
+            if event["type"] == "event_msg" && item["type"] == "user_message"
+                && item["message"].as_str().is_some_and(|text| body_hash(text) == claim.payload_hash)
+            {
+                return Ok(true);
+            }
+        }
+    }
+}
+
 pub(super) fn controller(thread: &str) -> Result<Controller> {
     let thread = Uuid::parse_str(thread)
         .context("Codex controller thread must be a session UUID")?

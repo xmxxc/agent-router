@@ -4,6 +4,8 @@
 
 Rust 版 `wfc` 在同一个可执行文件中提供命令行和终端内核。上层通过私有标准输入输出协议启动终端、写入按键、调整大小、读取当前画面并关闭进程。编译需要本仓、Rust 1.96.1、Zig 0.16.0、Python 3.12 和平台链接器。首次构建会取回 Cargo 和 Zig 的固定依赖。
 
+Windows 开发版支持 [WFC 托管 Codex 聊天](docs/roadmap/01-5.md)。用 `wfc codex start` 自动创建原生线程，`history` 按 ID 查历史，`resume` 在原工作目录续聊。此入口使用只读沙箱，和 Desktop 已打开的聊天分开验收。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。
@@ -51,6 +53,8 @@ wfc close $run.dispatch
 收到回报后，将其中的 `messageId` 交给 `ack`。关闭按派发号定位此次 Job Object，已确认的回执包含 `jobActiveProcesses: 0`。启动结果不明时，`status` 保留派发证据并显示 `backendResult: uncertain`。
 
 ### Windows OpenCode 原生会话（开发版）
+
+[第二阶段](docs/roadmap/02.md) 支持 Worker 提问后在同一原生会话继续。总控用 `wfc reply 数字问题编号 "B"` 作答。已接收的回答启动下一轮后，原问题自动记为 processed。收到完成或停止通知时，处理后用 `wfc ack 消息号` 逐条确认。问题的数字 `id` 和回执的 `messageId` 用途不同。要让同一托管总控先接提问再接结果，可用 `wfc codex start "准备接收两次回报" --wait-turns 2`。此命令保持线程在线，投递仍需 relay，回答和确认仍需由总控或操作者执行。
 
 [第一阶段验收记录](docs/roadmap/01.md) 包含真实 Desktop 唤醒和两次 DeepSeek 续聊结果。当前实例通过显式队列回报。保持原聊天打开，在同一 CODEX_HOME 下把 Desktop 自带 codex.exe 所在目录放在 PATH 首位。在允许后台脱离的环境中，为每个任务选择独立 scope 并先启动 `wfc relay --codex --queue --scope SCOPE --detach --for 600`，派工时传入相同的 `--scope SCOPE`。如果 Windows Job 拒绝脱离，可在同用户的独立 PowerShell 中运行前台 `wfc relay --codex-thread UUID --queue --scope SCOPE --for 600`。使用实际发起线程的 UUID。只在确认未发出时切换投递方式。received 只说明已经领取，处理完成后原聊天还需按原号 ack。
 
@@ -344,7 +348,7 @@ Linux 和 Windows 默认通过本地控制套接字上的 WebSocket 连接已持
 
 Windows 直投要求套接字目录由当前账户拥有，且目录的受保护访问控制列表只授权该账户。relay 在握手前通过 Winsock 查询连接对端的进程并核对账户和提权状态。默认路径要求两端均未提权。显式路径要求两端属于同一账户并具有相同提权状态。如果系统无法证明端点归属，直投将拒绝提交，尚未发送的原号仍可由 `wait` 领取。
 
-正在运行的线程使用 `turn/steer` 向当前轮交付，空闲时用 `turn/start` 在原线程开启一轮。Codex 在该轮允许接收输入时将消息写入历史。relay 记录接口接受和原线程读回，读回之后回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后才变为 `processed`。收到「等待读回」的 ACK 诊断时，可在账本显示 `received` 后重试同一个原号。可确认的未提交使原号恢复为 `unsent`。忙转闲或换轮导致原生接口拒绝时，relay 会重新核对目标和 owner，最多再提交一次。
+Windows 直投在原线程忙时保留待发消息，空闲后用 `turn/start` 开启一轮。Windows 队列模式先看原生回合记录，旧版本没有回合证据时由 Codex 队列安排。一次只合并同一 scope 内、能装进一次提交的待发消息。Linux 仍可用 `turn/steer` 向当前轮交付。直投读回之后回执变为 `received`。聊天按原 `messageId` 执行 `wfc ack MESSAGE` 后变为 `processed`。收到「等待读回」的 ACK 诊断时，可在账本显示 `received` 后重试同一个原号。可确认的未提交使原号恢复为 `unsent`。
 
 无法确认的投递保留为 `unknown`。账本保留原 scope、目标、通道、批次和认领版本。同一 scope 向同一 Codex 线程发送前须先核对原目标，重启、换 owner 和换用 `--queue` 都遵循这一顺序。不同 scope 或目标的直投可独立推进。仅观察到原线程历史中的完整原文，或观察到显式队列中的同一提交，才可自动确认。需要人工处置时，依据原目标证据使用 `resolve`。确认未提交时，在原 relay 停止后用 `wfc resolve MESSAGE --outcome unsent --claim-version VERSION`，并提供原正文哈希和证据。VERSION 取自核对时未知回执的 `statusVersion`。再次认领会保留 `messageId` 并分配新版本，需要为新版本单独核对证据。早期账本的未知回执可能缺少目标记录，该 scope 需人工核对。单次调用按 `WFC_QUEUE_TIMEOUT`（默认 60 秒）或 relay 的剩余寿命中较短者设置期限。
 

@@ -7,13 +7,19 @@ mod receipt;
 mod recovery;
 #[cfg(any(target_os = "linux", windows))]
 pub mod relay;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod reply;
+#[cfg(windows)]
+pub(super) use reply::windows::{next_turn, withdraw_question};
 #[cfg(target_os = "linux")]
 mod runtime_fault;
+#[cfg(windows)]
+mod windows_stop;
+#[cfg(windows)]
+pub(super) use windows_stop::publish_windows_stop;
 pub use receipt::{Confirm, ACK_USAGE, RESOLVE_USAGE};
 use receipt::{Delivery, RelayClaim, Resolution, State};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use reply::{Reply, REPLY_USAGE};
 
 use super::{
@@ -486,7 +492,7 @@ enum InputResult {
     Accepted,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl InputResult {
     fn claims_question(self) -> bool {
         matches!(self, Self::Pending | Self::Uncertain | Self::Accepted)
@@ -783,6 +789,7 @@ impl Message {
 
     fn claimable(&self) -> bool {
         self.is_controller_message() && self.delivery.state == State::Unsent && self.legacy_body.is_none()
+            && self.additional_fields.get("withdrawn") != Some(&Value::Bool(true))
     }
 
     fn matches_hash(&self, hash: &str) -> bool {
@@ -843,6 +850,9 @@ impl Message {
 
     fn view(&self) -> Value {
         let mut view = self.view_at(self.delivery.state, self.delivery.status_version);
+        if let Some(withdrawn) = self.additional_fields.get("withdrawn") {
+            view["withdrawn"] = withdrawn.clone();
+        }
         if let Some(claim) = &self.relay_claim {
             view["relayClaim"] = json!(claim);
         }
@@ -1544,12 +1554,12 @@ impl Inbox {
         self.save()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn unresolved_reply(&self, row: &Value, except: Option<&str>) -> Result<bool> {
         Self::find_unresolved_reply(&self.messages, row, except)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn find_unresolved_reply(
         messages: &[Message],
         row: &Value,
@@ -2105,6 +2115,8 @@ impl<'a> Done<'a> {
                 inbox.validate_done(&assignment, &row, &report, key.as_deref(), self.attempt)?;
             if receipt.is_none() {
                 super::backend::require_callback_start(&state, &row)?;
+                #[cfg(windows)]
+                inbox.require_no_open_question(&assignment, &row)?;
             }
             ensure!(
                 receipt.is_some() || !super::assignment::handoff_blocks_old_writer(&row),
@@ -2286,6 +2298,8 @@ impl<'a> Ask<'a> {
                     "attempt is no longer accepted for {dispatch}; handoff is closing the old execution"
                 );
                 inbox.require_question_round(&assignment, &row, attempt)?;
+                #[cfg(windows)]
+                inbox.require_no_open_question(&assignment, &row)?;
                 // Both backends save the close intent under the Inbox lock.
                 ensure!(
                     !super::backend::close_blocks_callback(&state, &row)?,
@@ -2432,6 +2446,8 @@ impl<'a> Wait<'a> {
         }
         let token = controller::token(self.owner_token);
         let start = Instant::now();
+        #[cfg(windows)]
+        let mut stop_watch = windows_stop::Watch::default();
         #[cfg(target_os = "linux")]
         let (mut scan, mut pending, mut first) = (recovery::Scan::default(), None, true);
         #[cfg(target_os = "linux")]
@@ -2444,7 +2460,7 @@ impl<'a> Wait<'a> {
                 controller::Owners::read(&state)?.preflight(self.scope, token.as_deref(), "wait")
             };
             preflight()?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let mut more = false;
             #[cfg(target_os = "linux")]
             if pending.is_none() {
@@ -2459,6 +2475,11 @@ impl<'a> Wait<'a> {
             let batch = match Inbox::try_open(&state)? {
                 Some(mut inbox) => {
                     preflight()?;
+                    #[cfg(windows)]
+                    {
+                        stop_watch.recover(&mut inbox, self.dispatch, self.scope)?;
+                        more = stop_watch.in_progress();
+                    }
                     #[cfg(target_os = "linux")]
                     let mut advance = None;
                     #[cfg(target_os = "linux")]
@@ -2479,10 +2500,16 @@ impl<'a> Wait<'a> {
                 None => Vec::new(),
             };
             let remaining = self.timeout.saturating_sub(start.elapsed());
+            // A nonblocking poll still gets one complete recovery pass. Drop
+            // the ledger lock between slices, and never wait for a busy lock.
+            #[cfg(windows)]
+            if more && batch.is_empty() && self.timeout.is_zero() {
+                continue;
+            }
             if !batch.is_empty() || remaining.is_zero() {
                 return Ok(batch);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if more {
                 continue;
             }

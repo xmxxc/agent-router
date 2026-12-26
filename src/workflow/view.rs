@@ -224,12 +224,25 @@ pub fn project(row: &mut Value, history: &[Value], alive: Option<bool>, named: b
                 }
                 Some("running") => "running",
                 Some("cancelled" | "not_started") => "cancelled",
+                #[cfg(windows)]
+                Some("exited")
+                    if row["opencodeRequest"]["questionProtocol"] == 1 =>
+                {
+                    use super::backend::windows::{opencode_stop, OpenCodeStop};
+                    let observed = &row["backendObservation"];
+                    match opencode_stop(row, observed) {
+                        Some(OpenCodeStop::Turn(0)) => "blocked",
+                        Some(OpenCodeStop::Turn(_)) => "failed",
+                        None if observed["closeEffect"] == "termination-requested" => "cancelled",
+                        _ => "unknown",
+                    }
+                }
                 Some("exited") => "failed", // An exit without a done receipt is unfinished work.
                 None if row.get("worker").is_none() => "completed", // #4 foreground success
                 _ => "unknown",
             };
             round["state"] = json!(state);
-            if matches!(state, "failed" | "cancelled") {
+            if matches!(state, "failed" | "cancelled" | "blocked") {
                 round["result"] = row["worker"].clone();
             }
         }
@@ -240,6 +253,7 @@ pub fn project(row: &mut Value, history: &[Value], alive: Option<bool>, named: b
     let waiting = awaiting_answer(row, history);
     let (state, status) = match current.as_str() {
         "completed" => ("done", "completed"),
+        "blocked" => ("blocked", "blocked"),
         "running" if alive == Some(true) && waiting => ("asking", "waiting-human"),
         "running" if alive == Some(true) && row["runtimeObservation"]["type"] == "blocked" => {
             ("blocked", "blocked")

@@ -15,11 +15,11 @@ use workflow::controller::{self, ControllerError, Owner};
 use workflow::messages::{
     Ask, Confirm, Done, Wait, ACK_USAGE, ASK_USAGE, DONE_USAGE, RESOLVE_USAGE, WAIT_USAGE,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use workflow::messages::{Reply, REPLY_USAGE};
 
 const RESERVED_COMMANDS: &[&str] = &[
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     "reply",
     #[cfg(not(target_os = "linux"))]
     "continue",
@@ -69,6 +69,8 @@ fn run() -> anyhow::Result<ExitCode> {
             println!("Usage: wfc [--help | --version]");
             println!("{}", workflow::DISPATCH_USAGE);
             println!("{}", workflow::STATUS_USAGE);
+            #[cfg(windows)]
+            println!("{}", workflow::managed_codex::USAGE);
             #[cfg(target_os = "linux")]
             println!("{}", workflow::reclaim::USAGE);
             #[cfg(target_os = "linux")]
@@ -92,7 +94,7 @@ fn run() -> anyhow::Result<ExitCode> {
             println!("{}", workflow::handoff::USAGE);
             println!("{DONE_USAGE}");
             println!("{ASK_USAGE}");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             println!("{REPLY_USAGE}");
             println!("{WAIT_USAGE}");
             #[cfg(any(target_os = "linux", windows))]
@@ -104,6 +106,16 @@ fn run() -> anyhow::Result<ExitCode> {
                 "Workflow commands reserved for later builds: {}",
                 RESERVED_COMMANDS.join(", ")
             );
+        }
+        #[cfg(windows)]
+        Some("--windows-opencode-turns") => {
+            std::process::exit(workflow::host::windows_opencode::run_turns(&args)?);
+        }
+        #[cfg(windows)]
+        Some("codex") => workflow::managed_codex::run(&args)?,
+        #[cfg(windows)]
+        Some("--windows-codex-server") if args.len() == 1 => {
+            workflow::managed_codex::staged_server(Path::new(&args[0]))?;
         }
         Some("-V" | "--version") if args.is_empty() => {
             println!(
@@ -418,7 +430,7 @@ fn run() -> anyhow::Result<ExitCode> {
             }
             println!("{}", request.run()?);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some("reply") => {
             if args == ["--help"] || args == ["-h"] {
                 println!("{REPLY_USAGE}");

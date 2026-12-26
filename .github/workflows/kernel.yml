@@ -41,6 +41,12 @@ jobs:
       - run: cargo test --workspace --release --locked --target $env:TRIPLE
       - name: Verify Windows OpenCode session binding and cleanup
         run: python tests/windows_opencode.py "target/$env:TRIPLE/release/wfc.exe"
+      - name: Verify Windows question, stop and relay recovery without model accounts
+        run: |
+          foreach ($test in 'windows_question', 'windows_stop', 'windows_wake') {
+            python "tests/$test.py" "target/$env:TRIPLE/release/wfc.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Exercise the CLI and its internal kernel
         run: |
           New-Item -ItemType Directory "target/standalone kernel" | Out-Null

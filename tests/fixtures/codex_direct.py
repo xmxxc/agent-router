@@ -81,6 +81,7 @@ class Codex:
         self.connections = 0
         self.attempts = []
         self.reads = []
+        self.before_read = None
         self.submitted = []
         self.readback = []
         self.queued = []
@@ -149,6 +150,8 @@ class Codex:
             else:
                 assert params["threadId"] == self.thread, request
                 if method == "thread/read":
+                    if self.before_read:
+                        self.before_read()
                     status = "notLoaded" if self.mode == "unloaded" else "idle"
                     if any(turn["status"] == "inProgress" for turn in self.turns):
                         status = "active"

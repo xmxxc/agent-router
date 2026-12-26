@@ -3,9 +3,11 @@ use super::{
     literal_question_argument, valid_id, Assignment, Inbox, InputResult, Message, ReplyRecord,
     State,
 };
-use crate::workflow::{
-    assignment, backend, controller, herdr, legacy_view_state, writable_state_dir, StateView,
-};
+use crate::workflow::{assignment, backend, controller, writable_state_dir};
+#[cfg(target_os = "linux")]
+use crate::workflow::{herdr, legacy_view_state, StateView};
+#[cfg(windows)]
+pub(super) mod windows;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -62,6 +64,7 @@ impl<'a> Reply<'a> {
     }
 
     pub fn run(self) -> Result<Value> {
+        #[cfg(target_os = "linux")]
         ensure!(
             legacy_view_state(None, StateView::Status)?.is_none(),
             "reply requires the native Rust question ledger"
@@ -106,6 +109,8 @@ impl<'a> Reply<'a> {
                 "another reply is pending or uncertain on this execution; verify it before input"
             );
             let mut claim = Message::new(inbox.next_id()?, original.worker.clone(), None);
+            #[cfg(windows)]
+            windows::bind(&state, &row, original, &mut claim)?;
             claim.reply_payload = Some(ReplyRecord {
                 to: question,
                 question_message_id: original.message_id.clone(),
@@ -120,6 +125,22 @@ impl<'a> Reply<'a> {
             inbox.publish(claim).context("reserve answer")?;
             (worker, uid, row)
         };
+        #[cfg(windows)]
+        return windows::wait(&state, &row, &uid, question, &worker.dispatch);
+        #[cfg(target_os = "linux")]
+        Self::send(state, row, worker, token, uid, question, answer)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send(
+        state: std::path::PathBuf,
+        row: Value,
+        worker: super::Identity,
+        token: Option<String>,
+        uid: String,
+        question: u64,
+        answer: String,
+    ) -> Result<Value> {
         let text = format!("[router] Answer to question {question}: {answer}");
         let mut started = false;
         let begin = |first: bool| -> Result<()> {
@@ -306,6 +327,7 @@ fn validate(state: &Path, inbox: &Inbox, question: &Message, token: Option<&str>
     Ok(row)
 }
 
+#[cfg(target_os = "linux")]
 fn submit(
     state: &Path,
     row: &Value,
@@ -349,6 +371,7 @@ fn submit(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_bundled_reply_write(state: &Path, row: &Value, scope: &str, token: Option<&str>) -> Result<()> {
     use crate::workflow::{ensure_state_writable, input::authorized_generation, workstation};
 
@@ -367,6 +390,18 @@ fn reply_record<'a>(inbox: &'a Inbox, uid: &str) -> Result<&'a ReplyRecord> {
 }
 
 fn update(
+    inbox: &mut Inbox,
+    uid: &str,
+    result: InputResult,
+    diagnostic: Option<String>,
+    category: Option<String>,
+    viewport_restore: Option<Value>,
+) -> Result<()> {
+    stage_update(inbox, uid, result, diagnostic, category, viewport_restore)?;
+    inbox.save()
+}
+
+fn stage_update(
     inbox: &mut Inbox,
     uid: &str,
     result: InputResult,
@@ -394,10 +429,10 @@ fn update(
         _ => State::Unsent,
     })?;
     claim.body_hash = Some(claim.computed_hash());
-    inbox.save()
+    Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

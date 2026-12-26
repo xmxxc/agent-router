@@ -1,10 +1,11 @@
 # WFC 开发路线
 
-从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。第一阶段在 Windows 实测通过，见[现场证据与限制](01.md)。下一步可并行处理 [#104 阻塞问答](https://github.com/xmxxc/agent-router/issues/104) 和 [#105 无报告停止](https://github.com/xmxxc/agent-router/issues/105)。两项通过后再验证 #106。
+从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。第一阶段在 Windows 实测通过，见[现场证据与限制](01.md)。第二阶段的本地开发版已接入原会话问答、停止通知和合批唤醒，见[复跑步骤与边界](02.md)。版本发布与 GitHub 工单状态单独核对。
 
 | 阶段 | 可观察的结果 | 工单 |
 |---|---|---|
 | [一 · 单机](01.md) | 在 Desktop 派工，回到 OpenCode 找到原聊天 | [#101](https://github.com/xmxxc/agent-router/issues/101) [#102](https://github.com/xmxxc/agent-router/issues/102) [#103](https://github.com/xmxxc/agent-router/issues/103) |
+| [一阶段补充 · 1.5](01-5.md) | Windows 自动建 Codex 原生会话，定向唤醒、查历史和重启续聊 | 本地开发版，关联 #100 |
 | [二 · 唤醒](02.md) | 提问能回答，停止有交代，重复事件不刷屏 | [#104](https://github.com/xmxxc/agent-router/issues/104) [#105](https://github.com/xmxxc/agent-router/issues/105) [#106](https://github.com/xmxxc/agent-router/issues/106) |
 | [三 · 日常使用](03.md) | 加入 Claude Code，实测能否减少人工干预 | [#107](https://github.com/xmxxc/agent-router/issues/107) [#108](https://github.com/xmxxc/agent-router/issues/108) [#109](https://github.com/xmxxc/agent-router/issues/109) |
 | [四 · SSH，暂停](04.md) | 在 Linux 完成，回到原 Windows 聊天 | [#110](https://github.com/xmxxc/agent-router/issues/110) |

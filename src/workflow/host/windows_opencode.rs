@@ -103,6 +103,7 @@ pub(super) fn prepare(
         "id": session,
         "prefix": launch.argv.len(),
         "title": title,
+        "questionProtocol": 1,
     });
     launch.argv.extend([
         "run".into(),
@@ -115,6 +116,29 @@ pub(super) fn prepare(
     }
     launch.argv.push(brief);
     Ok(())
+}
+
+// This is the only process allowed to start follow-up turns. The Job owns it
+// and all its children. Retain the exact program, cwd, model, store and session.
+pub(crate) fn run_turns(argv: &[std::ffi::OsString]) -> Result<i32> {
+    let (program, args) = argv.split_first().context("missing OpenCode command")?;
+    let (brief, prefix) = args.split_last().context("missing OpenCode brief")?;
+    let session = prefix
+        .windows(2)
+        .find(|pair| pair[0] == "--session")
+        .and_then(|pair| pair[1].to_str())
+        .context("missing OpenCode session")?;
+    let mut worker = Command::new(program).args(prefix).arg(brief).spawn()?;
+    loop {
+        let code = worker.wait()?.code().context("missing OpenCode exit code")?;
+        let Some(next) = super::super::messages::next_turn(session, code as u32, |text| {
+            Command::new(program).args(prefix).arg(text).spawn()
+        })?
+        else {
+            return Ok(code);
+        };
+        worker = next;
+    }
 }
 
 // Called after the kernel has joined the Job. The existing kernel deadline and

@@ -30,6 +30,9 @@ use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
 const LIMIT: Duration = Duration::from_secs(8);
 const PREPARE_CONPTY: &str = "prepare Windows pseudoconsole";
 const JOB_OBSERVATION_FAILURE: &str = "job-observation-failure.json";
+const OPENCODE_EXIT: &str = "opencode-exit.json";
+pub(in crate::workflow) const SUPERVISOR_LOST: &str =
+    "WFC supervisor exited without a verified final OpenCode turn. Check the original session.";
 pub(crate) const CLOSE_USAGE: &str = "wfc close DISPATCH [--owner-token TOKEN]";
 
 struct Execution {
@@ -229,6 +232,23 @@ impl Execution {
         }
         self.verify_launch(row, &value)
             .context("verify Windows completion identity")?;
+        if row["opencodeRequest"]["questionProtocol"] == 1
+            && value["closeEffect"] == "already-exited"
+            && value["worker"]["state"] == "exited"
+        {
+            // The Job tracks the supervisor. Its exit code alone cannot tell
+            // us whether the native command returned or the supervisor died.
+            let receipt = self.read(OPENCODE_EXIT).ok().flatten();
+            let verified = receipt.is_some_and(|r| {
+                r["supervisor"] == value["identity"]["worker"]
+                    && r["session"] == row["opencodeRequest"]["id"]
+                    && r["exitCode"] == value["worker"]["exit_code"]
+            });
+            value["opencodeExitConfirmed"] = json!(verified);
+            if !verified {
+                value["worker"]["diagnostic"] = json!(SUPERVISOR_LOST);
+            }
+        }
         self.close_fields(&mut value);
         Ok(Some(value))
     }
@@ -568,6 +588,9 @@ pub(crate) fn runtime() -> Result<()> {
     let execution = Execution::new(state, &request)?;
     if let Err(error) = run_execution(state, &execution, &request) {
         execution.record_runtime_failure(&error, None)?;
+    } else if request["opencodeRequest"].is_object() {
+        // A crash after finished.json is recoverable by wait or relay.
+        messages::publish_windows_stop(state, execution.ticket["unit"].as_str().unwrap())?;
     }
     Ok(())
 }
@@ -769,10 +792,11 @@ fn supervise(
     job.track(worker.as_handle())?;
     let identity = json!({"runtime":process::current_identity()?,
         "kernel":process::identity(kernel.id(), kernel.as_raw_handle())?,"worker":root});
-    execution.write(
-        "ready.json",
-        json!({"result":"accepted","identity":identity,"alive":true,"owned":true}),
-    )?;
+    let mut ready = json!({"result":"accepted","identity":identity,"alive":true,"owned":true});
+    if request["opencodeRequest"].is_object() {
+        ready["opencodeSession"] = request["opencodeRequest"]["id"].clone();
+    }
+    execution.write("ready.json", ready)?;
     // Keep the protocol pipes open for the lifetime of the kernel. It drains
     // the ConPTY continuously, including when no controller is connected.
     let _lifetime = (input, receiver);
@@ -812,10 +836,16 @@ fn monitor_worker(
         let mut job_observation_failed = false;
         loop {
             let close = matches!(execution.close_requested(), Ok(true));
-            if exit.is_none() {
-                exit = process::exit_code(worker.as_raw_handle())?;
-            }
+            let observed = match exit {
+                Some(code) => Some(code),
+                None => process::exit_code(worker.as_raw_handle())?,
+            };
             let kernel_exited = kernel.try_wait()?.is_some();
+            // Losing ConPTY can itself terminate the worker. Only preserve an
+            // exit observed while the original kernel was still alive.
+            if !kernel_exited {
+                exit = observed;
+            }
             let natural = !close && !kernel_exited && exit.is_some() && {
                 match job.only_infrastructure(infrastructure) {
                     Ok(only_infrastructure) => {
@@ -851,7 +881,7 @@ fn monitor_worker(
                 let (worker, effect) = match (exit, close, kernel_exited) {
                     (None, _, true) => (
                         json!({"state":"unknown","exit_code":null,"signal":null,
-                        "diagnostic":"ConPTY kernel exited before the worker"}),
+                        "diagnostic":"ConPTY kernel lost before worker exit was confirmed"}),
                         "runtime-lost",
                     ),
                     (None, true, false) => (
@@ -883,6 +913,69 @@ fn monitor_worker(
             exit.map(|code| WorkerEvidence::Exited { identity, code }),
         ),
     }
+}
+
+pub(in crate::workflow) fn record_opencode_exit(
+    state: &Path,
+    row: &Value,
+    session: &str,
+    supervisor: &Value,
+    code: u32,
+) -> Result<()> {
+    // A fast child can finish before dispatch publishes create. The terminal
+    // reader always checks the recorded identity against the confirmed launch.
+    ensure!(
+        row["opencodeRequest"]["id"] == session
+            && (row["createPending"] == true
+                || row["create"]["identity"]["worker"] == *supervisor),
+        "OpenCode supervisor does not match the original execution"
+    );
+    Execution::new(state, row)?.write(
+        OPENCODE_EXIT,
+        json!({"supervisor":supervisor,"session":session,"exitCode":code}),
+    )
+}
+
+pub(in crate::workflow) enum OpenCodeStop {
+    Turn(u32),
+    SupervisorLost(u32),
+}
+
+pub(in crate::workflow) fn opencode_exit(state: &Path, row: &Value) -> Option<OpenCodeStop> {
+    if row["host"] != "opencode" {
+        return None;
+    }
+    let execution = Execution::new(state, row).ok()?;
+    let finished = execution.terminal(row).ok()??;
+    opencode_stop(row, &finished)
+}
+
+// Status and the Inbox must agree. Only an identity-checked completed run
+// establishes the end of a turn. A signalled worker can still have children
+// publishing callbacks. Older launches lack the session-bound create receipt.
+pub(in crate::workflow) fn opencode_stop(row: &Value, finished: &Value) -> Option<OpenCodeStop> {
+    if row["backend"] != "bundled"
+        || row["host"] != "opencode"
+        || row["opencodeRequest"]["questionProtocol"] != 1
+        || row["create"]["result"] != "accepted"
+        || !row["hostSession"].is_string()
+        || row["create"]["opencodeSession"] != row["hostSession"]
+        || row["opencodeRequest"]["id"] != row["hostSession"]
+        || ["dispatch", "round", "attempt"]
+            .iter()
+            .any(|&key| row["create"][key] != row[key])
+        || finished["result"] != "completed"
+        || finished["closeEffect"] != "already-exited"
+        || finished["worker"]["state"] != "exited"
+    {
+        return None;
+    }
+    let code = u32::try_from(finished["worker"]["exit_code"].as_u64()?).ok()?;
+    Some(if finished["opencodeExitConfirmed"] == true {
+        OpenCodeStop::Turn(code)
+    } else {
+        OpenCodeStop::SupervisorLost(code)
+    })
 }
 
 fn stop_kernel(job: &Job, kernel: &Child) -> Result<()> {
@@ -1011,8 +1104,11 @@ fn close_dispatch(state: &Path, id: &str, token: Option<&str>) -> Result<Value> 
     let execution = Execution::new(state, &current)?;
     let _attempt = assignment::close_lock(state, &current)?;
     {
-        let _ledger = messages::lock_for_publish(state)?;
+        let ledger = messages::lock_for_publish(state)?;
         execution.request_close()?;
+        if current["opencodeRequest"]["questionProtocol"] == 1 {
+            messages::withdraw_question(state, &current, ledger)?;
+        }
     }
     let mut status = match execution.launch_evidence(&current) {
         Err(error) => execution
