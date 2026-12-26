@@ -114,6 +114,10 @@ fn run() -> anyhow::Result<ExitCode> {
         #[cfg(windows)]
         Some("codex") => workflow::managed_codex::run(&args)?,
         #[cfg(windows)]
+        Some("--windows-codex-worker") if args.len() == 1 => {
+            workflow::managed_codex::worker(&args[0])?;
+        }
+        #[cfg(windows)]
         Some("--windows-codex-server") if args.len() == 1 => {
             workflow::managed_codex::staged_server(Path::new(&args[0]))?;
         }

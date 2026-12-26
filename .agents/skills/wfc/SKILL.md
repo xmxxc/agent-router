@@ -13,6 +13,10 @@ description: 在本项目用 WFC 将任务派给指定编程工具，核对回�
 
 ## 委派和收件
 
+Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate --help` 确认用法。支持时优先在目标项目根目录执行 `wfc codex delegate --title "WFC · 任务名" --task FILE`。任务写为 UTF-8，要求只读、直接回复结论，不让模型再调用 done。此命令自动绑定当前聊天和独立 scope，使用 Desktop 自带程序回队列。保留命令进程，核实 relay 已注册并出现子线程后结束总控回合，避免阻塞等待自己。失败时查终端诊断，当前版本尚无失败自动回报。详见[2.5 规格](../../../docs/roadmap/02-5.md)。
+
+收到只读子任务的 done 后用同一 WFC_STATE 核对 status、报告的 threadId、turnId 和原生历史。按原号 ack。只读任务的完成仅表示收到模型最终答复，需另行检查答复是否解决问题。不要向用户重复展示私有回执全文。
+
 Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加载的原聊天及 Desktop 自带 codex.exe。默认直投不可用时，在确认尚未发送的前提下可选择显式 `--queue`。详见 [验收边界](../../../docs/roadmap/01.md)。若外层 Job 阻止脱离，不要把启动失败当作已注册监听。
 
 为每项任务使用独立任务文件和报告路径。明确目标、允许操作、结束条件和汇报方式。不要把凭据写进任务。根据 [仓库用法](../../../README.md) 和当前版本帮助准备唯一 scope，在原聊天绑定可验证的 relay，核查状态后再承诺自动回报。

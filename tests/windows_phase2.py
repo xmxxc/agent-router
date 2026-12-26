@@ -6,6 +6,7 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
@@ -107,6 +108,55 @@ def event(pool, proc):
     return row["threadId"]
 
 
+def delegate(h):
+    title = "WFC · 只读检查"
+    task = h.work / "test task.md"
+    task.write_text("WORKER-MARKER", encoding="utf-8")
+    args = ("codex", "delegate", "--title", title, "--task", task)
+    missing = sp.run([h.wfc, *args], env=h.env, cwd=h.work, capture_output=True, timeout=10)
+    assert missing.returncode and b"CODEX_THREAD_ID" in missing.stderr and not h.server.requests, missing.stderr
+    aid = h.command("codex", "start", "CONTROLLER-MARKER")["threadId"]
+    with ThreadPoolExecutor(2) as pool, h.online("resume", aid, "BUSY-A") as parent:
+        assert h.server.busy.wait(15)
+        future = pool.submit(h.command, *args, CODEX_THREAD_ID=aid, PATH=os.defpath)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            status = h.command("status")
+            if status["dispatches"] and status["dispatches"][0].get("last"):
+                break
+            if future.done():
+                raise AssertionError(future.result())
+            time.sleep(0.15)
+        assert status["dispatches"][0]["last"]["state"] == "unsent"
+        assert any(w["kind"] == "relay" and w["thread"] == aid for w in status["waiters"])
+        h.server.release.set()
+        assert event(pool, parent) == aid
+        row = future.result(timeout=30)
+        assert row["threadId"] != aid and row["title"] == title
+        assert event(pool, parent) == aid
+    message, = h.messages(row["dispatch"])
+    assert message["scope"] == row["scope"] and message["state"] == "received"
+    assert message["type"] == "done" and message["messageId"] == row["messageId"]
+    report = json.loads(Path(message["report"]).read_text(encoding="utf-8"))
+    assert report["answer"] == "READY" and report["threadId"] == row["threadId"]
+    assert row["messageId"] in str(h.history(aid)[-1]["items"])
+    child = h.command("codex", "history", row["threadId"])
+    assert child["name"] == title and len(child["turns"]) == 1
+    assert "WORKER-MARKER" in str(child["turns"]) and "CONTROLLER-MARKER" not in str(child["turns"])
+    assert h.command("codex", "resume", child["id"], "FOLLOW-UP")["threadId"] == child["id"]
+    assert "WORKER-MARKER" in str(h.server.requests[-1]["input"])
+    h.confirm(row["messageId"])
+    task.write_text("WFC-FAIL-FIXTURE", encoding="utf-8")
+    failed = sp.run([h.wfc, *args], cwd=h.work, env={**h.env, "CODEX_THREAD_ID": aid},
+                    capture_output=True, timeout=40)
+    assert failed.returncode and b"turn ended with status" in failed.stderr, failed.stderr
+    status = h.command("status")
+    assert not status["waiters"] and not status["undelivered"]
+    assert len(h.history(aid)) == 3
+    assert len(list((h.root / "state/codex-reports").glob("*.json"))) == 1
+    print("PASS named Codex delegate, busy original wake, ACK, resume and no false done on failure")
+
+
 def batch(h):
     aid = h.command("codex", "start", "READY-A")["threadId"]
     with (ThreadPoolExecutor(4) as pool, h.online("start", "READY-B") as b,
@@ -205,6 +255,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--question", type=Path, metavar="OPENCODE_EXE")
     mode.add_argument("--stop", type=Path, metavar="OPENCODE_EXE")
+    mode.add_argument("--delegate", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wfc phase2 ") as tmp, ThreadingHTTPServer(
             ("127.0.0.1", 0), BusyModel) as server:
@@ -214,7 +265,9 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             harness = Harness(Path(tmp), args.wfc.resolve(strict=True), server)
-            if args.question:
+            if args.delegate:
+                delegate(harness)
+            elif args.question:
                 question(harness, args.question.resolve(strict=True))
             elif args.stop:
                 stop(harness, args.stop.resolve(strict=True))

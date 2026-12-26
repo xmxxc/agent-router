@@ -46,6 +46,7 @@ pub(super) fn queue(
     limit: Duration,
     _scope_lock: Option<&File>,
     _target_lock: &File,
+    program: Option<&Path>,
 ) -> Result<Outcome> {
     if limit.is_zero() {
         return Ok(Outcome::Failed);
@@ -60,15 +61,21 @@ pub(super) fn queue(
             return Ok(Outcome::Failed);
         }
     };
-    queue_in_state(&state, thread, text, limit)
+    queue_in_state(&state, thread, text, limit, program)
 }
 
-fn queue_in_state(state: &Path, thread: &str, text: &str, limit: Duration) -> Result<Outcome> {
+fn queue_in_state(
+    state: &Path,
+    thread: &str,
+    text: &str,
+    limit: Duration,
+    program: Option<&Path>,
+) -> Result<Outcome> {
     let started = (|| -> Result<_> {
         let mut request = serde_json::to_vec(&json!({"thread":thread,"message":text}))
             .context("encode Windows queue request")?;
         request.push(b'\n');
-        let (stdout, stderr, job, mut child) = prepare(state)?;
+        let (stdout, stderr, job, mut child) = prepare(state, program)?;
         let input = child.stdin.take().context("open Windows queue input")?;
         Ok((request, stdout, stderr, job, child, input))
     })();
@@ -181,12 +188,15 @@ fn queue_in_state(state: &Path, thread: &str, text: &str, limit: Duration) -> Re
     Ok(outcome)
 }
 
-fn prepare(state: &Path) -> Result<(File, File, Job, Child)> {
+fn prepare(state: &Path, program: Option<&Path>) -> Result<(File, File, Job, Child)> {
     let stdout = capture(state).context("open Windows queue stdout capture")?;
     let stderr = capture(state).context("open Windows queue stderr capture")?;
     // Resolve before starting the supervisor so even a short queue deadline
     // cannot turn a missing executable into an unconfirmed submission.
-    let program = codex_program().context("resolve native Codex from Windows PATH")?;
+    let program = match program {
+        Some(path) => path.to_owned(),
+        None => codex_program().context("resolve native Codex from Windows PATH")?,
+    };
     let job = Job::new().context("create Windows queue Job")?;
     let mut command = Command::new(env::current_exe().context("resolve Windows queue supervisor")?);
     controller::strip_credentials(&mut command);
@@ -371,6 +381,7 @@ mod tests {
             "f5ab5adc-3fa2-4546-a594-cd842ec1291a",
             "fixture receipt",
             Duration::from_secs(1),
+            None,
         )?;
         assert!(outcome == Outcome::Failed);
         Ok(())

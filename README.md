@@ -6,6 +6,8 @@ Rust 版 `wfc` 在同一个可执行文件中提供命令行和终端内核。�
 
 Windows 开发版支持 [WFC 托管 Codex 聊天](docs/roadmap/01-5.md)。用 `wfc codex start` 自动创建原生线程，`history` 按 ID 查历史，`resume` 在原工作目录续聊。此入口使用只读沙箱，和 Desktop 已打开的聊天分开验收。
 
+在已打开的 Windows Codex Desktop 项目中，使用 `wfc codex delegate --title "WFC · 检查测试遗漏" --task task.md` 派出一个有标题的只读子任务。命令从环境识别原聊天，自动提交成功报告并等待队列投递。让终端进程继续运行，总控结束本轮，收到回执后核对并确认。详见[单条命令派工与限制](docs/roadmap/02-5.md)。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。

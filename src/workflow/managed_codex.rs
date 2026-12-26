@@ -19,7 +19,10 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const USAGE: &str = "wfc codex start TEXT [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD";
+mod delegate;
+pub(crate) use delegate::worker;
+
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -31,13 +34,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
     if matches!(
         args.as_slice(),
         ["-h" | "--help"]
-            | ["start" | "resume" | "history", "-h" | "--help"]
+            | ["start" | "resume" | "history" | "delegate", "-h" | "--help"]
             | ["resume", _, "-h" | "--help"]
     ) {
         println!("{USAGE}");
         return Ok(());
     }
     controller::require_controller("codex")?;
+    if args.first() == Some(&"delegate") {
+        return delegate::run(&args[1..]);
+    }
     let (args, additional_turns) = match args.as_slice() {
         [rest @ .., "--wait-next"] => (rest, 1),
         [rest @ .., "--wait-turns", count] => {
@@ -47,6 +53,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             (rest, count.get())
         }
         args => (args, 0),
+    };
+    let (args, title) = match args {
+        ["start", _, "--title", title] => (&args[..2], Some(valid_title(title)?)),
+        _ => (args, None),
     };
     let (requested, prompt) = match args {
         ["start", text] => (None, Some(*text)),
@@ -62,6 +72,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
         prompt.is_none_or(|s| !s.starts_with('-')),
         "unexpected Codex option. See wfc codex --help"
     );
+    session(requested, prompt, title, additional_turns, None)
+}
+
+fn session(
+    requested: Option<Uuid>,
+    prompt: Option<&str>,
+    title: Option<&str>,
+    additional_turns: u32,
+    report: Option<&Path>,
+) -> Result<()> {
     let cwd = env::current_dir()?;
     let mut owner = requested
         .filter(|_| prompt.is_some())
@@ -94,6 +114,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
             "Codex did not confirm read-only sandbox"
         );
         eprintln!("wfc codex thread {id}");
+        if let Some(name) = title {
+            server.call(
+                "thread/name/set",
+                json!({"threadId":id.to_string(),"name":name}),
+            )?;
+        }
         let text = prompt.context("missing prompt")?;
         let started = server.call(
             "turn/start",
@@ -103,6 +129,19 @@ pub fn run(args: &[OsString]) -> Result<()> {
             .as_str()
             .context("missing Codex turn id")?;
         server.completed(id, Some(first))?;
+        if let Some(report) = report {
+            let read = server.call(
+                "thread/read",
+                json!({"threadId":id.to_string(),"includeTurns":true}),
+            )?;
+            verify(&read["thread"], &cwd, Some(id))?;
+            delegate::save_report(
+                report,
+                &read["thread"],
+                first,
+                title.context("missing task title")?,
+            )?;
+        }
         for _ in 0..additional_turns {
             server.completed(id, None)?;
         }
@@ -113,6 +152,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let shutdown = server.shutdown();
     drop(owner);
     result.and(shutdown)
+}
+
+fn valid_title(title: &str) -> Result<&str> {
+    let title = title.trim();
+    ensure!(
+        !title.is_empty() && !title.starts_with('-') && !title.contains(char::is_control),
+        "invalid Codex title"
+    );
+    Ok(title)
 }
 
 fn lock_thread(id: Uuid) -> Result<File> {
@@ -169,16 +217,21 @@ pub fn staged_server(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+fn executable() -> Result<PathBuf> {
+    let exe = PathBuf::from(
+        env::var_os("CODEX_APP_RUNTIME_CLI_PATH")
+            .context("set CODEX_APP_RUNTIME_CLI_PATH to the absolute path of codex.exe")?,
+    );
+    ensure!(
+        exe.is_absolute() && exe.is_file(),
+        "expected an absolute Codex executable path"
+    );
+    Ok(exe)
+}
+
 impl Server {
     fn start() -> Result<Self> {
-        let exe = PathBuf::from(
-            env::var_os("CODEX_APP_RUNTIME_CLI_PATH")
-                .context("set CODEX_APP_RUNTIME_CLI_PATH to the absolute path of codex.exe")?,
-        );
-        ensure!(
-            exe.is_absolute() && exe.is_file(),
-            "expected an absolute Codex executable path"
-        );
+        let exe = executable()?;
         let job = Job::new()?;
         let mut command = Command::new(env::current_exe()?);
         controller::strip_credentials(&mut command);
@@ -186,6 +239,14 @@ impl Server {
             .arg("--windows-codex-server")
             .arg(exe)
             .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_MCP_PARENT_BINDING")
+            .env_remove("CODEX_MCP_PARENT_PID")
+            .env_remove("CODEX_TOOL_CALL_ID")
+            .env_remove("WFC_DISPATCH")
+            .env_remove("WFC_ATTEMPT")
+            .env_remove("WFC_REPORT")
+            .env_remove("WFC_TASK")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

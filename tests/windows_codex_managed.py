@@ -74,7 +74,7 @@ trust_level="trusted"
     before = config.read_bytes()
 
     # Asking for usage must work without a configured executable or a model.
-    for action in ("start", "resume", "history"):
+    for action in ("start", "resume", "history", "delegate"):
         for flag in ("--help", "-h"):
             help_result = sp.run([wfc, "codex", action, flag], cwd=tree,
                                  env={**env, "CODEX_APP_RUNTIME_CLI_PATH": ""},
@@ -152,7 +152,14 @@ trust_level="trusted"
             assert any(item["type"] == "agentMessage" and item["text"] == "READY" for item in turn["items"])
     assert [r["model"] for r in server.requests] == ["gpt-5.4-mini"] * 4
     assert "READY-A" in str(server.requests[-1]["input"]) and "READY-B" not in str(server.requests[-1]["input"])
-    run("start", "UNRELATED", cwd=unrelated)
+    title = "WFC · 检查只读任务"
+    named, = run("start", "UNRELATED", "--title", title, cwd=unrelated)
+    saved, = run("history", named["threadId"], cwd=unrelated)
+    assert saved["name"] == title and "UNRELATED" in str(saved["turns"])
+    run("start", "--wait-next", rejected=b"wfc codex start")
+    run("start", "--version", rejected=b"unexpected Codex option")
+    run("start", "--help", "--title", title, rejected=b"unexpected Codex option")
+    run("start", "bad title", "--title", "  ", rejected=b"invalid Codex title")
     assert server.requests[-1]["model"] == "gpt-5.4"
     failed = sp.run([wfc, "codex", "start", "WFC-FAIL-FIXTURE"], cwd=tree, env=env,
                     timeout=45, capture_output=True)

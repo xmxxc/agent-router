@@ -55,6 +55,12 @@ pub struct Relay<'a> {
     owner_token: Option<&'a str>,
 }
 
+#[cfg(windows)]
+pub(crate) struct CodexTask<'a> {
+    pub executable: &'a Path,
+    pub launch: Box<dyn FnOnce() -> Result<String> + 'a>,
+}
+
 #[cfg(target_os = "linux")]
 enum Target<'a, Thread> {
     Codex(Thread),
@@ -172,10 +178,22 @@ impl<'a> Relay<'a> {
         self.run_inner(
             #[cfg(windows)]
             false,
+            #[cfg(windows)]
+            None,
         )
     }
 
-    fn run_inner(self, #[cfg(windows)] detached: bool) -> Result<()> {
+    #[cfg(windows)]
+    pub(crate) fn run_task(scope: &str, task: CodexTask<'_>) -> Result<()> {
+        let args = ["--codex", "--queue", "--scope", scope, "--for", "1800"].map(OsString::from);
+        Relay::parse(&args)?.run_inner(false, Some(task))
+    }
+
+    fn run_inner(
+        self,
+        #[cfg(windows)] detached: bool,
+        #[cfg(windows)] task: Option<CodexTask<'_>>,
+    ) -> Result<()> {
         let state = writable_state_dir()?;
         let token = controller::token(self.owner_token);
         let preflight = || {
@@ -277,6 +295,19 @@ impl<'a> Relay<'a> {
             },
         };
         channel.validate()?;
+        // A one-shot task starts only after its original thread and return
+        // channel have been validated and registered. Its turn has its own timeout.
+        #[cfg(windows)]
+        let program = task.as_ref().map(|task| task.executable);
+        #[cfg(windows)]
+        let until = if let Some(task) = task {
+            let dispatch = (task.launch)()?;
+            assignments = scope_assignments(&state, self.scope, None, || false)?
+                .context("cannot refresh task authorization")?;
+            Some(dispatch)
+        } else {
+            None
+        };
         let start = Instant::now();
         let remaining = || {
             self.lifetime
@@ -322,6 +353,14 @@ impl<'a> Relay<'a> {
         let mut queue_activity = codex::QueueActivity::default();
         while !remaining().is_zero() {
             preflight()?;
+            #[cfg(windows)]
+            if let Some(dispatch) = &until {
+                if super::history(&state, dispatch)?.iter().any(|row| {
+                    row["type"] == "done" && row["delivered"] == true
+                }) {
+                    return Ok(());
+                }
+            }
             let was_first = std::mem::replace(&mut first, false);
             if !was_first {
                 #[cfg(target_os = "linux")]
@@ -490,6 +529,8 @@ impl<'a> Relay<'a> {
                             limit,
                             scope_lock,
                             target_lock.as_ref().expect("Codex claim holds target lock"),
+                            #[cfg(windows)]
+                            program,
                         )?
                     }
                     Target::Codex(_) => {
@@ -558,6 +599,11 @@ impl<'a> Relay<'a> {
             drop(order);
             std::thread::sleep(remaining().min(Duration::from_millis(500)));
         }
+        #[cfg(windows)]
+        ensure!(
+            until.is_none(),
+            "Codex delivery timed out, check status before retrying"
+        );
         Ok(())
     }
 }
@@ -577,7 +623,7 @@ pub(crate) fn run_detached(args: &[OsString]) -> Result<()> {
     controller::require_controller("relay")?;
     let relay = Relay::parse(args)?;
     ensure!(!relay.detach, "detached relay cannot detach again");
-    relay.run_inner(true)
+    relay.run_inner(true, None)
 }
 
 #[cfg(windows)]
