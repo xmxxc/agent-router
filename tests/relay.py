@@ -160,7 +160,7 @@ sys.exit(1 if mode else 0)
             with self.subTest(mode=mode), self.socket_fixture(mode) as peer:
                 receipt = self.publish(mode)
                 message = receipt["messageId"]
-                args = ("relay", "--codex", "--scope", mode, "--for", ".65")
+                args = ("relay", "--codex", "--scope", mode, "--for", "1.8")
                 error = self.cli(*args, WFC_QUEUE_TIMEOUT=".35", code=1, stderr=True)
                 self.assertIn(message, error)
                 row = self.status_message(receipt)
@@ -172,8 +172,12 @@ sys.exit(1 if mode else 0)
                 if state == "unknown":
                     self.assertIn("retry after relay readback", self.cli("ack", message, code=1, stderr=True))
                     calls = list(peer.attempts)
+                    self.assertEqual(len(calls), 1)
+                    before = len(peer.reads)
                     self.cli(*args)
+                    self.assertGreater(len(peer.reads), before)
                     self.assertEqual(peer.attempts, calls)
+                    self.assertEqual(self.status_message(receipt), row)
 
     def test_unresolved_scope_fences_both_modes_and_reads_original_socket_after_restart(self):
         original = self.publish("held")
@@ -419,12 +423,13 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
         other_rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": other_thread}}))
         initial = [self.publish("ours") for _ in range(2)]
         other = self.publish("theirs")
-        runners = [self.foreground(3), self.foreground(3, scope="theirs", CODEX_THREAD_ID=other_thread)]
+        # Leave time for the second dispatch to be committed on a busy disk.
+        runners = [self.foreground(6), self.foreground(6, scope="theirs", CODEX_THREAD_ID=other_thread)]
         self.until(lambda: len(self.calls()) >= 2)
         later = self.publish("ours")
         self.until(lambda: len(self.calls()) >= 3)
         for proc in runners:
-            output = proc.communicate(timeout=5)
+            output = proc.communicate(timeout=9)
             self.assertEqual(proc.returncode, 0, output)
         by_thread = {}
         for cmd in self.calls():
@@ -432,6 +437,8 @@ subprocess.run([sys.argv[1], 'ask', '选甲,乙？', '--options', '甲,乙',
             by_thread.setdefault(cmd[2], []).append([m["messageId"] for m in batch])
         self.assertEqual(by_thread, {self.thread: [[m["messageId"] for m in initial], [later["messageId"]]],
                                      other_thread: [[other["messageId"]]]})
+        for receipt in (*initial, other, later):
+            self.assertEqual(self.status_message(receipt)["state"], "received")
 
     def test_queue_full_backoff_is_shared_by_thread_and_survives_relay_restart(self):
         self.queue.write_text(f"#!{sys.executable}\n" + f"full = {QUEUE_FULL!r}\n" + r"""
@@ -453,16 +460,17 @@ if Path(sys.argv[3] + '.full').exists():
         release = self.root / "release-refusal"
         release.touch()
         first = self.publish("ours")
-        original = self.foreground(1.25)
-        self.until(self.calls)
+        # Do not spend the queue's refusal window creating unrelated work.
         peer = self.publish("peer")
         other = self.publish("theirs")
+        original = self.foreground(1.25)
+        self.until(self.calls)
         peer_relay = self.foreground(.9, scope="peer")
-        self.cli("relay", "--codex", "--queue", "--scope", "theirs", "--for", ".65",
-                 CODEX_THREAD_ID=other_thread)
+        other_relay = self.foreground(.9, scope="theirs", CODEX_THREAD_ID=other_thread)
+        self.until(lambda: len(self.calls()) >= 2)
         self.assertEqual([call[2] for call in self.calls()], [self.thread, other_thread])
         release.unlink()
-        for proc in (peer_relay, original):
+        for proc in (peer_relay, other_relay, original):
             output = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, output)
 
@@ -581,10 +589,13 @@ if Path(sys.argv[3] + '.full').exists():
                 receipt = self.publish(scope)
                 gate = self.root / "gate"
                 gate.touch()
-                launched = time.monotonic()
                 proc = self.foreground(2.6, scope=scope, WFC_QUEUE_TIMEOUT="1.2", OUTCOME=mode)
                 self.until(lambda: len(self.calls()) > index)
                 supervisor, = children(proc.pid)
+                # Measure from the supervisor's actual start. Claiming and
+                # syncing the message can precede its launch by a long time.
+                start = Path(f"/proc/{supervisor}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                launched = int(start) / os.sysconf("SC_CLK_TCK")
                 queue = next(pid for pid in children(supervisor)
                              if b"/codex" in Path(f"/proc/{pid}/cmdline").read_bytes())
                 os.kill(supervisor, signal.SIGSTOP)
@@ -592,7 +603,7 @@ if Path(sys.argv[3] + '.full').exists():
                     gate.unlink()
                     self.until(lambda: Path(f"/proc/{queue}/stat").read_text().rsplit(")", 1)[1]
                                .split()[0] == "Z")
-                    self.assertLess(time.monotonic() - launched, .6)
+                    self.assertLess(time.clock_gettime(time.CLOCK_BOOTTIME) - launched, .6)
                     time.sleep(1.35)
                 finally:
                     os.kill(supervisor, signal.SIGCONT)

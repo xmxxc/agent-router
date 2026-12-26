@@ -189,7 +189,9 @@ class OpenCodeRelay(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.mode = mode
                 receipt = self.publish("ours")
-                log = self.send(WFC_QUEUE_TIMEOUT=".25")
+                # The relay lifetime includes lock contention. The HTTP
+                # operation itself must still time out in a quarter second.
+                log = self.send("1.8", WFC_QUEUE_TIMEOUT=".25")
                 self.assertIn("uncertain", log)
                 if mode == "timeout":
                     self.assertIn("curl code 28", log)
