@@ -15,6 +15,10 @@ description: 用户要求用 WFC 派工、让 Codex 或 OpenCode 子任务用指
 - “让 Codex 只读检查并叫醒我”在 Windows Desktop 确认原聊天已加载、CODEX_THREAD_ID 和 CODEX_APP_RUNTIME_CLI_PATH 可用，走 delegate。明确允许写代码时，核对当前 Git 工作树与授权范围，见下方可写派工。普通 `dispatch --host codex` 使用 workspace-write。
 - “派给 OpenCode”先看 dispatch 是否列出 opencode，按 [Windows 说明](../../../README.md) 核对原生 2.x 配置。R5 Windows 仅支持 bundled Codex。Linux 本地按当前帮助检查 dispatch 和 relay，不能套用 Windows delegate。macOS 尚未验证。
 
+## Linux 本地 Codex
+
+先检查 Linux 版 `wfc dispatch --help`。明确允许工作区写入后，在原总控用 `wfc dispatch --host codex --task FILE --cwd DIR --report REPORT --scope SCOPE --model MODEL --effort high`，替换路径、作用域和模型。省略两个选项时由宿主决定。这个入口要求 workspace-write，不能用于要求只读的任务。先核对当前用户的 systemd 服务或已委派的 cgroup v2，以及原聊天的 relay 投递方式。缺少进程隔离条件时报告具体缺口，不提权。参数转发成功不能证明服务端接受该型号。离线复验见 [Linux 检查](../../../docs/roadmap/03.md#linux-本地复验)。
+
 ## 可写派工和权限
 
 只有用户已授权修改这个工作区且 delegate 帮助支持时，才在目标 Git 工作树根目录加 `--workspace-write`。例如 `wfc codex delegate --title "WFC · 修复回归" --task task.md --workspace-write --max-questions 2`。优先独立工作树。任务文件写明范围、验证和结束条件，不能把提示词当作文件级权限。核对 codexTask.requestedSandbox、sandbox 和停止原因，收到 done 后检查实际 diff 和测试。手动 resume 仍只读。

@@ -39,12 +39,18 @@ CONTINUES = ("continue", "continue-draft", "continue-redraw", "continue-replaced
 LATE_REDRAWS = ("continue-redraw", "continue-replaced-after-read")
 DRAFT_RECOVERY_CASES = ("resume-recovery", "resume-response-item")
 RECOVERY_CASES = (*DRAFT_RECOVERY_CASES, "resume-unknown")
+MODEL_CASES = {
+    "model-explicit": (("--model", "wfc-test-model", "--effort", "high"),
+                       [("-m", "wfc-test-model"), ("-c", "model_reasoning_effort=high")]),
+    "model-default": ((), []),
+}
 RESUMED_RESPONSE = "Resumed turn advanced after paste. All checks passed."
 SHARED_RESPONSE_LINE = "These verification steps are identical across projects."
 RESPONSE_END = "The original task artifact is ready."
 CASES = ("continue", "nudge", "continue-draft", "draft", *REPLIES, *OLD_ENTRIES,
          "word-wrap", "space-wrap", *REPLACEMENTS, "literal-arrow", "clipped", "restore-reflow",
-         *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width", *RECOVERY_CASES)
+         *LATE_REDRAWS, "restore-owner-lost", *PREFLIGHT_ERRORS, "unicode-near-width", *RECOVERY_CASES,
+         *MODEL_CASES)
 
 
 def reminder(case):
@@ -183,6 +189,9 @@ def worker(case, argv):
             updated.replace(owners)
             record("lease-expired", b"expired")
 
+    if case in MODEL_CASES:
+        # Capture the worker's actual options, excluding the private task prompt.
+        record("options.json", json.dumps(argv[:-1]).encode())
     painted = None
     while time.monotonic() < deadline and not Path("start").exists():
         size = os.get_terminal_size(0)
@@ -328,8 +337,9 @@ def exercise(binary, root, case, baseline=False):
 
     owner = cli("acquire", "--scope", scope, "--owner", "fixture", "--lease", "180")
     env["WFC_CONTROLLER_TOKEN"] = owner["token"]
+    options = MODEL_CASES[case][0] if case in MODEL_CASES else ()
     launch = cli("dispatch", "--host", "codex", "--scope", scope, "--cwd", root, "--task", task,
-                 "--report", report, "--launch-config", config)
+                 "--report", report, "--launch-config", config, *options)
     dispatch, attempt = launch["dispatch"], launch["attempt"]
     ticket = launch["create"]["ticket"]
     took_over = False
@@ -353,6 +363,22 @@ def exercise(binary, root, case, baseline=False):
         return terminal("read")
 
     try:
+        if case in MODEL_CASES:
+            capture = root / "options.json"
+            wait_for(capture.is_file)
+            argv = json.loads(capture.read_text())
+            selected = []
+            for arg, following in zip(argv, argv[1:] + [""]):
+                if arg in ("-m", "--model"):
+                    selected.append((arg, following))
+                elif arg in ("-c", "--config"):
+                    if following.partition("=")[0].strip() in ("model", "model_reasoning_effort"):
+                        selected.append((arg, following))
+                elif arg.startswith(("-m", "--model=")) or re.match(
+                        r"(?:-c=?|--config=)\s*model(?:_reasoning_effort)?\s*=", arg):
+                    selected.append((arg, ""))
+            assert selected == MODEL_CASES[case][1], selected
+            return
         source_group = Path(launch["create"]["identity"]["containment"]["path"])
         if case in RECOVERY_CASES:
             (root / "stop-source").touch()
@@ -379,7 +405,6 @@ def exercise(binary, root, case, baseline=False):
         (root / "start").touch()
         if case in RECOVERY_CASES:
             exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, baseline)
-            print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
             return
         if case in (*CONTINUES, *REPLIES):
             callback_file = root / "callback.json"
@@ -481,7 +506,6 @@ def exercise(binary, root, case, baseline=False):
         close = cli("close", dispatch)
         assert close["result"] == "completed" and close["cleanup"] == "confirmed", close
         assert not Path(launch["create"]["identity"]["containment"]["path"]).exists()
-    print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
 
 
 def exercise_recovery(cli, root, case, dispatch, attempt, ticket, read, status, baseline):
@@ -626,7 +650,6 @@ def exercise_viewport_guard(binary, root):
             kernel.kill()
             kernel.wait()
             raise
-    print("BUNDLED_COMPOSER_PASS viewport-guard", flush=True)
 
 
 if __name__ == "__main__":
@@ -641,6 +664,8 @@ if __name__ == "__main__":
                 if case == "viewport-guard":
                     exercise_viewport_guard(binary, Path(directory).resolve())
                 elif case == "resume-recovery-base":
-                    exercise(binary, Path(directory).resolve(), "resume-recovery", baseline=True)
+                    case = "resume-recovery"
+                    exercise(binary, Path(directory).resolve(), case, baseline=True)
                 else:
                     exercise(binary, Path(directory).resolve(), case)
+            print(f"BUNDLED_COMPOSER_PASS {case}", flush=True)
