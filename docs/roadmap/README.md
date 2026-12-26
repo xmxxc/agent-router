@@ -1,6 +1,6 @@
 # WFC 开发路线
 
-从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。Windows [单机现场验收](01.md)与[第二阶段回归](02.md)已通过。当前优先打磨 [Codex 原生派工](02-5.md)。开发分支、main 和安装包分别核对。
+从 [#100](https://github.com/xmxxc/agent-router/issues/100) 接手。Windows [单机现场验收](01.md)、[第二阶段回归](02.md)和 [Codex 原生派工与双向问答](02-5.md)已通过。下一步按 [#107](https://github.com/xmxxc/agent-router/issues/107) 从干净检出验证项目技能。开发分支、main 和安装包分别核对。
 
 | 阶段 | 可观察的结果 | 工单 |
 |---|---|---|
