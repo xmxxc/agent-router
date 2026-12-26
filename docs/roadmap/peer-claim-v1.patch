@@ -1,0 +1,22 @@
+diff --git a/crates/peer/src/linux/host.rs b/crates/peer/src/linux/host.rs
+index 5cc1ecf..9f91ca6 100644
+--- a/crates/peer/src/linux/host.rs
++++ b/crates/peer/src/linux/host.rs
+@@ -391,2 +391,8 @@ pub(super) fn collect(db: &Connection, name: &str, event: &str) -> Result<Value>
+         }
++        // The nonblocking wait can miss a busy ledger or a newly arrived
++        // message. Only forward a confirmed local receipt. A later collect
++        // can claim an unsent message without creating a second dispatch.
++        if msg["state"] != "received" || msg["withdrawn"] == true {
++            continue;
++        }
+         let action = match msg["type"].as_str() {
+diff --git a/vendor/INPUTS.sha256 b/vendor/INPUTS.sha256
+index 9d8b1a5..548fd68 100644
+--- a/vendor/INPUTS.sha256
++++ b/vendor/INPUTS.sha256
+@@ -34,3 +34,3 @@ b8296e3bd1894b324840936182990e02841232579ed059162871355b7461b98d  crates/peer/sr
+ 34effbfbfa76215b9526cc4b07b0191db8f352c43c5e08d40f87c32921510e79  crates/peer/src/linux/chat.rs
+-2afaa6589f4d1a371007a46db3fa124d69336cc149c9cb55e41d6166ce606d63  crates/peer/src/linux/host.rs
++d67465ef731f2104c0a73966b1d817c3f302a367f16e2fc41543e5243285f219  crates/peer/src/linux/host.rs
+ 25d4b69fbe5d5cba52e651ed298f140370fde77c2cf7aabf76458567adb52792  crates/peer/src/linux/link.rs
