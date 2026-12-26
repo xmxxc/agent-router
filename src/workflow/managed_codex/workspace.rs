@@ -4,6 +4,88 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 
+/// Pin the Git-visible work at a question, including edits in already-dirty
+/// files. Never save file contents in the dispatch or stage anything in Git.
+pub(super) fn stamp(cwd: &Path) -> Option<String> {
+    use crate::workflow::git_snapshot::git_output;
+    use sha2::{Digest, Sha256};
+    use std::io::{self, Read};
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    const STATUS_LIMIT: u64 = 4 * 1024 * 1024;
+    let mut remaining = 64 * 1024 * 1024u64;
+    let mut state = Sha256::new();
+    let status = git_output(
+        cwd,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .ok()?;
+    let mut records = Vec::new();
+    status
+        .take(STATUS_LIMIT + 1)
+        .read_to_end(&mut records)
+        .ok()?;
+    if records.len() as u64 > STATUS_LIMIT || !records.starts_with(b"# branch.oid ") {
+        return None;
+    }
+    state.update(&records);
+    for entry in records.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        // Porcelain v2 includes the branch, HEAD, index object IDs and
+        // path states, but not the bytes of modified or untracked files.
+        let entry = std::str::from_utf8(entry).ok()?;
+        let name = if entry.starts_with("# ") {
+            continue;
+        } else if let Some(path) = entry.strip_prefix("? ") {
+            path
+        } else if entry.starts_with("1 ") {
+            let fields: Vec<_> = entry.splitn(9, ' ').collect();
+            if fields.len() != 9 || fields[2] != "N..." {
+                return None;
+            }
+            if fields[5] == "000000" {
+                continue; // Deleted on disk.
+            }
+            fields[8]
+        } else {
+            return None; // Conflicts and unfamiliar records need a human.
+        };
+        let mut path = cwd.to_owned();
+        for component in Path::new(name).components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            path.push(part);
+            if path.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        let file = fs::File::open(path).ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file() || info.len() > remaining {
+            return None;
+        }
+        state.update(info.len().to_le_bytes());
+        let bytes = io::copy(&mut file.take(info.len() + 1), &mut state).ok()?;
+        if bytes != info.len() {
+            return None;
+        }
+        remaining -= bytes;
+    }
+    Some(format!("{:x}", state.finalize()))
+}
+
 fn metadata_text(path: &Path) -> Option<String> {
     let info = path.symlink_metadata().ok()?;
     if !info.is_file() || info.len() > 4096 {

@@ -10,7 +10,10 @@ pub mod relay;
 #[cfg(any(target_os = "linux", windows))]
 mod reply;
 #[cfg(windows)]
-pub(super) use reply::windows::{accept_codex_answer, begin_codex_answer, codex_answer, next_turn, withdraw_question};
+pub(super) use reply::windows::{
+    accept_codex_answer, begin_codex_answer, codex_answer, next_turn, parked_questions,
+    withdraw_question,
+};
 #[cfg(target_os = "linux")]
 mod runtime_fault;
 #[cfg(windows)]
@@ -224,6 +227,47 @@ pub(super) fn message_boundary(dir: &Path, dispatch: &str) -> MessageBoundary {
         Ok(Some(row)) => MessageBoundary::for_record(&row, row["createPending"] != true),
         Ok(None) => MessageBoundary::Open,
         Err(_) => MessageBoundary::Unverified,
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct CodexController {
+    thread: String,
+    home: Option<PathBuf>,
+    cancelled: bool,
+}
+
+#[cfg(windows)]
+impl CodexController {
+    pub(super) fn from_row(row: &Value) -> Option<Self> {
+        let task = row.get("codexTask")?;
+        let parked = task["parkQuestions"] == true;
+        Some(Self {
+            thread: task["controller"].as_str().unwrap_or_default().to_owned(),
+            // A missing pin must never match a validated absolute home.
+            home: parked.then(|| task["codexHome"].as_str().unwrap_or_default().into()),
+            // Cancellation may outlive the command withdrawing the question.
+            cancelled: parked
+                && (row["worker"]["state"] == "cancelled"
+                    || (row["worker"]["state"] == "waiting" && task["cancelRequested"] == true)),
+        })
+    }
+
+    fn current(parked: bool) -> Result<(String, Option<PathBuf>)> {
+        let thread = Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?.to_string();
+        let home = parked
+            .then(|| relay::codex_home()?.canonicalize())
+            .transpose()?;
+        Ok((thread, home))
+    }
+
+    fn matches(&self, thread: &str, home: Option<&Path>) -> bool {
+        self.thread == thread && (self.home.is_none() || self.home.as_deref() == home)
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        Self::current(self.home.is_some())
+            .is_ok_and(|(thread, home)| self.matches(&thread, home.as_deref()))
     }
 }
 
@@ -573,6 +617,56 @@ impl Question {
 }
 
 impl Message {
+    // Internal ledger metadata only. Without its assignment, a parked receipt
+    // must not fall back to the rules for historical orphan messages.
+    #[cfg(windows)]
+    fn mark_parked(&mut self, row: &Value) {
+        if row["codexTask"]["parkQuestions"] == true {
+            self.additional_fields
+                .insert("parkQuestions".into(), json!(true));
+        }
+    }
+
+    #[cfg(windows)]
+    fn requires_parked_controller(&self) -> bool {
+        self.additional_fields.get("parkQuestions") == Some(&Value::Bool(true))
+    }
+
+    fn controller_boundary(&self, dir: &Path) -> Result<MessageBoundary> {
+        #[cfg(windows)]
+        {
+            let rows = valid_id(&self.worker.dispatch)
+                .then(|| generations::Generations::read(dir, &self.worker.dispatch));
+            let controller = rows
+                .as_ref()
+                .and_then(|rows| rows.assigned())
+                .and_then(CodexController::from_row)
+                .filter(|c| c.home.is_some());
+            if let Some(c) = controller {
+                ensure!(
+                    !c.cancelled && c.is_current(),
+                    "parked receipts require the original controller and Codex home"
+                );
+            } else {
+                ensure!(
+                    !self.requires_parked_controller(),
+                    "missing parked Codex assignment"
+                );
+            }
+            Ok(rows.map(|rows| rows.message_boundary()).unwrap_or_default())
+        }
+        #[cfg(not(windows))]
+        Ok(message_boundary(dir, &self.worker.dispatch))
+    }
+
+    fn require_controller_access(&self, state: &Path) -> Result<()> {
+        let boundary = self.controller_boundary(&state.join("dispatches"))?;
+        if let Some(reason) = self.worker.refusal(&boundary) {
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
+    }
+
     fn new(id: u64, worker: Identity, request_key: Option<String>) -> Self {
         Self {
             id,
@@ -1282,9 +1376,15 @@ impl Inbox {
                 && dispatch.is_none_or(|id| id == m.worker.dispatch)
                 && scope.is_none_or(|scope| scope == m.worker.scope())
         }) {
-            let boundary = boundaries
-                .entry(m.worker.dispatch.clone())
-                .or_insert_with(|| message_boundary(&dir, &m.worker.dispatch));
+            // A controller mismatch skips only this dispatch, including for
+            // global polls that also contain ordinary unbound messages.
+            let key = m.worker.dispatch.clone();
+            #[cfg(windows)]
+            let key = (key, m.requires_parked_controller());
+            let boundary = boundaries.entry(key).or_insert_with(|| {
+                m.controller_boundary(&dir)
+                    .unwrap_or(MessageBoundary::Unverified)
+            });
             if m.worker.refusal(boundary).is_none() {
                 m.claim(state)?;
                 batch.push(m.view());
@@ -2199,6 +2299,8 @@ impl<'a> Done<'a> {
             ("head".into(), json!(snapshot.head)),
             ("dirty".into(), json!(snapshot.dirty)),
         ]);
+        #[cfg(windows)]
+        message.mark_parked(&row);
         #[cfg(target_os = "linux")]
         if let Some(snapshot) = report_snapshot {
             super::workstation::on_row(&row)?.context("missing workstation")?.check_live_owner(&state)?;
@@ -2415,6 +2517,8 @@ impl<'a> Ask<'a> {
             grant.check_live_owner(&state)?;
         }
         message.question_payload = Some(payload);
+        #[cfg(windows)]
+        message.mark_parked(&current);
         message.record_continued_input_callback(proof);
         let mut receipt = inbox.publish(message).context("publish question")?;
         receipt["next"] = json!("End your turn now; the answer arrives as your next message.");

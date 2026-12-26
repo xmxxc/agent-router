@@ -31,6 +31,8 @@ pub struct Options<'a> {
     pub label: Option<&'a str>,
     pub git: bool,
     pub network: bool,
+    #[cfg(windows)]
+    pub attach_task: bool,
 }
 
 pub struct Launch {
@@ -225,6 +227,11 @@ pub(super) const FIRST_BRIEF: &str = "You are a worker dispatched by the control
 
 pub(super) fn worker_brief(record: &Value, opening: &str) -> Result<String> {
     let task = record["task"].as_str().context("missing task")?;
+    let instruction = if cfg!(windows) && record["attachTask"] == true {
+        "Read and do the task in the attached file. If its contents are unavailable, report that blocker without claiming to have read the task.".to_owned()
+    } else {
+        format!("Read and do the task in {task}.")
+    };
     let report = record["report"].as_str().context("missing report")?;
     let dispatch = record["dispatch"].as_str().context("missing dispatch")?;
     let decision = if cfg!(windows) && record["backend"] == "bundled" && record["host"] == "opencode" {
@@ -239,7 +246,7 @@ pub(super) fn worker_brief(record: &Value, opening: &str) -> Result<String> {
     #[cfg(not(windows))]
     let completion = "Run \"$WFC_BIN\" done --report \"$WFC_REPORT\" --attempt \"$WFC_ATTEMPT\".";
     Ok(format!(
-        "{opening} (dispatch {dispatch}). Read and do the task in {task}. Stop any server or background process you started before reporting. Write the report to {report}. {completion} {decision}"
+        "{opening} (dispatch {dispatch}). {instruction} Stop any server or background process you started before reporting. Write the report to {report}. {completion} {decision}"
     ))
 }
 

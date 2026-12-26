@@ -22,6 +22,8 @@ wfc codex delegate --title "WFC · 修复回归" --task task.md --workspace-writ
 
 任务文件写清允许改动的文件和验收条件。文件清单是给模型的指示，写入权限以工作区为单位。WFC 只接受已有的主仓库信任，启动与续轮都会核对。不会代替用户通过审批。选项、限制及验收见[第三阶段](docs/roadmap/03.md)。仅需问一次时仍可用 `--questions`，两个问答选项不能同时使用。
 
+如果要等明天再回答，派工时加 `--park-questions`。子任务提问并投递成功后，命令返回 `parked: true`，可以关掉终端。稍后回到原总控，用 `wfc codex pending` 找到问题，在原目录执行 `wfc reply 数字问题号 "答复"`。回复命令会运行到下次提问或结束。由总控发起回复时，保留进程并结束当前回合，以便接收下一次回报。默认只读、可问一次，可另加 `--max-questions 2`。操作示例和中断时的处理见[晚点回答](docs/roadmap/03.md#晚点回答)。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。
@@ -82,6 +84,8 @@ if ($LASTEXITCODE -ne 0) { throw "请检查派工错误及已有记录" }
 $row = (wfc status --dispatch $job.dispatch | ConvertFrom-Json).dispatches[0]
 $row | Select-Object dispatch,cwd,hostSession,worker
 ```
+
+默认只给出任务路径，OpenCode 需要能读取该文件。如果任务是可以分享的 UTF-8 Markdown，想直接提供正文，先检查 `wfc --help` 的 dispatch 行，再给上面的派工命令加 `--attach-task`。Windows 开发版会让 OpenCode 2.0.12 在第一轮用 `--file` 发送这份文件。**正文会交给所选模型并保留在原生聊天中**，请先去掉密钥和私人信息。回复和接手续聊不会再次附加。写报告、执行 `ask` 和 `done` 仍需原有权限。详见[附件实测和限制](docs/roadmap/03.md#把任务正文交给-opencode)。
 
 WFC 从 PATH 查找原生 opencode.exe 或 npm 的 @opencode/cli。也可用 `--launch-config` 为 hosts.opencode.command 指定绝对 exe 路径。使用 `--model provider/model#variant` 选择模型和推理档位。每次 dispatch 新建独立会话。检查 Worker 已结束且无其他写入者后，回到原机器、同一项目目录和同一 OpenCode 配置下执行以下命令。
 

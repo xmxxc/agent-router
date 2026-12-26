@@ -1,7 +1,8 @@
 //! A Windows OpenCode worker runs one CLI turn at a time inside the same Job.
 //! The question and its durable reply claim are the mailbox between turns.
 use super::*;
-use crate::workflow::messages::{Identity, PublishLock};
+use crate::workflow::messages::{generations::Generations, CodexController, Identity, PublishLock};
+use serde::Deserialize;
 use std::{env, io, process::Child};
 
 fn pending_for<'a>(inbox: &'a Inbox, question: &Message) -> Option<&'a Message> {
@@ -71,6 +72,14 @@ impl Inbox {
         }
         Ok(true)
     }
+
+    pub(in crate::workflow) fn withdraw_question(&mut self, row: &Value) -> Result<()> {
+        let worker: Identity = serde_json::from_value(row.clone())?;
+        if self.stage_withdrawal(&worker, "closed before starting the answer")? {
+            self.save()?;
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::workflow) fn withdraw_question(
@@ -78,12 +87,7 @@ pub(in crate::workflow) fn withdraw_question(
     row: &Value,
     lock: PublishLock,
 ) -> Result<()> {
-    let mut inbox = Inbox::read_locked(state, lock)?;
-    let worker: Identity = serde_json::from_value(row.clone())?;
-    if inbox.stage_withdrawal(&worker, "closed before starting the answer")? {
-        inbox.save()?;
-    }
-    Ok(())
+    Inbox::read_locked(state, lock)?.withdraw_question(row)
 }
 
 fn binding(state: &Path, worker: &Identity, row: &Value) -> Result<Value> {
@@ -95,9 +99,8 @@ fn binding(state: &Path, worker: &Identity, row: &Value) -> Result<Value> {
         "controller lease expired"
     );
     if let Some(task) = row.get("codexTask") {
-        let origin = uuid::Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
         ensure!(
-            task["controller"] == origin.to_string(),
+            CodexController::from_row(row).is_some_and(|controller| controller.is_current()),
             "reply from the original controller only"
         );
         ensure!(
@@ -129,17 +132,116 @@ fn binding(state: &Path, worker: &Identity, row: &Value) -> Result<Value> {
     )
 }
 
+fn current_park(row: &Value, question: &Message) -> bool {
+    let task = &row["codexTask"];
+    task["parkQuestions"] == true
+        && row["worker"]["state"] == "waiting"
+        && task["parked"]["messageId"] == question.message_id
+        && task["parked"]["id"] == question.id
+        && task["process"].is_null()
+        && task["stop"].is_null()
+        && task["cancelRequested"] != true
+        && task["settling"] != true
+        && question.additional_fields.get("withdrawn") != Some(&Value::Bool(true))
+}
+
+// One snapshot, no claim. An interrupted delivery stays visible for inspection.
+pub(in crate::workflow) fn parked_questions(state: &Path) -> Result<Vec<Value>> {
+    let (origin, home) = CodexController::current(true)?;
+    let dir = state.join("dispatches");
+    let owners = controller::Owners::read(state)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut questions = Vec::new();
+    for message in Inbox::snapshot(state)?.into_iter().rev() {
+        let id = &message.worker.dispatch;
+        if !seen.insert(id.clone()) || !valid_id(id) {
+            continue;
+        }
+        let Some(question) = &message.question_payload else {
+            continue;
+        };
+        // Unverifiable assignments hide only their own question. The inbox
+        // and controller registry must still be readable for the whole query.
+        let records = Generations::read(&dir, id);
+        let Some(row) = records.assigned() else {
+            continue;
+        };
+        let meta = &row["codexTask"];
+        if !current_park(row, &message)
+            || !CodexController::from_row(row).is_some_and(|c| c.matches(&origin, home.as_deref()))
+            || !Identity::deserialize(row).is_ok_and(|worker| worker == message.worker)
+            || message
+                .worker
+                .refusal(&records.message_boundary())
+                .is_some()
+            || !row["controllerOwner"].is_null()
+            || owners.public(message.worker.scope())?.is_some()
+        {
+            continue;
+        }
+        questions.push(json!({
+            "dispatch":id, "scope":message.worker.scope(), "title":meta["title"],
+            "threadId":meta["threadId"], "cwd":row["cwd"], "questionId":message.id,
+            "messageId":message.message_id, "state":message.delivery.state,
+            "delivered":message.delivery.delivered(), "question":question.text,
+            "requestedSandbox":meta["requestedSandbox"]
+        }));
+    }
+    questions.reverse();
+    Ok(questions)
+}
+
+pub(super) fn parked_task(state: &Path, question: &Message) -> Result<Option<Value>> {
+    let worker = &question.worker;
+    ensure!(valid_id(&worker.dispatch), "invalid question dispatch");
+    let (_, row) = Assignment::read(state, &worker.dispatch)?;
+    let task = &row["codexTask"];
+    if task["parkQuestions"] != true {
+        return Ok(None);
+    }
+    ensure!(
+        CodexController::from_row(&row).is_some_and(|controller| controller.is_current()),
+        "reply from the original controller and Codex home only"
+    );
+    ensure!(
+        current_park(&row, question),
+        "not the current parked Codex question"
+    );
+    let cwd = Path::new(row["cwd"].as_str().context("missing Codex directory")?);
+    ensure!(
+        cwd.is_absolute() && env::current_dir()?.canonicalize()? == cwd.canonicalize()?,
+        "reply in the original Codex working directory"
+    );
+    Ok(Some(row))
+}
+
 pub(super) fn bind(
     state: &Path,
-    row: &Value,
+    mut row: Value,
     question: &Message,
     claim: &mut Message,
-) -> Result<()> {
+    parked: Option<&Value>,
+) -> Result<Value> {
     ensure!(
         question.additional_fields.get("withdrawn") != Some(&Value::Bool(true)),
         "question withdrawn"
     );
-    let target = binding(state, &question.worker, row)?;
+    if let Some(saved) = parked {
+        ensure!(saved == &row, "parked Codex task changed before reply");
+        ensure!(
+            question.delivery.delivered(),
+            "verify question delivery before replying"
+        );
+        row["codexTask"]["process"] = crate::windows_process::current_identity()?;
+        row["codexTask"]["parked"] = Value::Null;
+        row["worker"]["state"] = json!("running");
+    } else {
+        ensure!(
+            row["codexTask"]["parkQuestions"] != true,
+            "Codex task changed before reply"
+        );
+    }
+    let target = binding(state, &question.worker, &row)?;
     if !row["codexTask"].is_object() {
         let (worker, _) = backend::observe(state, &mut row.clone())?;
         ensure!(
@@ -148,7 +250,15 @@ pub(super) fn bind(
         );
     }
     claim.additional_fields.insert("replyTarget".into(), target);
-    Ok(())
+    if parked.is_some() {
+        // The inbox lock serializes cancellation and concurrent answers. A
+        // crash from this point is an interrupted run, never a second launch.
+        let path = state
+            .join("dispatches")
+            .join(format!("{}.json", question.worker.dispatch));
+        crate::workflow::write_json(&path, &row, None)?;
+    }
+    Ok(row)
 }
 
 // No model runs while the original controller decides. A reply is reserved

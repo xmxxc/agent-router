@@ -110,6 +110,7 @@ pub(super) fn awaiting_answer(row: &Value, history: &[Value]) -> bool {
         .collect();
     history.iter().any(|m| {
         m["type"] == "question"
+            && m["withdrawn"] != true
             && m["dispatch"] == row["dispatch"]
             && m["round"] == row["round"]
             && m["attempt"] == row["attempt"]
@@ -222,7 +223,13 @@ pub fn project(row: &mut Value, history: &[Value], alive: Option<bool>, named: b
                     round["result"] = row["create"].clone();
                     "unknown"
                 }
+                #[cfg(windows)]
+                Some("running" | "waiting") if row["codexTask"]["cancelRequested"] == true => {
+                    "unknown"
+                }
                 Some("running") => "running",
+                #[cfg(windows)]
+                Some("waiting") if row["codexTask"]["parked"].is_object() => "waiting",
                 #[cfg(windows)]
                 Some("blocked") if row["codexTask"].is_object() => "blocked",
                 Some("cancelled" | "not_started") => "cancelled",
@@ -256,6 +263,8 @@ pub fn project(row: &mut Value, history: &[Value], alive: Option<bool>, named: b
     let (state, status) = match current.as_str() {
         "completed" => ("done", "completed"),
         "blocked" => ("blocked", "blocked"),
+        #[cfg(windows)]
+        "waiting" if waiting => ("asking", "waiting-human"),
         "running" if alive == Some(true) && waiting => ("asking", "waiting-human"),
         "running" if alive == Some(true) && row["runtimeObservation"]["type"] == "blocked" => {
             ("blocked", "blocked")

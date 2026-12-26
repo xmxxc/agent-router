@@ -35,6 +35,12 @@ impl Snapshot {
 // Only a short prefix is needed. An unlinked file lets Git finish arbitrarily
 // large byte-oriented status output without filling a pipe or allocating it all.
 fn git(cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    git_output(cwd, args)?.take(128).read_to_end(&mut prefix)?;
+    Ok(prefix)
+}
+
+pub(super) fn git_output(cwd: &Path, args: &[&str]) -> io::Result<fs::File> {
     let path = std::env::temp_dir().join(format!("wfc-git-{}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -103,7 +109,5 @@ fn git(cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
         }
     }
     output.rewind()?;
-    let mut prefix = Vec::new();
-    output.take(128).read_to_end(&mut prefix)?;
-    Ok(prefix)
+    Ok(output)
 }

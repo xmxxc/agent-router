@@ -286,7 +286,7 @@ impl<'a> Confirm<'a> {
         #[cfg(any(target_os = "linux", windows))]
         let mut transport = None;
         if let Some(message) = Inbox::snapshot(&state)?.into_iter().find(&matches) {
-            message.worker.require_message_access(&state)?;
+            message.require_controller_access(&state)?;
             if release {
                 #[cfg(any(target_os = "linux", windows))]
                 {
@@ -303,7 +303,7 @@ impl<'a> Confirm<'a> {
             .with_context(|| format!("no controller message with id {}", self.id))?;
         let (earlier, tail) = inbox.messages.split_at_mut(index);
         let message = &mut tail[0];
-        message.worker.require_message_access(&state)?;
+        message.require_controller_access(&state)?;
         let operation = match &self.action {
             Confirmation::Ack { .. } => "ack",
             Confirmation::Resolve { .. } => "resolve",

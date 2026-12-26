@@ -1,6 +1,8 @@
 //! Persist the claim before crossing the transport boundary. Only the exact
 //! still-outstanding claim can be settled when the transport returns.
 mod codex;
+#[cfg(windows)]
+pub(in crate::workflow) use codex::codex_home;
 mod codex_backoff;
 mod codex_direct;
 mod codex_socket;
@@ -19,8 +21,10 @@ use super::{
     generations::{GenerationStamps, Generations, Stamp},
     body_hash, message_boundary,
     receipt::{RelayClaim, RelayDestination, RelayMode},
-    spaced_json, Identity, Inbox, State,
+    spaced_json, Inbox, Message, State,
 };
+#[cfg(windows)]
+use super::CodexController;
 use crate::workflow::{
     assignment::MessageBoundary, controller, ensure_state_writable, writable_state_dir,
 };
@@ -785,7 +789,7 @@ impl Pending {
                 if claim.version == message.delivery.status_version
                     && claim.scope == message_scope
                     && (!cfg!(windows) || claim.destination.rollout == channel.rollout)
-                    && assignments.permits(&inbox.dir.join("dispatches"), &message.worker, &channel.target)
+                    && assignments.permits(&inbox.dir.join("dispatches"), message, channel)
                 {
                     let batch = pending.batches.entry(claim.client_id.clone())
                         .or_insert_with(|| Some((claim.clone(), Vec::new())));
@@ -826,7 +830,7 @@ fn plan_batch(
             || blocked_scopes.contains(m.worker.scope()) {
             continue;
         }
-        if !assignments.permits(&dispatches, &m.worker, &channel.target) {
+        if !assignments.permits(&dispatches, m, channel) {
             continue;
         }
         let view = m.view_at(State::Unknown, m.delivery.next_version()?);
@@ -913,7 +917,7 @@ fn argument_size(text: &str) -> usize {
 
 struct AssignmentProof {
     #[cfg(windows)]
-    codex_controller: Option<String>,
+    codex_controller: Option<CodexController>,
     stamps: Option<GenerationStamps>,
     identity: Option<(String, u64)>,
     damaged: bool,
@@ -956,10 +960,23 @@ impl ScopeAssignments {
         self.namespace_current(state)
     }
 
-    fn permits(&self, dir: &Path, worker: &Identity, _target: &str) -> bool {
-        if let Some(proof) = self.proofs.get(&worker.dispatch) {
+    fn permits(&self, dir: &Path, message: &Message, _channel: &RelayDestination) -> bool {
+        let worker = &message.worker;
+        let proof = self.proofs.get(&worker.dispatch);
+        #[cfg(windows)]
+        if message.requires_parked_controller()
+            && proof
+                .and_then(|proof| proof.codex_controller.as_ref())
+                .is_none_or(|controller| controller.home.is_none())
+        {
+            return false;
+        }
+        if let Some(proof) = proof {
             #[cfg(windows)]
-            if proof.codex_controller.as_ref().is_some_and(|id| id != _target) {
+            if proof.codex_controller.as_ref().is_some_and(|controller| {
+                controller.cancelled
+                    || !controller.matches(&_channel.target, _channel.codex_home.as_deref())
+            }) {
                 return false;
             }
             if worker.refusal(&proof.boundary).is_some()
@@ -1057,11 +1074,7 @@ fn scope_assignments(
                 });
                 AssignmentProof {
                     #[cfg(windows)]
-                    codex_controller: generations.assigned().and_then(|row| {
-                        row.get("codexTask").map(|task| {
-                            task["controller"].as_str().unwrap_or_default().to_owned()
-                        })
-                    }),
+                    codex_controller: generations.assigned().and_then(CodexController::from_row),
                     stamps: stamps.filter(|_| unchanged),
                     identity,
                     damaged: !unchanged || generations.damaged,
@@ -1121,6 +1134,19 @@ fn settle(inbox: &mut Inbox, batch: &[Value], outcome: Outcome) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn channel(state: &Path) -> RelayDestination {
+        RelayDestination {
+            mode: RelayMode::Direct,
+            target: "fixture-thread".into(),
+            codex_home: Some(state.to_owned()),
+            rollout: Some(state.join("rollout.jsonl")),
+            socket: Some(state.join("control.sock")),
+            #[cfg(windows)]
+            socket_explicit: false,
+            opencode_url: None,
+        }
+    }
+
     #[test]
     fn relay_claim_leaves_retired_attempt_receipts_untouched() -> Result<()> {
         let state = env::temp_dir().join(format!("wfc-relay-history-{}", uuid::Uuid::new_v4()));
@@ -1161,16 +1187,7 @@ mod tests {
             let assignments =
                 scope_assignments(&state, None, None, || false)?.context("missing proof")?;
             let mut inbox = Inbox::open(&state)?;
-            let channel = RelayDestination {
-                mode: RelayMode::Direct,
-                target: "fixture-thread".into(),
-                codex_home: Some(state.clone()),
-                rollout: Some(state.join("rollout.jsonl")),
-                socket: Some(state.join("control.sock")),
-                #[cfg(windows)]
-                socket_explicit: false,
-                opencode_url: None,
-            };
+            let channel = channel(&state);
             let (batch, _, claim) = plan_batch(
                 &inbox,
                 None,
@@ -1205,7 +1222,7 @@ mod tests {
             let scope = "ours";
             let target = json!({"dispatch":"d-aabbccdd","scope":scope,"role":"fixture",
                 "round":1,"attempt":"a-123456789abc"});
-            let worker: Identity = serde_json::from_value(target.clone())?;
+            let message = Message::new(1, serde_json::from_value(target.clone())?, None);
             let mut history = json!({"dispatch":"d-aabbccde","scope":scope,"role":"fixture",
                 "round":1,"attempt":"a-123456789abd"});
             let path = dir.join("d-aabbccde.json");
@@ -1223,7 +1240,7 @@ mod tests {
 
             let delivery = transport_lock(&state, Some(scope))?.context("missing relay lock")?;
             assert!(proof.namespace_current(&state)?);
-            assert!(proof.permits(&dir, &worker, "controller"));
+            assert!(proof.permits(&dir, &message, &channel(&state)));
             assert!(!proof.current_before_claim(&state, || false)?);
             assert!(!state.join("messages.lock").exists());
             drop(delivery);

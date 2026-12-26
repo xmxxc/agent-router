@@ -81,13 +81,19 @@ impl<'a> Reply<'a> {
             .collect::<Vec<_>>()
             .join(" ");
         let question = self.question;
+        #[cfg(windows)]
+        let mut parked = None;
         if let Some(original) = Inbox::snapshot(&state)?
             .into_iter()
             .find(|m| m.id == question && m.question_payload.is_some())
         {
             original.worker.require_message_access(&state)?;
+            #[cfg(windows)]
+            {
+                parked = windows::parked_task(&state, &original)?;
+            }
         }
-        let (worker, uid, row) = {
+        let reserve = || -> Result<_> {
             let mut inbox = Inbox::open(&state)?;
             let original = inbox
                 .messages
@@ -110,7 +116,7 @@ impl<'a> Reply<'a> {
             );
             let mut claim = Message::new(inbox.next_id()?, original.worker.clone(), None);
             #[cfg(windows)]
-            windows::bind(&state, &row, original, &mut claim)?;
+            let row = windows::bind(&state, row, original, &mut claim, parked.as_ref())?;
             claim.reply_payload = Some(ReplyRecord {
                 to: question,
                 question_message_id: original.message_id.clone(),
@@ -123,8 +129,16 @@ impl<'a> Reply<'a> {
             let worker = original.worker.clone();
             let uid = claim.message_id.clone();
             inbox.publish(claim).context("reserve answer")?;
-            (worker, uid, row)
+            Ok((worker, uid, row))
         };
+        #[cfg(windows)]
+        if let Some(task) = &parked {
+            ensure!(!answer.trim().is_empty(), "empty Codex answer");
+            return crate::workflow::managed_codex::resume_parked(task, question, || {
+                Ok(reserve()?.2)
+            });
+        }
+        let (worker, uid, row) = reserve()?;
         #[cfg(windows)]
         return windows::wait(&state, &row, &uid, question, &worker.dispatch);
         #[cfg(target_os = "linux")]

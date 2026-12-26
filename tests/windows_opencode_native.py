@@ -13,13 +13,19 @@ import threading
 import time
 
 
+TASK_BODY = "Session identity probe · 中文任务正文"
+
+
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content = "LOCAL_REPLY"
+        if TASK_BODY in str(request["messages"]):
+            content += " GOT_TASK"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for delta, reason in [({"role": "assistant", "content": "LOCAL_REPLY"}, None), ({}, "stop")]:
+        for delta, reason in [({"role": "assistant", "content": content}, None), ({}, "stop")]:
             event = {"id": "chatcmpl-local", "object": "chat.completion.chunk", "created": 123,
                      "model": "local", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
@@ -34,7 +40,7 @@ def verify(binary, exe, root, port):
                 "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "fixture"}}
     env.update(WFC_STATE=str(root / "state-wfc"), OPENCODE_DISABLE_MODELS_FETCH="1",
                OPENCODE_DISABLE_DEFAULT_PLUGINS="1", OPENCODE_CONFIG_CONTENT=json.dumps({
-                   "enabled_providers": ["mock"], "provider": {"mock": provider}}))
+                   "permission": {"*": "deny"}, "enabled_providers": ["mock"], "provider": {"mock": provider}}))
     cfg = root / "launch.json"
     cfg.write_text(json.dumps({"hosts": {"opencode": {"command": [str(exe)]}}}), encoding="utf-8")
 
@@ -46,20 +52,25 @@ def verify(binary, exe, root, port):
 
     sessions = {}
     try:
-        for n, role in enumerate(("Review receipts", "Check session history")):
-            task = root / f"task-{n}.md"
-            task.write_text(f"Session identity probe {n}", encoding="utf-8")
+        task = root / "检查 任务.md"
+        task.write_text(TASK_BODY, encoding="utf-8")
+        for role, attach in (("Review receipts", False), ("Check session history", True)):
             row = wfc("dispatch", "--host", "opencode", "--role", role, "--cwd", root, "--task", task,
-                      "--report", root / f"report{n}.md", "--launch-config", cfg, "--model", "mock/local")
-            sessions[row["dispatch"]] = (row["hostSession"], role)
-        assert len(sessions) == len({session for session, _ in sessions.values()}) == 2
-        for dispatch, (session, role) in sessions.items():
+                      "--report", root / f"{role}.md", "--launch-config", cfg, "--model", "mock/local",
+                      *(["--attach-task"] if attach else []))
+            sessions[row["dispatch"]] = (row["hostSession"], role, attach)
+            assert TASK_BODY not in str(row)
+        assert len(sessions) == len({session for session, _, _ in sessions.values()}) == 2
+        for dispatch, (session, role, attach) in sessions.items():
             for _ in range(100):
                 row = wfc("status", "--dispatch", dispatch)["dispatches"][0]
                 if row["worker"]["state"] == "exited":
                     break
                 time.sleep(.1)
             assert row["worker"]["exit_code"] == 0 and row["hostSession"] == session
+            assert TASK_BODY not in str(row)
+            before = json.loads(run(exe, "session", "export", "--standalone", session))["messages"]
+            assert ("GOT_TASK" in str(before)) == attach
             listing = json.loads(run(exe, "session", "list", "--standalone", "--format", "json"))
             assert row["host"] == "opencode" and Path(row["cwd"]).samefile(root)
             title = row["opencodeRequest"]["title"]
@@ -67,11 +78,13 @@ def verify(binary, exe, root, port):
             assert any(item["id"] == session and item["title"] == title for item in listing)
             marker = "FOLLOWUP-" + dispatch
             run(exe, "run", "--standalone", "--session", session, "--model", "mock/local", marker)
-        for dispatch, (session, _) in sessions.items():
+        for dispatch, (session, _, attach) in sessions.items():
             data = json.loads(run(exe, "session", "export", "--standalone", session))
             history = json.dumps(data["messages"])
             assert f"(dispatch {dispatch})" in history
             assert "FOLLOWUP-" + dispatch in history and history.count("LOCAL_REPLY") >= 2
+            users = [m for m in data["messages"] if m["type"] == "user"]
+            assert [m["text"].count(TASK_BODY) for m in users] == [int(attach), 0]
             assert all(other not in history for other in sessions if other != dispatch)
     finally:
         for dispatch in sessions:

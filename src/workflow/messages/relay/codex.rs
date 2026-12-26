@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) fn codex_home() -> io::Result<PathBuf> {
+pub(in crate::workflow) fn codex_home() -> io::Result<PathBuf> {
     let home = || {
         env::home_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing Codex home"))
     };

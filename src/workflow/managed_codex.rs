@@ -21,9 +21,9 @@ use uuid::Uuid;
 
 mod delegate;
 mod workspace;
-pub(super) use delegate::{observe, stop};
+pub(super) use delegate::{observe, resume_parked, stop};
 
-pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--workspace-write] [--questions | --max-questions N] [--model MODEL] [--effort EFFORT]\n    wfc codex cancel DISPATCH";
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--workspace-write] [--questions | --max-questions N] [--park-questions] [--model MODEL] [--effort EFFORT]\n    wfc codex pending\n    wfc codex cancel DISPATCH";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -36,7 +36,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         args.as_slice(),
         ["-h" | "--help"]
             | [
-                "start" | "resume" | "history" | "delegate" | "cancel",
+                "start" | "resume" | "history" | "delegate" | "pending" | "cancel",
                 "-h" | "--help"
             ]
             | ["resume", _, "-h" | "--help"]
@@ -45,6 +45,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     controller::require_controller("codex")?;
+    if let ["pending"] = args.as_slice() {
+        return emit(
+            &json!({"questions":super::messages::parked_questions(&super::state_dir()?)?}),
+        );
+    }
     if let ["cancel", id] = args.as_slice() {
         return delegate::cancel(id);
     }
@@ -101,13 +106,7 @@ fn session(
         if task.as_deref().is_some_and(delegate::Task::workspace_write) {
             // Codex can persist trust when opening a writable thread. Check before
             // both start and resume, never by opening a trial writable thread.
-            let config = server.call(
-                "config/read",
-                json!({"cwd":cwd,"includeLayers":true,"excludeOrigins":true}),
-            )?;
-            if !workspace::trusted(&config, &cwd) {
-                return Err(delegate::Stop::TrustRequired.into());
-            }
+            server.require_trust(&cwd)?;
             params["sandbox"] = json!("workspace-write");
             params["config"] = json!({"sandbox_workspace_write": {
                 "network_access": false, "writable_roots": [],
@@ -131,7 +130,15 @@ fn session(
                 return emit(&read["thread"]);
             }
             params["threadId"] = json!(id.to_string());
-            server.call("thread/resume", params)?
+            let resumed = server.call("thread/resume", params)?;
+            if let Some(task) = task.as_deref() {
+                // The resumed sandbox can still reflect trust revoked during resume.
+                if task.parks_writable_questions() {
+                    server.require_trust(&cwd)?;
+                }
+                task.verify_previous(&resumed["thread"])?;
+            }
+            resumed
         } else {
             server.call("thread/start", params)?
         };
@@ -267,6 +274,17 @@ fn executable() -> Result<PathBuf> {
 }
 
 impl Server {
+    fn require_trust(&mut self, cwd: &Path) -> Result<()> {
+        let config = self.call(
+            "config/read",
+            json!({"cwd":cwd,"includeLayers":true,"excludeOrigins":true}),
+        )?;
+        if !workspace::trusted(&config, cwd) {
+            return Err(delegate::Stop::TrustRequired.into());
+        }
+        Ok(())
+    }
+
     fn start() -> Result<Self> {
         let exe = executable()?;
         let job = Job::new()?;

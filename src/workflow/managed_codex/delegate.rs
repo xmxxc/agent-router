@@ -23,9 +23,15 @@ use uuid::Uuid;
 pub(super) fn run(args: &[&str]) -> Result<()> {
     let mut values = std::collections::BTreeMap::new();
     let mut questions = false;
+    let mut park = false;
     let mut workspace_write = false;
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
+        if flag == "--park-questions" {
+            ensure!(!park, "duplicate {flag}");
+            park = true;
+            continue;
+        }
         if flag == "--questions" {
             ensure!(!questions, "duplicate {flag}");
             questions = true;
@@ -68,14 +74,14 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
                 .filter(|n| (1..=8).contains(n))
                 .context("--max-questions requires 1 to 8")?
         }
-        None => u8::from(questions),
+        None => u8::from(questions || park),
     };
     let options = json!({
         "title": title, "questions": limit > 0, "maxQuestions": limit, "questionCount": 0,
+        "parkQuestions": park,
         "requestedSandbox": if workspace_write { "workspaceWrite" } else { "readOnly" },
         "requestedModel": values.get("--model"), "requestedEffort": values.get("--effort"),
     });
-    let exe = executable()?;
     let state = writable_state_dir()?;
     let scope = format!("codex-{}", Uuid::new_v4().simple());
     let report = state.join("codex-reports").join(format!("{scope}.json"));
@@ -87,20 +93,61 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
         ));
         task_text.push_str(r#"If a decision is needed, use your entire final answer to send exactly one JSON object {"wfcQuestion":"your question"}. No code fence. End the turn and wait. The next message is the controller's answer. When finished reply normally. Do not ask for or grant permissions via this channel."#);
     }
+    let result = supervise(&scope, title, Some(&task_text), || {
+        Task::create(task, &scope, &report, options)
+    })?;
+    emit(&result)
+}
+
+pub(in crate::workflow) fn resume_parked(
+    parked: &Value,
+    question: u64,
+    reserve: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let scope = parked["scope"].as_str().context("missing scope")?;
+    let title = parked["codexTask"]["title"]
+        .as_str()
+        .context("missing title")?;
+    let dispatch = parked["dispatch"].as_str().context("missing dispatch")?;
+    let path = writable_state_dir()?
+        .join("dispatches")
+        .join(format!("{dispatch}.json"));
+    let mut result = supervise(scope, title, None, || {
+        // Reserve only after the relay has checked the original return route.
+        Ok(Task {
+            path,
+            row: reserve()?,
+            question: None,
+            reply: None,
+        })
+    })?;
+    result["replied"] = json!(question);
+    Ok(result)
+}
+
+fn supervise(
+    scope: &str,
+    title: &str,
+    mut prompt: Option<&str>,
+    start: impl FnOnce() -> Result<Task>,
+) -> Result<Value> {
+    let exe = executable()?;
+    let state = writable_state_dir()?;
+    let mut start = Some(start);
     let mut previous: Option<Task> = None;
-    let (row, run) = loop {
+    let (task, run) = loop {
         let mut result = None;
         let launch = || {
             let mut task = if let Some(task) = previous.take() {
                 task
             } else {
-                Task::create(task, &scope, &report, options.clone())?
+                start.take().context("Codex task already started")?()?
             };
             let id = task.row["dispatch"]
                 .as_str()
                 .context("missing dispatch")?
                 .to_owned();
-            let run = task.turn(&task_text, title);
+            let run = task.turn(prompt.take(), title);
             if run.is_ok() && task.question.is_some() {
                 result = Some((task, run));
                 return Ok(id);
@@ -112,7 +159,7 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
                 bail!("Codex task cancelled: {id}");
             }
             let run = run.and_then(|()| {
-                let report = report.to_str().context("invalid report path")?;
+                let report = task.report().to_str().context("invalid report path")?;
                 let attempt = task.row["attempt"].as_str().context("missing attempt")?;
                 let args = ["--report", report, "--attempt", attempt].map(OsString::from);
                 Done::parse(&args)?.run_for(false, id.clone())?;
@@ -135,33 +182,54 @@ pub(super) fn run(args: &[&str]) -> Result<()> {
             Ok(id)
         };
         Relay::run_task(
-            &scope,
+            scope,
             CodexTask {
                 executable: &exe,
                 launch: Box::new(launch),
             },
         )?;
         let (task, run) = result.context("missing Codex dispatch")?;
-        if run.is_ok() && task.question.is_some() {
+        if run.is_ok() && task.question.is_some() && task.row["worker"]["state"] != "waiting" {
             previous = Some(task);
             continue;
         }
-        break (task.row, run);
+        break (task, run);
     };
+    let row = &task.row;
     let id = row["dispatch"].as_str().context("missing dispatch")?;
+    let parked = &row["codexTask"]["parked"];
+    // Delivery may finish after a cancellation or reply. Check the saved
+    // question and its receipt together under the same lock as those writers.
+    let _lock = if parked.is_object() {
+        let lock = messages::lock_for_publish(&state)?;
+        ensure!(
+            crate::workflow::read_record(&task.path)? == *row,
+            "Codex question is no longer parked: {id}"
+        );
+        Some(lock)
+    } else {
+        None
+    };
     let receipt = messages::history(&state, id)?
         .into_iter()
         .rev()
         .find(|m| {
-            m["to"] == "controller" && m["attempt"] == row["attempt"] && m["delivered"] == true
+            m["to"] == "controller"
+                && m["attempt"] == row["attempt"]
+                && m["delivered"] == true
+                && (parked.is_null()
+                    || (m["messageId"] == parked["messageId"] && m["withdrawn"] != true))
         })
         .context("no matching delivered receipt")?;
-    emit(
-        &json!({"title":title, "threadId":row["codexTask"]["threadId"],"turnId":row["codexTask"]["turnId"],
+    let output = json!({"title":title, "threadId":row["codexTask"]["threadId"],"turnId":row["codexTask"]["turnId"],
         "dispatch":id,"scope":scope,"report":receipt["report"],"messageId":receipt["messageId"],
-        "state":receipt["state"],"type":receipt["type"],"kind":receipt["kind"]}),
-    )?;
-    run
+        "state":receipt["state"],"type":receipt["type"],"kind":receipt["kind"],
+        "parked":parked.is_object(),"questionId":parked["id"]});
+    if let Err(error) = run {
+        emit(&output)?;
+        return Err(error);
+    }
+    Ok(output)
 }
 
 pub(super) struct Task {
@@ -176,6 +244,9 @@ impl Task {
         let state = writable_state_dir()?;
         let controller = Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
         metadata["controller"] = json!(controller.to_string());
+        if metadata["parkQuestions"] == true {
+            metadata["codexHome"] = json!(messages::relay::codex_home()?.canonicalize()?);
+        }
         metadata["process"] = crate::windows_process::current_identity()?;
         let row = Dispatch {
             role: Some("codex"),
@@ -207,12 +278,19 @@ impl Task {
         self.row["codexTask"]["requestedSandbox"] == "workspaceWrite"
     }
 
+    pub(super) fn parks_writable_questions(&self) -> bool {
+        self.workspace_write() && self.row["codexTask"]["parkQuestions"] == true
+    }
+
     pub(super) fn requested_effort(&self) -> Option<&str> {
         self.row["codexTask"]["requestedEffort"].as_str()
     }
 
-    fn turn(&mut self, prompt: &str, title: &str) -> Result<()> {
-        if self.question.take().is_some() {
+    fn turn(&mut self, prompt: Option<&str>, title: &str) -> Result<()> {
+        self.question = None;
+        if let Some(prompt) = prompt {
+            session(None, Some(prompt), Some(title), 0, Some(self))?;
+        } else {
             let (uid, answer) = messages::codex_answer(&self.row)?;
             self.reply = Some(uid);
             let id = Uuid::parse_str(
@@ -221,16 +299,28 @@ impl Task {
                     .context("missing child")?,
             )?;
             session(Some(id), Some(&answer), None, 0, Some(self))?;
-        } else {
-            session(None, Some(prompt), Some(title), 0, Some(self))?;
         }
         if let Some(question) = &self.question {
+            if self.parks_writable_questions() {
+                self.row["codexTask"]["questionWorkspace"] =
+                    json!(super::workspace::stamp(&env::current_dir()?)
+                        .ok_or(Stop::WorkspaceChanged)?);
+            }
             let dispatch = self.row["dispatch"].as_str().context("missing dispatch")?;
             let attempt = self.row["attempt"].as_str().context("missing attempt")?;
             let turn = self.row["codexTask"]["turnId"]
                 .as_str()
                 .context("missing question turn")?;
-            messages::Ask::codex_question(dispatch, attempt, turn, question)?;
+            let receipt = messages::Ask::codex_question(dispatch, attempt, turn, question)?;
+            if self.row["codexTask"]["parkQuestions"] == true {
+                // session() has already closed the server. Only an intentional,
+                // persisted wait can outlive this supervisor without a stop notice.
+                self.row["codexTask"]["parked"] = json!({
+                    "id":receipt["message"], "messageId":receipt["messageId"]
+                });
+                self.row["worker"]["state"] = json!("waiting");
+                self.save()?;
+            }
         }
         Ok(())
     }
@@ -242,6 +332,13 @@ impl Task {
             .context("missing last Codex turn")?;
         if turn["id"] != self.row["codexTask"]["turnId"] || turn["status"] != "completed" {
             return Err(Stop::Changed.into());
+        }
+        if self.parks_writable_questions() {
+            let stamp =
+                super::workspace::stamp(&env::current_dir()?).ok_or(Stop::WorkspaceChanged)?;
+            if self.row["codexTask"]["questionWorkspace"] != stamp {
+                return Err(Stop::WorkspaceChanged.into());
+            }
         }
         Ok(())
     }
@@ -275,6 +372,9 @@ impl Task {
             }
             self.row["codexTask"]["cancelRequested"] = json!(true);
             self.row["worker"]["state"] = json!("cancelled");
+        }
+        if self.row["worker"]["state"] == "waiting" {
+            self.row["codexTask"]["process"] = Value::Null;
         }
         crate::workflow::write_json(&self.path, &self.row, None)?;
         if cancelled {
@@ -347,16 +447,15 @@ pub(super) fn cancel(id: &str) -> Result<()> {
     ensure!(valid_id(id), "invalid dispatch ID");
     let state = writable_state_dir()?;
     let path = state.join("dispatches").join(format!("{id}.json"));
-    let _lock = messages::lock_for_publish(&state)?;
+    let mut inbox = messages::Inbox::open(&state)?;
     let mut row = read_record(&path)?;
     ensure!(
         row["dispatch"] == id && row["codexTask"].is_object(),
         "not a Codex task"
     );
-    let origin = Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
     ensure!(
-        row["codexTask"]["controller"] == origin.to_string(),
-        "cancel from the original controller only"
+        messages::CodexController::from_row(&row).is_some_and(|controller| controller.is_current()),
+        "cancel from the original controller and Codex home only"
     );
     let scope = row["scope"].as_str().context("missing scope")?;
     controller::Owners::read(&state)?.require(
@@ -364,15 +463,29 @@ pub(super) fn cancel(id: &str) -> Result<()> {
         controller::token(None).as_deref(),
         "cancel",
     )?;
+    let parked = row["codexTask"]["parkQuestions"] == true
+        && row["codexTask"]["process"].is_null()
+        && ((row["worker"]["state"] == "waiting" && row["codexTask"]["parked"].is_object())
+            || (row["worker"]["state"] == "cancelled"
+                && row["codexTask"]["cancelRequested"] == true));
     ensure!(
-        row["worker"]["state"] == "running"
+        (parked || row["worker"]["state"] == "running")
             && row["codexTask"]["settling"] != true
             && stop(&row).is_none(),
         "Codex task is no longer running"
     );
-    row["codexTask"]["cancelRequested"] = json!(true);
-    write_json(&path, &row, None)?;
-    messages::withdraw_question(&state, &row, _lock)?;
+    // Persist the intent first so neither a relay nor a reply can act if the
+    // inbox write fails. A repeat cancel can finish either interrupted write.
+    if row["codexTask"]["cancelRequested"] != true {
+        row["codexTask"]["cancelRequested"] = json!(true);
+        write_json(&path, &row, None)?;
+    }
+    inbox.withdraw_question(&row)?;
+    if parked && row["worker"]["state"] == "waiting" {
+        row["worker"]["state"] = json!("cancelled");
+        row["codexTask"]["parked"] = Value::Null;
+        write_json(&path, &row, None)?;
+    }
     emit(&json!({"dispatch":id,"cancelRequested":true}))
 }
 
@@ -384,6 +497,7 @@ pub(in crate::workflow) enum Stop {
     Approval,
     Interaction,
     Changed,
+    WorkspaceChanged,
     ModelMismatch,
     SandboxMismatch,
     TrustRequired,
@@ -419,6 +533,11 @@ impl Stop {
                 "blocked",
                 "conversation_changed",
                 "The original Codex conversation advanced. The old answer was not sent.",
+            ),
+            Self::WorkspaceChanged => (
+                "blocked",
+                "workspace_changed",
+                "The Git worktree changed or could not be verified. Inspect it before continuing.",
             ),
             Self::ModelMismatch => (
                 "blocked",

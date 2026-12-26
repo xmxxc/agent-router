@@ -50,7 +50,7 @@ pub const DISPATCH_USAGE: &str =
     "wfc dispatch --host {codex,opencode,claude} --task FILE --cwd DIR --report FILE [--backend {bundled,herdr}] [--herdr-endpoint PATH] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
 #[cfg(windows)]
 pub const DISPATCH_USAGE: &str =
-    "wfc dispatch --host {codex,opencode} --task FILE --cwd DIR --report FILE [--backend bundled] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
+    "wfc dispatch --host {codex,opencode} --task FILE [--attach-task] --cwd DIR --report FILE [--backend bundled] [--launch-config FILE] [--scope S] [--role R] [--model M] [--effort E] [--label L] [--git] [--network] [--owner-token TOKEN]\n    --attach-task is for OpenCode only. It sends the task file to the model and keeps its contents in the native chat.\n    wfc dispatch --role ROLE --task FILE --cwd DIR [--report FILE] [--scope S] [--owner-token TOKEN] -- PROGRAM [ARG ...]";
 pub const STATUS_USAGE: &str = "wfc status [--dispatch ID | --active]";
 
 pub struct Dispatch<'a> {
@@ -85,7 +85,7 @@ impl<'a> Dispatch<'a> {
         let mut it = options.iter();
         while let Some(flag) = it.next() {
             let flag = flag.to_str().context("invalid option")?;
-            if matches!(flag, "--git" | "--network") {
+            if matches!(flag, "--git" | "--network") || (cfg!(windows) && flag == "--attach-task") {
                 ensure!(flags.insert(flag), "duplicate {flag}");
                 continue;
             }
@@ -134,6 +134,11 @@ impl<'a> Dispatch<'a> {
                 matches!(name, "codex" | "opencode" | "claude"),
                 "invalid --host"
             );
+            #[cfg(windows)]
+            ensure!(
+                !flags.contains("--attach-task") || name == "opencode",
+                "--attach-task requires --host opencode"
+            );
             let backend = string("--backend")?.unwrap_or("bundled");
             ensure!(matches!(backend, "bundled" | "herdr"), "invalid --backend");
             let endpoint = string("--herdr-endpoint")?;
@@ -152,6 +157,8 @@ impl<'a> Dispatch<'a> {
                 label: string("--label")?,
                 git: flags.contains("--git"),
                 network: flags.contains("--network"),
+                #[cfg(windows)]
+                attach_task: flags.contains("--attach-task"),
             })
         } else {
             ensure!(
@@ -436,6 +443,9 @@ impl<'a> Dispatch<'a> {
                     host.backend == "bundled" && matches!(host.name, "codex" | "opencode"),
                     "Windows managed dispatch requires bundled Codex or OpenCode"
                 );
+                if host.attach_task {
+                    record["attachTask"] = json!(true);
+                }
                 record["windowsExecution"] = json!(Uuid::new_v4().simple().to_string());
                 record["worker"] = json!({"state":"running"});
             }

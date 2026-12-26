@@ -105,9 +105,9 @@ remote_plugin=false
     def history(self, thread):
         return self.command("codex", "history", thread)["turns"]
 
-    def confirm(self, mid):
-        first = self.command("ack", mid)
-        again = self.command("ack", mid)
+    def confirm(self, mid, **changes):
+        first = self.command("ack", mid, **changes)
+        again = self.command("ack", mid, **changes)
         assert first["messageId"] == again["messageId"] == mid
         assert first["state"] == again["state"] == "processed"
         assert first["statusVersion"] == again["statusVersion"]
@@ -471,19 +471,18 @@ def batch(h):
     print("PASS busy A: 2+1 messages in one wake, B: one independent wake, four idempotent ACKs")
 
 
-def question(h, opencode):
+def question(h, opencode, *, attach_task):
     from windows_question_native import verify
 
-    work = h.root / "worker"
+    scope = "phase2-ask-attached" if attach_task else "phase2-ask"
+    work = h.root / scope
     work.mkdir()
-    scope = "phase2-ask"
     with ThreadPoolExecutor(1) as pool, h.online("start", "READY-Q", turns=2) as controller:
         thread = event(pool, controller)
 
         def on_question(root, env, number, dispatch):
             msg, = h.messages(dispatch)
-            assert msg["id"] == number and msg["state"] == "unsent"
-            h.relay(thread, scope)
+            assert msg["id"] == number
             assert event(pool, controller) == thread
             saved = h.history(thread)
             assert len(saved) == 2 and msg["messageId"] in str(saved[-1]["items"])
@@ -492,16 +491,32 @@ def question(h, opencode):
             assert answers == ["B"], answers
             assert h.messages(dispatch)[0]["state"] == "received"
 
-        dispatch = verify(h.wfc, opencode, work, on_question, {**h.env, "WFC_SCOPE": scope})
-        question, reply, done = h.messages(dispatch)
-        assert question["state"] == "processed" and done["state"] == "unsent"
-        h.relay(thread, scope)
-        assert event(pool, controller) == thread and controller.wait(timeout=10) == 0
+        # Keep one return channel open before dispatch and through both wakes.
+        args = [h.wfc, "relay", "--codex-thread", thread, "--queue", "--scope", scope, "--for", "120"]
+        with sp.Popen(args, env=h.env, cwd=h.work) as relay:
+            try:
+                deadline = time.monotonic() + 10
+                while not any(w["pid"] == relay.pid and w["thread"] == thread and w["scope"] == scope
+                              for w in h.command("status")["waiters"]):
+                    assert relay.poll() is None and time.monotonic() < deadline
+                    time.sleep(.1)
+                dispatch = verify(h.wfc, opencode, work, on_question, {**h.env, "WFC_SCOPE": scope},
+                                  attach_task=attach_task)
+                assert event(pool, controller) == thread and controller.wait(timeout=10) == 0
+                question, reply, done = h.messages(dispatch)
+                assert question["state"] == "processed" and done["state"] == "received"
+                assert relay.poll() is None
+            finally:
+                if relay.poll() is None:
+                    relay.terminate()
+                relay.wait(timeout=8)
         turns = h.history(thread)
         assert len(turns) == 3 and done["messageId"] in str(turns[-1]["items"])
         assert question["messageId"] not in str(turns[-1]["items"])
         h.confirm(done["messageId"])
-    print("PASS OpenCode ask -> original Codex chooses B -> original OpenCode done -> same Codex ACK")
+        assert not h.command("status")["waiters"]
+    print(f"PASS {scope} on one relay: OpenCode ask -> Codex B -> driver reply -> same OpenCode done "
+          "-> same Codex received and exited -> driver ACK by ID")
 
 
 def stop(h, opencode):
@@ -563,7 +578,8 @@ if __name__ == "__main__":
             elif args.delegate:
                 delegate(harness)
             elif args.question:
-                question(harness, args.question.resolve(strict=True))
+                for attach in (False, True):
+                    question(harness, args.question.resolve(strict=True), attach_task=attach)
             elif args.stop:
                 stop(harness, args.stop.resolve(strict=True))
             else:

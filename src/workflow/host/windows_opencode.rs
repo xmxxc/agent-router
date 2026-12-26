@@ -114,6 +114,10 @@ pub(super) fn prepare(
     if let Some(model) = options.model {
         launch.argv.extend(["--model".into(), model.into()]);
     }
+    if options.attach_task {
+        let task = row["task"].as_str().context("missing task")?;
+        launch.argv.extend(["--file".into(), task.into()]);
+    }
     launch.argv.push(brief);
     Ok(())
 }
@@ -122,13 +126,18 @@ pub(super) fn prepare(
 // and all its children. Retain the exact program, cwd, model, store and session.
 pub(crate) fn run_turns(argv: &[std::ffi::OsString]) -> Result<i32> {
     let (program, args) = argv.split_first().context("missing OpenCode command")?;
-    let (brief, prefix) = args.split_last().context("missing OpenCode brief")?;
+    // Only the first turn includes the optional task attachment and opening brief.
+    let prefix = match args {
+        [prefix @ .., flag, _, _] if flag == "--file" => prefix,
+        [prefix @ .., _] => prefix,
+        [] => anyhow::bail!("missing OpenCode brief"),
+    };
     let session = prefix
         .windows(2)
         .find(|pair| pair[0] == "--session")
         .and_then(|pair| pair[1].to_str())
         .context("missing OpenCode session")?;
-    let mut worker = Command::new(program).args(prefix).arg(brief).spawn()?;
+    let mut worker = Command::new(program).args(args).spawn()?;
     loop {
         let code = worker.wait()?.code().context("missing OpenCode exit code")?;
         let Some(next) = super::super::messages::next_turn(session, code as u32, |text| {

@@ -31,7 +31,7 @@ class WriteModel(BusyModel):
             self.wfile.write(f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n".encode())
 
 
-def exercise(h):
+def linked_workspace(h):
     repo = h.work
     h.work = h.root / "linked worktree"
     for args in (["init"], ["-c", "user.name=test", "-c", "user.email=test@example.org",
@@ -44,6 +44,11 @@ def exercise(h):
         "[features]", "[features]\nprefer_mxc=true").replace('model="gpt-5.4"', 'model="gpt-6.1-sol"')
         + '\n[windows]\nsandbox="unelevated"\n',
         encoding="utf-8")
+    return repo, config
+
+
+def exercise(h):
+    repo, config = linked_workspace(h)
     before = config.read_bytes()
     task = h.root / "check.md"
     result = h.work / "review-result.txt"
@@ -110,14 +115,19 @@ def exercise(h):
     assert config.read_bytes() == revoked
 
 
-if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="wfc-write-") as tmp, ThreadingHTTPServer(
+def run_loopback(scenario, prefix):
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp, ThreadingHTTPServer(
             ("127.0.0.1", 0), WriteModel) as server:
         server.busy = threading.Event()
         server.release = threading.Event()
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            exercise(Harness(Path(tmp), Path(sys.argv[1]).resolve(strict=True), server))
+            scenario(Harness(Path(tmp), Path(sys.argv[1]).resolve(strict=True), server))
         finally:
+            server.release.set()
             server.shutdown()
+
+
+if __name__ == "__main__":
+    run_loopback(exercise, "wfc-write-")

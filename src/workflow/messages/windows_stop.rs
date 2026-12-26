@@ -116,6 +116,7 @@ impl Inbox {
                 ("runtimeEvidence".into(), evidence),
                 ("executionId".into(), row["attempt"].clone()),
             ]);
+            message.mark_parked(row);
             self.publish(message)?;
             return Ok(());
         }

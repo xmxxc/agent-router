@@ -25,7 +25,7 @@ description: 用户要求用 WFC 派工、让 Codex 或 OpenCode 子任务用指
 
 - project_trust_required 表示启动前无法确认主仓库已有信任。停止派工，不改项目配置或全局信任。
 - sandbox_mismatch 表示宿主未确认请求的权限。approval_required 表示需要人工审批。两者都不能通过切换到全权限模式或自动同意来处理。
-- OpenCode 接收任务文件路径。先核对宿主能读取这份任务、写报告并提交回执。若受限，向用户说明缺失的具体能力，不自动放开整个 shell。turn_stopped 时查原历史判断原因。
+- OpenCode 默认收到任务路径，需能读该文件。只有用户同意将这份可分享的 UTF-8 文本发给所选模型并留在原生聊天时，才在 Windows 支持的版本使用 `--attach-task`（OpenCode 2.0.12 已验证）。仅首轮附加，后续用原会话。若未收到正文，报告阻塞。两种方式都要核对写报告及执行 ask、done 的权限。禁止自动放宽权限或把读文件失败改成上传。turn_stopped 时查原历史判断原因。
 
 ## 委派和收件
 
@@ -36,6 +36,8 @@ Windows Desktop 当前聊天派给只读 Codex 时，先用 `wfc codex delegate 
 用户指定模型时，检查 **delegate 那一行** 是否列出 `--model` 和所需的 `--effort`。例如 `wfc codex delegate --title "WFC · 核对回执" --task task.md --model MODEL --effort high --questions`，替换 MODEL。省略选项沿用宿主设置。提问后的续轮沿用本任务选择。核对 codexTask.requestedModel、requestedEffort 与宿主返回的 model，推理强度仅是请求值。model_mismatch 表示宿主未确认指定模型，本轮没有发出。检查可用型号，勿自动降级或改全局配置。Windows OpenCode 2 用 `--model "provider/model#variant"`，不另传 --effort。
 
 需要子任务向总控请示时，按实际需要选择 `--questions`（一次）或 `--max-questions N`（1 到 8 次），默认不开启。保留命令进程。每次按新问题号回答，即便文本相同也不复用旧答复。question_limit 时交由人工检查原会话。只有发起聊天能用 `wfc reply 数字问题号 "答复"` 回答，回答前先查任务身份和 withdrawn。仅依据用户指令和任务约束作答，不能将模型提问当成授权。回答被接受后核对原线程新回合并结束总控本轮，等待下一次唤醒。conversation_changed 表示有人已经接手，勿补发原答案。
+
+用户想晚点回答或关掉等答的终端时，仅在 Windows 帮助支持时加 `--park-questions`（默认一次，可配 `--max-questions N`）。等命令确认已投递并返回 parked=true 才能关闭。稍后在同一原总控和 CODEX_HOME 下用 `wfc codex pending` 只查待答。核对身份、目录和 delivered=true，在原 cwd 用 `wfc reply 数字问题号 "答复"` 继续，确认回复已接管任务后，保留回复进程并结束总控当前回合，让原聊天空闲以接收下一条消息。此模式的 wait、ack 和 resolve 也须在原总控、同一 CODEX_HOME 下执行。未确认投递、工作树变化或原线程被接手时先对账，勿重发。详见[晚点回答](../../../docs/roadmap/03.md#晚点回答)。
 
 Windows Desktop 26.1218.6710.0 的现场验收使用同一 CODEX_HOME、已加载的原聊天及 Desktop 自带 codex.exe。默认直投不可用时，在确认尚未发送的前提下可选择显式 `--queue`。详见 [验收边界](../../../docs/roadmap/01.md)。若外层 Job 阻止脱离，不要把启动失败当作已注册监听。
 
