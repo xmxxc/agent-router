@@ -8,6 +8,8 @@ Windows 开发版支持 [WFC 托管 Codex 聊天](docs/roadmap/01-5.md)。用 `w
 
 在已打开的 Windows Codex Desktop 项目中，使用 `wfc codex delegate --title "WFC · 检查测试遗漏" --task task.md` 派出一个有标题的只读子任务。命令从环境识别原聊天，自动提交成功报告并等待队列投递。让终端进程继续运行，总控结束本轮，收到回执后核对并确认。详见[单条命令派工与限制](docs/roadmap/02-5.md)。
 
+给上述命令加 `--questions` 可让子任务中途请示一次。原聊天用 `wfc reply 数字问题号 "答复"` 继续同一子会话，完成时再唤醒。运行中从发起聊天执行 `wfc codex cancel 派工号` 请求取消。接手前先确认停止状态。
+
 ## Linux x64
 
 在装有 C 链接器、pkg-config、zlib 和 OpenSSL 开发包的 GNU/Linux 上，从仓库根目录运行下列命令。先将 Zig 0.16.0 放入 PATH，或用 ZIG 指定可执行文件的绝对路径。

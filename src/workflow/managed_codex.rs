@@ -22,7 +22,7 @@ use uuid::Uuid;
 mod delegate;
 pub(super) use delegate::{observe, stop};
 
-pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE\n    wfc codex cancel DISPATCH";
+pub const USAGE: &str = "wfc codex start TEXT [--title TITLE] [--wait-next | --wait-turns N]\n    wfc codex resume THREAD TEXT [--wait-next | --wait-turns N]\n    wfc codex history THREAD\n    wfc codex delegate --title TITLE --task FILE [--questions]\n    wfc codex cancel DISPATCH";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -101,9 +101,12 @@ fn session(
             // Check the persisted cwd before resume can change any thread settings.
             let read = server.call(
                 "thread/read",
-                json!({"threadId":id.to_string(), "includeTurns":prompt.is_none()}),
+                json!({"threadId":id.to_string(), "includeTurns":prompt.is_none() || task.is_some()}),
             )?;
             verify(&read["thread"], &cwd, Some(id))?;
+            if let Some(task) = task.as_deref() {
+                task.verify_previous(&read["thread"])?;
+            }
             if prompt.is_none() {
                 return emit(&read["thread"]);
             }
@@ -131,6 +134,9 @@ fn session(
             )?;
         }
         let text = prompt.context("missing prompt")?;
+        if let Some(task) = task.as_deref() {
+            task.begin_answer()?;
+        }
         let started = server.call(
             "turn/start",
             json!({"threadId":id.to_string(), "input":[{"type":"text","text":text}]}),
@@ -148,12 +154,7 @@ fn session(
                 json!({"threadId":id.to_string(),"includeTurns":true}),
             )?;
             verify(&read["thread"], &cwd, Some(id))?;
-            delegate::save_report(
-                task.report(),
-                &read["thread"],
-                first,
-                title.context("missing task title")?,
-            )?;
+            delegate::save_report(task, &read["thread"], first)?;
         }
         for _ in 0..additional_turns {
             server.completed(id, None, true)?;

@@ -97,6 +97,7 @@ impl Inbox {
             return Ok(());
         }
         if let Some(stop) = native {
+            self.stage_withdrawal(&worker, "Codex task is no longer accepting answers")?;
             let (tag, kind, detail) = stop.detail();
             let task = &row["codexTask"];
             let evidence = json!({"source":"codex_app_server","threadId":task["threadId"],

@@ -10,7 +10,7 @@ pub mod relay;
 #[cfg(any(target_os = "linux", windows))]
 mod reply;
 #[cfg(windows)]
-pub(super) use reply::windows::{next_turn, withdraw_question};
+pub(super) use reply::windows::{accept_codex_answer, begin_codex_answer, codex_answer, next_turn, withdraw_question};
 #[cfg(target_os = "linux")]
 mod runtime_fault;
 #[cfg(windows)]
@@ -2253,9 +2253,26 @@ impl<'a> Ask<'a> {
     }
 
     fn run_callback(self, scoped: bool) -> Result<Value> {
-        let state = writable_state_dir()?;
         let dispatch = env::var("WFC_DISPATCH")
             .context("run ask inside a dispatched worker (WFC_DISPATCH)")?;
+        self.run_for(scoped, dispatch)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn codex_question(dispatch: &str, attempt: &str, question: &str) -> Result<Value> {
+        Ask {
+            question,
+            attempt: Some(attempt),
+            csv: None,
+            reference: None,
+            key: None,
+            owner_token: None,
+        }
+        .run_for(false, dispatch.to_owned())
+    }
+
+    fn run_for(self, scoped: bool, dispatch: String) -> Result<Value> {
+        let state = writable_state_dir()?;
         ensure!(valid_id(&dispatch), "invalid dispatch ID");
         let payload = Question {
             text: self.question.to_owned(),
@@ -2277,7 +2294,12 @@ impl<'a> Ask<'a> {
             let (inbox, assignment, row) =
                 Assignment::open_for_callback(&state, &dispatch, attempt, self.reference)?;
             #[cfg(windows)]
-            ensure!(row.get("codexTask").is_none(), "native Codex owns this task");
+            if let Some(task) = row.get("codexTask") {
+                ensure!(task["process"] == crate::windows_process::current_identity()?
+                    && task["questions"] == true && task["settling"] != true
+                    && task["cancelRequested"] != true && row["worker"]["state"] == "running",
+                    "native Codex owns this task");
+            }
             if self.attempt == Some("") && controller::worker_callback().is_some() {
                 return Err(controller::invalid_worker_callback("ask").into());
             }

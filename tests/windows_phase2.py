@@ -24,6 +24,12 @@ class BusyModel(Model):
                 self.send_error(408)
                 return
         latest = str(request["input"][-1])
+        if "DIALOG-TASK-" in latest:
+            marker = latest.split("DIALOG-TASK-", 1)[1][0]
+            return super().respond(request, json.dumps({"wfcQuestion": f"Choose for {marker}?"}))
+        if "DIALOG-ANSWER-" in latest:
+            marker = latest.split("DIALOG-ANSWER-", 1)[1][0]
+            return super().respond(request, f"DIALOG-DONE-{marker}")
         try:
             super().respond(request, "B" if "Use A or B?" in latest else "READY")
         except ConnectionError:
@@ -222,6 +228,116 @@ def interrupted(h):
     print("PASS interrupted native task keeps thread, one unknown notice, owner-only cancel stays quiet")
 
 
+def dialog(h):
+    # Three simultaneous workers have independent native histories and return routes.
+    with ThreadPoolExecutor(6) as pool, h.online("start", "PARENT-A", turns=2) as a, \
+            h.online("start", "PARENT-B", turns=2) as b, h.online("start", "PARENT-C", turns=2) as c:
+        parents = dict(zip("ABC", (a, b, c)))
+        ids = {key: event(pool, parent) for key, parent in parents.items()}
+        jobs = {}
+        for key in parents:
+            task = h.work / f"{key}.md"
+            task.write_text(f"DIALOG-TASK-{key}", encoding="utf-8")
+            jobs[key] = pool.submit(sp.run, [h.wfc, "codex", "delegate", "--questions",
+                                    "--title", f"Review {key}", "--task", task], cwd=h.work,
+                                    env={**h.env, "CODEX_THREAD_ID": ids[key]}, capture_output=True, timeout=115)
+        questions = {}
+        for key, parent in parents.items():
+            assert event(pool, parent) == ids[key]
+            row, = [r for r in h.command("status")["dispatches"] if r["codexTask"]["controller"] == ids[key]]
+            assert row["status"] == "waiting-human", row
+            msg, = h.messages(row["dispatch"])
+            assert msg["question"] == f"Choose for {key}?" and msg["state"] == "received"
+            questions[key] = msg
+        def answer(key):
+            qid = str(questions[key]["id"])
+            wrong = ids["B" if key == "A" else "A"]
+            def reject(thread):
+                response = sp.run([h.wfc, "reply", qid, "WRONG"], cwd=h.work,
+                                  env={**h.env, "CODEX_THREAD_ID": thread}, capture_output=True, timeout=5)
+                assert response.returncode, response.stdout
+            reject(wrong)
+            h.command("reply", qid, f"DIALOG-ANSWER-{key}", CODEX_THREAD_ID=ids[key])
+            reject(ids[key])
+        list(pool.map(answer, "CAB"))
+        for key, parent in parents.items():
+            assert event(pool, parent) == ids[key]
+            job = jobs[key].result(timeout=30)
+            assert job.returncode == 0, job.stderr
+            row = json.loads(job.stdout)
+            question, reply, done = h.messages(row["dispatch"])
+            assert question["state"] == "processed" and reply["inputResult"] == "accepted"
+            assert done["type"] == "done" and done["state"] == "received"
+            assert done["messageId"] == row["messageId"] != question["messageId"]
+            h.confirm(done["messageId"])
+            first, second = h.history(row["threadId"])
+            assert f"DIALOG-TASK-{key}" in str(first) and f"DIALOG-ANSWER-{key}" in str(second)
+            assert "WRONG" not in str(second) and f"DIALOG-DONE-{key}" in str(second)
+            assert json.loads(Path(row["report"]).read_text(encoding="utf-8"))["answer"] == f"DIALOG-DONE-{key}"
+            base, ask, finish = h.history(ids[key])
+            assert question["messageId"] in str(ask) and done["messageId"] in str(finish)
+            assert all(q["messageId"] not in str([base, ask, finish]) for k, q in questions.items() if k != key)
+    print("PASS three Codex question/reply/done loops, original threads, no duplicate or cross-chat answers")
+
+
+def takeover(h):
+    task = h.work / "question.md"
+    task.write_text("DIALOG-TASK-H", encoding="utf-8")
+    with ThreadPoolExecutor(1) as pool, h.online("start", "KEEP-HISTORY", turns=2) as parent:
+        aid = event(pool, parent)
+        env = {**h.env, "CODEX_THREAD_ID": aid}
+        with sp.Popen([h.wfc, "codex", "delegate", "--title", "Hand off", "--task", task, "--questions"],
+                      cwd=h.work, env=env, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+            try:
+                assert event(pool, parent) == aid
+                row, = h.command("status")["dispatches"]
+                thread = row["codexTask"]["threadId"]
+                question, = h.messages(row["dispatch"])
+                h.command("codex", "resume", thread, "USER-TOOK-OVER")
+                result = sp.run([h.wfc, "reply", str(question["id"]), "OBSOLETE"], env=env,
+                                cwd=h.work, capture_output=True, timeout=10)
+                assert result.returncode, result.stdout
+                assert event(pool, parent) == aid and proc.wait(timeout=10) != 0
+                q, reply, stop = h.messages(row["dispatch"])
+                assert q["withdrawn"] and reply["inputResult"] == "not-submitted", reply
+                assert stop["kind"] == "conversation_changed"
+                turns = h.history(thread)
+                assert len(turns) == 2 and "USER-TOOK-OVER" in str(turns) and "OBSOLETE" not in str(turns)
+                h.confirm(stop["messageId"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    print("PASS manual takeover withdraws the old question without writing a stale reply")
+
+
+def cancel_question(h):
+    aid = h.command("codex", "start", "PARENT")["threadId"]
+    task = h.work / "pending.md"
+    task.write_text("DIALOG-TASK-Q", encoding="utf-8")
+    with h.online("resume", aid, "BUSY-A"), sp.Popen(
+            [h.wfc, "codex", "delegate", "--title", "Pending", "--task", task, "--questions"],
+            env={**h.env, "CODEX_THREAD_ID": aid}, cwd=h.work, stderr=sp.DEVNULL) as proc:
+        try:
+            assert h.server.busy.wait(15)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                rows = h.command("status")["dispatches"]
+                if rows and rows[0]["status"] == "waiting-human":
+                    break
+                time.sleep(0.1)
+            row, = rows
+            assert row["last"]["state"] == "unsent"
+            h.command("codex", "cancel", row["dispatch"], CODEX_THREAD_ID=aid)
+            assert proc.wait(timeout=5) != 0
+            final, = h.command("status", "--dispatch", row["dispatch"])["dispatches"]
+            assert final["status"] == "cancelled" and final["last"]["withdrawn"]
+            assert len(final["messages"]) == 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("PASS cancelling a question before delivery withdraws it while original chat is busy")
+
+
 def batch(h):
     aid = h.command("codex", "start", "READY-A")["threadId"]
     with (ThreadPoolExecutor(4) as pool, h.online("start", "READY-B") as b,
@@ -322,6 +438,9 @@ if __name__ == "__main__":
     mode.add_argument("--stop", type=Path, metavar="OPENCODE_EXE")
     mode.add_argument("--delegate", action="store_true")
     mode.add_argument("--interrupted", action="store_true")
+    mode.add_argument("--dialog", action="store_true")
+    mode.add_argument("--takeover", action="store_true")
+    mode.add_argument("--cancel-question", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wfc phase2 ") as tmp, ThreadingHTTPServer(
             ("127.0.0.1", 0), BusyModel) as server:
@@ -331,7 +450,13 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             harness = Harness(Path(tmp), args.wfc.resolve(strict=True), server)
-            if args.interrupted:
+            if args.cancel_question:
+                cancel_question(harness)
+            elif args.takeover:
+                takeover(harness)
+            elif args.dialog:
+                dialog(harness)
+            elif args.interrupted:
                 interrupted(harness)
             elif args.delegate:
                 delegate(harness)

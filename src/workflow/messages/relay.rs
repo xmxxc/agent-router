@@ -355,9 +355,9 @@ impl<'a> Relay<'a> {
             preflight()?;
             #[cfg(windows)]
             if let Some(dispatch) = &until {
-                if super::history(&state, dispatch)?.iter().any(|row| {
-                    row["to"] == "controller" && row["delivered"] == true
-                }) {
+                if super::history(&state, dispatch)?.iter().rev()
+                    .find(|row| row["to"] == "controller")
+                    .is_some_and(|row| row["delivered"] == true || row["withdrawn"] == true) {
                     return Ok(());
                 }
             }

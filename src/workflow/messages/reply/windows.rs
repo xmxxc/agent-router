@@ -36,7 +36,8 @@ impl Inbox {
         row: &Value,
     ) -> Result<()> {
         ensure!(
-            row["opencodeRequest"]["questionProtocol"] != 1
+            (row["opencodeRequest"]["questionProtocol"] != 1
+                && row["codexTask"]["questions"] != true)
                 || self.open_question(&assignment.worker).is_none(),
             "a question is awaiting an answer; end this turn before continuing"
         );
@@ -93,6 +94,25 @@ fn binding(state: &Path, worker: &Identity, row: &Value) -> Result<Value> {
         owner.is_null() || owner["active"] == true,
         "controller lease expired"
     );
+    if let Some(task) = row.get("codexTask") {
+        let origin = uuid::Uuid::parse_str(&env::var("CODEX_THREAD_ID")?)?;
+        ensure!(
+            task["controller"] == origin.to_string(),
+            "reply from the original controller only"
+        );
+        ensure!(
+            task["questions"] == true
+                && task["threadId"].is_string()
+                && task["turnId"].is_string()
+                && task["cancelRequested"] != true
+                && task["settling"] != true
+                && row["worker"]["state"] == "running"
+                && crate::workflow::managed_codex::stop(row).is_none(),
+            "Codex is no longer waiting for this answer"
+        );
+        return Ok(json!({"session":task["threadId"],"turn":task["turnId"],
+            "worker":task["process"],"owner":owner["generation"]}));
+    }
     ensure!(
         row["host"] == "opencode"
             && row["backend"] == "bundled"
@@ -120,13 +140,110 @@ pub(super) fn bind(
         "question withdrawn"
     );
     let target = binding(state, &question.worker, row)?;
-    let (worker, _) = backend::observe(state, &mut row.clone())?;
-    ensure!(
-        worker["state"] == "running",
-        "OpenCode is no longer waiting for this answer"
-    );
+    if !row["codexTask"].is_object() {
+        let (worker, _) = backend::observe(state, &mut row.clone())?;
+        ensure!(
+            worker["state"] == "running",
+            "OpenCode is no longer waiting for this answer"
+        );
+    }
     claim.additional_fields.insert("replyTarget".into(), target);
     Ok(())
+}
+
+// No model runs while the original controller decides. A reply is reserved
+// once. Never send it again after an unconfirmed turn/start.
+pub(in crate::workflow) fn codex_answer(row: &Value) -> Result<(String, String)> {
+    let state = writable_state_dir()?;
+    let worker: Identity = serde_json::from_value(row.clone())?;
+    let started = Instant::now();
+    loop {
+        ensure!(
+            started.elapsed() < Duration::from_secs(1800),
+            "Codex answer timed out"
+        );
+        let inbox = Inbox::open(&state)?;
+        let (assignment, current) = Assignment::read(&state, &worker.dispatch)?;
+        ensure!(
+            assignment.worker == worker && current["codexTask"] == row["codexTask"],
+            "Codex task changed while waiting for an answer"
+        );
+        let index = inbox
+            .open_question(&worker)
+            .context("Codex question withdrawn")?;
+        let question = &inbox.messages[index];
+        let Some(claim) = pending_for(&inbox, question) else {
+            drop(inbox);
+            sleep(Duration::from_millis(250));
+            continue;
+        };
+        let target = binding(&state, &worker, &current)?;
+        ensure!(
+            claim.additional_fields.get("replyTarget") == Some(&target)
+                && target["worker"] == crate::windows_process::current_identity()?,
+            "Codex reply target changed"
+        );
+        let uid = claim.message_id.clone();
+        let text = claim
+            .reply_payload
+            .as_ref()
+            .context("missing Codex reply")?
+            .answer
+            .clone();
+        return Ok((uid, text));
+    }
+}
+
+pub(in crate::workflow) fn begin_codex_answer(row: &Value, uid: &str) -> Result<()> {
+    let state = writable_state_dir()?;
+    let mut inbox = Inbox::open(&state)?;
+    let worker: Identity = serde_json::from_value(row.clone())?;
+    let (assignment, current) = Assignment::read(&state, &worker.dispatch)?;
+    ensure!(
+        assignment.worker == worker && current["codexTask"] == row["codexTask"],
+        "Codex task changed before answer submission"
+    );
+    let question = inbox
+        .open_question(&worker)
+        .context("missing Codex question")?;
+    let claim = pending_for(&inbox, &inbox.messages[question]).context("missing pending reply")?;
+    let target = binding(&state, &worker, &current)?;
+    ensure!(
+        claim.message_id == uid && claim.additional_fields.get("replyTarget") == Some(&target),
+        "Codex reply target changed before submission"
+    );
+    update(
+        &mut inbox,
+        uid,
+        InputResult::Uncertain,
+        Some("Codex turn start unconfirmed".into()),
+        None,
+        None,
+    )
+}
+
+pub(in crate::workflow) fn accept_codex_answer(row: &Value, uid: &str) -> Result<()> {
+    let state = writable_state_dir()?;
+    let mut inbox = Inbox::open(&state)?;
+    let worker: Identity = serde_json::from_value(row.clone())?;
+    let (assignment, current) = Assignment::read(&state, &worker.dispatch)?;
+    ensure!(
+        assignment.worker == worker && current["codexTask"] == row["codexTask"],
+        "Codex task changed before reply confirmation"
+    );
+    let index = inbox
+        .open_question(&worker)
+        .context("missing Codex question")?;
+    let claim = reply_record(&inbox, uid)?;
+    ensure!(
+        claim.question_message_id == inbox.messages[index].message_id
+            && claim.input_result == InputResult::Uncertain,
+        "Codex reply claim changed"
+    );
+    if inbox.messages[index].delivery.state != State::Processed {
+        inbox.messages[index].advance_delivery(State::Processed)?;
+    }
+    update(&mut inbox, uid, InputResult::Accepted, None, None, None)
 }
 
 pub(super) fn wait(
